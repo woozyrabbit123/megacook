@@ -979,7 +979,7 @@ def _cmd_work(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="remote_queue.py",
+        prog="megacook remote-queue",
         description="Shared lease-based megacook job queue (claim/lease, heartbeat, caps)")
     sub = parser.add_subparsers(dest="command", required=True)
 

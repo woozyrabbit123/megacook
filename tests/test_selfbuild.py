@@ -1012,9 +1012,11 @@ def test_cli_serve_once_processes_one_request_and_exits(repo, fake_bin, tmp_path
     assert data["jobs"][0]["status"] == "done" and data["jobs"][0]["rounds"] == 1
 
 
-def test_megacook_cli_dispatches_selfbuild():
+def test_megacook_cli_dispatches_selfbuild(capsys):
     from megacook.cli import main as megacook_main
     assert megacook_main(["selfbuild"]) == 2  # prints usage, no job
-    with pytest.raises(SystemExit) as exc:
-        megacook_main(["selfbuild", "--help"])
-    assert exc.value.code == 0
+    capsys.readouterr()
+    assert megacook_main(["selfbuild", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "usage: megacook selfbuild" in out
+    assert "(try: megacook selfbuild --help)" not in out

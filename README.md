@@ -75,7 +75,16 @@ MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml usage
 ```
 
 `check-config` prints `configuration OK`; `usage` prints the (empty) token-usage ledger.
-No provider is called.
+No provider is called. To check the rest of the install, run `doctor` against the same
+config:
+
+```bash
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml doctor
+```
+
+On a clean machine with no provider key yet, `providers.routable` is the one `[fail]`
+("every enabled provider is missing a key or has no usable free model") and the command
+exits 1; that is the expected keyless state, not a broken install.
 
 A `vibe` run is the shortest real job, and it needs a model. Put at least one
 **free-tier** key (no paid account; paid providers are refused) in
@@ -92,7 +101,13 @@ megacook vibe check ./vibe-demo
 `vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
 summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
 check maps to a test and no two tasks in a wave write the same file
-(`OK: ./vibe-demo: ...`). Systemd install, keys and Hermes wiring: [INSTALL.md](INSTALL.md).
+(`OK: ./vibe-demo: ...`). With no key at all there is nothing for the router to route:
+`vibe plan` fails with `router HTTP 400 for intake` (`no free model answered`). For a
+credential-free smoke test, declare a local OpenAI-compatible stub under
+`[extra_providers]` (plain `http://127.0.0.1` is allowed for loopback; see
+[Adding another free provider](#adding-another-free-provider)) with `free = true`; the
+test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
+[INSTALL.md](INSTALL.md).
 
 - **Free only by design.** Every configured model must be declared `free = true`, and
   OpenRouter model IDs must end in `:free`. Providers outside the built-in free
@@ -183,6 +198,11 @@ calls a provider, never writes state, and never prints a credential value — ke
 reported `present`/`absent` with their source (`environment` or `env-file`), and the
 rendered text/JSON gets a final redaction sweep of every known credential value.
 
+The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`,
+which needs the development override on the command line; `/etc/megacook/config.toml` is
+the `--system` layout:
+
+    MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor --json
 
@@ -197,7 +217,9 @@ rendered text/JSON gets a final redaction sweep of every known credential value.
     [ok  ] providers.paid_deny    paid deny active: nous refused
     [info] gpu.nvidia             no NVIDIA GPU detected (optional; the router is cloud-only)
 
-Exit code is 0 when no check failed (warnings allowed) and 1 when any check failed. It
+Exit code is 0 when no check failed (warnings allowed) and 1 when any check failed. In a
+clean install with no provider key, `providers.routable` is `[fail]` and the exit code is
+1 until a free-tier key is added — the other checks still report `ok`. It
 reports a broken config instead of raising on it, so a live-config failure is diagnosed
 rather than hidden: an invalid file falls back to the parsed raw stanzas (or the built-in
 defaults) to still show keys and providers. The GPU check is optional — the router is
@@ -346,7 +368,8 @@ daily = 20
 ```
 
 The extra provider's `base_url` must match the declared URL exactly (trailing slash
-ignored), and the URL must be `https` with no credentials, query or fragment. Extra
+ignored), and the URL must be `https` with no credentials, query or fragment (plain
+`http://` is allowed only for loopback, for a local stub). Extra
 providers cannot reuse a built-in name. The hard paid deny applies here too: a paid
 provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix

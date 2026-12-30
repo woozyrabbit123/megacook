@@ -162,19 +162,31 @@ def main(argv=None):
     osub.add_parser("status", help="show the opencode worker pool state")
     oc_requeue = osub.add_parser("requeue", help="move a parked job back onto the queue")
     oc_requeue.add_argument("job_id", help="job id shown in the dead-letter list")
+    # add_help=False + hidden -h/--help: the flag lands here instead of
+    # argparse printing this wrapper's "(try: ... --help)" stub, then gets
+    # forwarded to the real subcommand parser.
     rq = sub.add_parser("remote-queue",
-                        help="shared lease-based queue for workers on several rigs (serve | submit | status | job | work)")
+                        help="shared lease-based queue for workers on several rigs (serve | submit | status | job | work)",
+                        add_help=False)
     rq.add_argument("remote_queue_args", nargs=argparse.REMAINDER,
                     help="arguments for `megacook remote-queue` (try: megacook remote-queue --help)")
+    rq.add_argument("-h", "--help", dest="remote_queue_help", action="store_true",
+                    help=argparse.SUPPRESS)
     sb = sub.add_parser("selfbuild",
-                        help="self-build service: build megacook from a plain request (run | serve | submit | status)")
+                        help="self-build service: build megacook from a plain request (run | serve | submit | status)",
+                        add_help=False)
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
                     help="arguments for `megacook selfbuild` (try: megacook selfbuild --help)")
+    sb.add_argument("-h", "--help", dest="selfbuild_help", action="store_true",
+                    help=argparse.SUPPRESS)
     cs = sub.add_parser("consult",
                         help="jarvis-consult: ask 2-3 browser chatbot seats on a question with "
-                             "full context (seats | run | hook | log | hitrate | limits | check)")
+                             "full context (seats | run | hook | log | hitrate | limits | check)",
+                        add_help=False)
     cs.add_argument("consult_args", nargs=argparse.REMAINDER,
                     help="arguments for `jarvis-consult` (try: megacook consult --help)")
+    cs.add_argument("-h", "--help", dest="consult_help", action="store_true",
+                    help=argparse.SUPPRESS)
     vibe = sub.add_parser("vibe", help="vibe-coding plan stage: intake, spec.md, task DAG")
     vsub = vibe.add_subparsers(dest="vibe_command", required=True)
     vplan = vsub.add_parser("plan", help="turn a plain request into intake, spec.md and a task DAG")
@@ -218,6 +230,8 @@ def main(argv=None):
         if args.command == "selfbuild":
             # Self-build service: needs no router config, only git/gh/opencode.
             from .selfbuild.cli import main as selfbuild_main
+            if getattr(args, "selfbuild_help", False):
+                args.selfbuild_args = ["--help"]
             if not args.selfbuild_args:
                 try:
                     selfbuild_main(["--help"])
@@ -231,6 +245,8 @@ def main(argv=None):
         if args.command == "consult":
             # Jarvis consult: needs no router config, only localhost CDP + logged-in surfaces.
             from .consult.cli import main as consult_main
+            if getattr(args, "consult_help", False):
+                args.consult_args = ["--help"]
             if not args.consult_args:
                 try:
                     consult_main(["--help"])
@@ -248,6 +264,8 @@ def main(argv=None):
         if args.command == "remote-queue":
             # Shared multi-rig queue: needs no router config, only a URL/token.
             from .remote_queue import main as remote_queue_main
+            if getattr(args, "remote_queue_help", False):
+                args.remote_queue_args = ["--help"]
             if not args.remote_queue_args:
                 try:
                     remote_queue_main(["--help"])

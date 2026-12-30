@@ -42,7 +42,15 @@ class VettedMessage:
 def kill_switch_active(path) -> bool:
     if not path:
         return False
-    return Path(path).expanduser().exists()
+    try:
+        os.stat(os.path.expanduser(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # Cannot tell whether the switch exists (e.g. PermissionError on an
+        # unsearchable directory): fail closed and treat it as active.
+        return True
+    return True
 
 
 def normalize_address(raw, plus_addressing="exact") -> str:

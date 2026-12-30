@@ -172,6 +172,79 @@ def test_system_kill_switch_overrides_configured_user_path(cfg, router, upstream
     assert privacy.kill_switch_on(cfg) is False
 
 
+def test_kill_switch_fails_closed_when_path_cannot_be_stat_checked(cfg, router, upstream, tmp_path, monkeypatch):
+    from megacook import privacy, sendguard
+
+    user_switch = tmp_path / "user-kill-switch"
+    system_switch = tmp_path / "system-kill-switch"
+    cfg["security"]["kill_switch_path"] = str(user_switch)
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(system_switch))
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    real_stat = os.stat
+
+    def deny_switch(path, *args, **kwargs):
+        if os.path.expanduser(os.fspath(path)) == str(user_switch):
+            raise PermissionError(13, "Permission denied", str(user_switch))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sendguard.os, "stat", deny_switch)
+    assert sendguard.kill_switch_active(str(user_switch)) is True
+    assert privacy.kill_switch_on(cfg) is True
+    with pytest.raises(RequestError) as e:
+        router.complete(request("groq/openai/gpt-oss-20b"))
+    assert e.value.code == "kill_switch"
+    assert upstream.calls == []
+
+    guard = SendGuard(OWNER, tmp_path / "keys.sqlite3", kill_switch_path=str(user_switch))
+    with pytest.raises(SendGuardError, match="kill switch"):
+        guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "k-perm")
+
+
+def test_kill_switch_other_oserror_fails_closed(tmp_path, monkeypatch):
+    from megacook import sendguard
+
+    switch = tmp_path / "kill-switch"
+    real_stat = os.stat
+
+    def flaky_stat(path, *args, **kwargs):
+        if os.path.expanduser(os.fspath(path)) == str(switch):
+            raise OSError(5, "Input/output error", str(switch))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sendguard.os, "stat", flaky_stat)
+    assert sendguard.kill_switch_active(str(switch)) is True
+    assert sendguard.kill_switch_active(None) is False
+    assert sendguard.kill_switch_active("") is False
+
+
+def test_kill_switch_broken_symlink_is_off_and_valid_symlink_is_on(cfg, tmp_path, monkeypatch):
+    from megacook import privacy
+
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(tmp_path / "absent-system-switch"))
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    switch = tmp_path / "kill-switch"
+    cfg["security"]["kill_switch_path"] = str(switch)
+    switch.symlink_to(tmp_path / "missing-target")
+    assert privacy.kill_switch_on(cfg) is False
+
+    target = tmp_path / "real-switch"
+    target.write_text("stop\n")
+    switch.unlink()
+    switch.symlink_to(target)
+    assert privacy.kill_switch_on(cfg) is True
+
+
+def test_kill_switch_env_flag_still_enables(cfg, tmp_path, monkeypatch):
+    from megacook import privacy
+
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(tmp_path / "absent-system-switch"))
+    cfg["security"]["kill_switch_path"] = str(tmp_path / "absent-user-switch")
+    monkeypatch.setenv("MEGACOOK_KILL_SWITCH", "1")
+    assert privacy.kill_switch_on(cfg) is True
+    monkeypatch.setenv("MEGACOOK_KILL_SWITCH", "0")
+    assert privacy.kill_switch_on(cfg) is False
+
+
 def test_sendguard_normalizes_and_enforces_owner(tmp_path):
     store = tmp_path / "keys.sqlite3"
     guard = SendGuard(OWNER, store, plus_addressing="exact")

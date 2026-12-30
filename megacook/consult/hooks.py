@@ -10,7 +10,10 @@ can be tested and so a hook fires when it should and not repeatedly:
 
 ``dispatch_hook`` evaluates one hook and, when due and not in dry-run mode, calls the
 consult runner.  A hook is marked seen only after the runner succeeds, so a transport
-failure retries next time instead of silently swallowing the trigger.
+failure retries next time instead of silently swallowing the trigger.  A *permanent*
+guard refusal (privacy or size, deterministic for the same input) is recorded in
+``refused`` so a poller does not retry it forever; a rate-limit refusal stays transient
+and retries on a later poll.
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import state_home
-from .errors import UsageError
+from .errors import PolicyRefusal, UsageError
 
 DEFAULT_STUCK_MINUTES = 15
 DEFAULT_FAIL_THRESHOLD = 2
@@ -107,6 +110,67 @@ def claim_key(claim_text: str) -> str:
     return hashlib.sha256(claim_text.strip().encode("utf-8")).hexdigest()[:16]
 
 
+def stuck_episode_key(stuck_key=None, first_failure=None) -> str:
+    """Deterministic id for one stuck episode ("" when neither input names one).
+
+    An explicit ``stuck_key`` wins; otherwise the first-failure time identifies the
+    episode, normalised to UTC ISO so ``1798666000`` and its ISO form collide.
+    """
+    key = str(stuck_key).strip() if stuck_key not in (None, "") else ""
+    if key:
+        return key
+    if first_failure not in (None, ""):
+        epoch = _parse_ts(first_failure, name="first-failure")
+        return "since:" + (_iso(epoch) or str(first_failure).strip())
+    return ""
+
+
+PR_REVIEW_DIFF_BUDGET = 20_000
+
+
+def diff_digest(diff: str, budget: int = PR_REVIEW_DIFF_BUDGET) -> str:
+    """The diff itself when it fits ``budget`` chars, else a per-file size summary.
+
+    The summary never truncates mid-hunk (a half diff invites the seats to review text
+    that is not there); it keeps a very large PR inside the 40,000-char pack cap.
+    """
+    if not diff:
+        return "(no diff supplied)"
+    if len(diff) <= budget:
+        return diff
+    files: list[tuple[str, int, int]] = []
+    name, plus, minus = None, 0, 0
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            if name is not None:
+                files.append((name, plus, minus))
+            parts = line.split()
+            raw = parts[2] if len(parts) > 2 else "?"
+            name = raw[2:] if raw.startswith("a/") else raw
+            plus = minus = 0
+        elif line.startswith("+++") or line.startswith("---"):
+            continue
+        elif line.startswith("+"):
+            plus += 1
+        elif line.startswith("-"):
+            minus += 1
+    if name is not None:
+        files.append((name, plus, minus))
+    add = sum(p for _, p, _ in files)
+    rem = sum(m for _, _, m in files)
+    head = (f"[full diff is {len(diff)} chars (digest budget {budget}); "
+            f"{len(files)} files, +{add}/-{rem} — per-file summary only]")
+    rows = [f"  {n} (+{p}/-{m})" for n, p, m in files[:200]]
+    if len(files) > 200:
+        rows.append(f"  ... and {len(files) - 200} more files")
+    return "\n".join([head] + rows)
+
+
+def _guard_refusal_is_permanent(exc: PolicyRefusal) -> bool:
+    """Rate-limit refusals clear on their own; privacy/size refusals are deterministic."""
+    return "rate limit" not in str(exc).lower()
+
+
 def before_done_due(claim_text: str, seen: dict | None = None) -> dict:
     if not (claim_text or "").strip():
         raise UsageError("before-done needs a claim")
@@ -145,15 +209,15 @@ class HookState:
 
     def load(self) -> dict:
         if not self.path.exists():
-            return {"pr_seen": {}, "done_seen": {}, "reset_seen": {}, "nightly_last": None,
-                    "nightly_seen": {}}
+            return {"pr_seen": {}, "done_seen": {}, "reset_seen": {}, "refused": {},
+                    "nightly_last": None, "nightly_seen": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise UsageError(f"cannot parse {self.path}: {exc}") from None
         if not isinstance(data, dict):
             raise UsageError(f"{self.path}: expected a JSON object")
-        for key in ("pr_seen", "done_seen", "reset_seen", "nightly_seen"):
+        for key in ("pr_seen", "done_seen", "reset_seen", "refused", "nightly_seen"):
             data.setdefault(key, {})
         data.setdefault("nightly_last", None)
         return data
@@ -181,6 +245,14 @@ class HookState:
 
     def mark_claim_seen(self, key: str, ts: str) -> None:
         self._update(lambda d: d["done_seen"].__setitem__(key, ts))
+
+    def mark_reset_seen(self, key: str, ts: str) -> None:
+        self._update(lambda d: d["reset_seen"].__setitem__(key, ts))
+
+    def mark_refused(self, key: str, ts: str, reason: str) -> None:
+        def mutate(d):
+            d["refused"][key] = {"ts": ts, "reason": str(reason)[:200]}
+        self._update(mutate)
 
     def mark_nightly(self, slot_iso: str, question_hash: str) -> None:
         def mutate(d):
@@ -260,7 +332,8 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
 
     ``params`` per kind:
       stuck:       first_failure, attempts, question, context_files, seats, item, stuck_key
-      pr-review:   repo, pr_number, head_sha, state, draft, title, body, diff, url, seats
+      pr-review:   repo, pr_number, head_sha, state, draft, title, body, diff, url, seats,
+                   max_chars (optional cap passed to the consult run)
       before-done: claim, evidence (text), seats, item
       nightly:     queue (path override), seats
     """
@@ -278,22 +351,41 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
         decision = stuck_due(params.get("first_failure"), int(params.get("attempts") or 0),
                              now_epoch)
         out = {"hook": kind, **decision}
+        key = (stuck_episode_key(params.get("stuck_key"), params.get("first_failure"))
+               if decision["due"] else "")
+        if key:
+            out["key"] = key
+            if key in data["reset_seen"] or key in data["refused"]:
+                out.update({"due": False, "ran": False,
+                            "reason": f"already consulted for stuck episode {key}"})
+                return out
         if not decision["due"] or dry_run:
             out["ran"] = False
             return out
         question = params.get("question") or (
             "We are stuck on this problem. Attack it: what is the most likely root cause, "
             "the cheapest test that discriminates it, and what have we not tried?")
-        run = runner(question=question, item=params.get("item") or "stuck",
-                     context_files=list(params.get("context_files") or []),
-                     seats=params.get("seats"))
+        try:
+            run = runner(question=question, item=params.get("item") or "stuck",
+                         context_files=list(params.get("context_files") or []),
+                         seats=params.get("seats"))
+        except PolicyRefusal as exc:
+            if not _guard_refusal_is_permanent(exc):
+                raise
+            if key:
+                state.mark_refused(key, now_iso, str(exc))
+            out.update({"ran": False, "refused": str(exc)})
+            return out
+        if key:
+            state.mark_reset_seen(key, now_iso)
         out.update({"ran": True, "run": run})
         return out
 
     if kind == "pr-review":
         decision = pr_review_due(params.get("repo", ""), params.get("pr_number", ""),
                                  params.get("head_sha", ""), state=params.get("state", "OPEN"),
-                                 draft=bool(params.get("draft")), seen=data["pr_seen"])
+                                 draft=bool(params.get("draft")),
+                                 seen={**data["pr_seen"], **data["refused"]})
         out = {"hook": kind, **decision}
         if not decision["due"] or dry_run:
             out["ran"] = False
@@ -301,15 +393,27 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
         context = (
             f"# PR {params.get('repo')}#{params.get('pr_number')}: {params.get('title', '')}\n"
             f"URL: {params.get('url', '')}\nHEAD: {params.get('head_sha', '')}\n\n"
-            f"## Body\n{params.get('body', '')}\n\n## Diff\n{params.get('diff', '')}\n"
+            f"## Body\n{params.get('body', '')}\n\n## Diff\n"
+            f"{diff_digest(params.get('diff', '') or '')}\n"
         )
         path = _write_context(home_path, f"pr-{decision['key']}", context)
         question = (
             "Review this pull request before it goes further. Attack it: what is wrong, "
             "what is missing, what regression test would fail first? Propose the smallest "
             "fix if there is a defect, and name a different design if one is clearly better.")
-        run = runner(question=question, item=f"{params.get('repo')}#{params.get('pr_number')}",
-                     context_files=[str(path)], seats=params.get("seats"))
+        extra = {}
+        if params.get("max_chars") not in (None, ""):
+            extra["max_chars"] = int(params["max_chars"])
+        try:
+            run = runner(question=question, item=f"{params.get('repo')}#{params.get('pr_number')}",
+                         context_files=[str(path)], seats=params.get("seats"), **extra)
+        except PolicyRefusal as exc:
+            if not _guard_refusal_is_permanent(exc):
+                raise
+            if decision.get("key"):
+                state.mark_refused(decision["key"], now_iso, str(exc))
+            out.update({"ran": False, "refused": str(exc)})
+            return out
         if decision.get("key"):
             state.mark_pr_seen(decision["key"], now_iso)
         out.update({"ran": True, "run": run})
@@ -317,7 +421,7 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
 
     if kind == "before-done":
         claim = params.get("claim", "")
-        decision = before_done_due(claim, data["done_seen"])
+        decision = before_done_due(claim, {**data["done_seen"], **data["refused"]})
         out = {"hook": kind, **decision}
         if not decision["due"] or dry_run:
             out["ran"] = False
@@ -330,8 +434,15 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
             "claim proven by live output, or is something only asserted? Name the cheapest "
             "command or test that would prove or falsify it, and say UNPROVEN if the "
             "evidence is missing.")
-        run = runner(question=question, item=params.get("item") or "done-claim",
-                     context_files=[str(path)], seats=params.get("seats"))
+        try:
+            run = runner(question=question, item=params.get("item") or "done-claim",
+                         context_files=[str(path)], seats=params.get("seats"))
+        except PolicyRefusal as exc:
+            if not _guard_refusal_is_permanent(exc):
+                raise
+            state.mark_refused(decision["key"], now_iso, str(exc))
+            out.update({"ran": False, "refused": str(exc)})
+            return out
         state.mark_claim_seen(decision["key"], now_iso)
         out.update({"ran": True, "run": run})
         return out
@@ -347,7 +458,7 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
     pick = None
     for entry in entries:
         qhash = _sha(str(entry.get("question", "")))
-        if qhash not in data["nightly_seen"]:
+        if qhash not in data["nightly_seen"] and f"nightly:{qhash}" not in data["refused"]:
             pick = (entry, qhash)
             break
     if pick is None:
@@ -359,9 +470,16 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
     if entry.get("context"):
         path = _write_context(home_path, f"nightly-{qhash}", str(entry["context"]))
         context_files.append(str(path))
-    run = runner(question=str(entry["question"]),
-                 item=str(entry.get("item") or "nightly"),
-                 context_files=context_files, seats=params.get("seats"))
+    try:
+        run = runner(question=str(entry["question"]),
+                     item=str(entry.get("item") or "nightly"),
+                     context_files=context_files, seats=params.get("seats"))
+    except PolicyRefusal as exc:
+        if not _guard_refusal_is_permanent(exc):
+            raise
+        state.mark_refused(f"nightly:{qhash}", now_iso, str(exc))
+        out.update({"ran": False, "refused": str(exc)})
+        return out
     state.mark_nightly(decision["slot"], qhash)
     out.update({"ran": True, "question": entry["question"], "run": run})
     return out

@@ -116,7 +116,7 @@ def append_row(row: dict, path: Path | str | None = None) -> dict:
     target = _path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, line.encode("utf-8"))
         os.fsync(fd)

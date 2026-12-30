@@ -15,7 +15,8 @@ Use the CLI::
     jarvis-consult log record <id> --result verified-change --changed "..." --hit-for claude --verified
     jarvis-consult hitrate
 
-Run deep dives, wording and pitfalls: ``megacook/consult/README.md``.
+Run deep dives, wording and pitfalls: ``README.md`` (section "Chatbot council",
+``jarvis-consult``).
 """
 from __future__ import annotations
 

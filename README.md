@@ -634,9 +634,21 @@ closed.
 A hook marks itself seen only after the run succeeded, so transient transport
 failures retry; parameters may be passed directly or pack-qualified from a harness.
 
+- **stuck is idempotent per episode.** The episode key is `stuck_key` when given,
+  otherwise the `first_failure` timestamp; a repeated dispatch for the same key returns
+  `due: false` without running the seats again.
+- **pr-review context stays inside the pack cap.** The full diff goes in when it fits
+  `PR_REVIEW_DIFF_BUDGET` (20,000 chars); above that the context carries a per-file
+  `+added/-removed` summary instead (never a half diff). A harness may also pass
+  `max_chars` to the consult run.
+- **A permanent guard refusal is terminal for that key.** Privacy or size refusals
+  (deterministic for the same input) are recorded in `hooks-state.json` under
+  `refused` and the hook reports `due: false` afterwards; rate-limit refusals stay
+  transient and retry on a later poll.
+
 ### Tests
 
-`tests/test_consult.py` (64 tests, no browser or network) covers the guard, prompt
+`tests/test_consult.py` (71 tests, no browser or network) covers the guard, prompt
 and marker construction, rate-limit bucket and fail-closed paths, ledger validation
 and hit-rate maths, hook triggers and dispatch idempotency, answer shaping, the
 submit/read state machine with a fake tab and injected clock, seat orchestration

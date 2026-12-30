@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 import sys
 
 import pytest
@@ -225,6 +226,15 @@ def test_ledger_unverified_proposal_is_not_a_hit(tmp_path):
     assert ledger.hit_rates(ledger.load_rows(path))["grok"]["hits"] == 0
 
 
+def test_ledger_append_creates_a_0600_file(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    ledger.append_row(_row(id="c1"), path=path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    ledger.record_outcome("c1", result="verified-change", changed=["x.py"], hit_for=["grok"],
+                          verified=True, path=path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 # -- hooks -------------------------------------------------------------------------------
 
 def test_stuck_due_by_attempts_and_by_elapsed():
@@ -301,6 +311,109 @@ def test_dispatch_hook_pr_review_marks_seen_only_after_run(tmp_path):
     again = hooks.dispatch_hook("pr-review", params=params, home=home,
                                 runner=lambda **kw: {"id": "c2"})
     assert again["due"] is False
+
+
+def test_stuck_episode_key_is_stable():
+    assert hooks.stuck_episode_key("ep-1", "2026-12-30T20:00:00Z") == "ep-1"
+    iso = hooks.stuck_episode_key(None, "2026-12-30T20:00:00Z")
+    epoch = hooks.stuck_episode_key(None, 1_798_660_800.0)
+    assert iso == epoch and iso.startswith("since:")
+    assert hooks.stuck_episode_key(None, None) == ""
+
+
+def test_dispatch_hook_stuck_is_idempotent_per_episode(tmp_path):
+    home = tmp_path / "state"
+    params = {"first_failure": "2026-12-30T20:00:00Z", "attempts": 2, "item": "t"}
+    calls = []
+
+    def runner(**kw):
+        calls.append(kw)
+        return {"id": f"c{len(calls)}"}
+
+    now = 1_798_660_800.0
+    first = hooks.dispatch_hook("stuck", params=params, home=home, now=now, runner=runner)
+    assert first["ran"] is True and len(calls) == 1
+    second = hooks.dispatch_hook("stuck", params=params, home=home, now=now + 30, runner=runner)
+    assert second["due"] is False and second["ran"] is False and len(calls) == 1
+    # a new episode (new first_failure) consults again
+    third = hooks.dispatch_hook("stuck", params={**params, "first_failure": "2026-12-30T21:00:00Z"},
+                                home=home, now=now + 60, runner=runner)
+    assert third["ran"] is True and len(calls) == 2
+    # an explicit stuck_key wins
+    keyed = {"stuck_key": "ep-1", "attempts": 2}
+    assert hooks.dispatch_hook("stuck", params=keyed, home=home, now=now, runner=runner)["ran"] is True
+    assert hooks.dispatch_hook("stuck", params=keyed, home=home, now=now, runner=runner)["ran"] is False
+    assert len(calls) == 3
+
+
+def test_dispatch_hook_stuck_marks_seen_only_after_run(tmp_path):
+    home = tmp_path / "state"
+    params = {"first_failure": "2026-12-30T20:00:00Z", "attempts": 2}
+
+    def failing(**kw):
+        raise TransportError("no seats")
+
+    now = 1_798_660_800.0
+    with pytest.raises(TransportError):
+        hooks.dispatch_hook("stuck", params=params, home=home, now=now, runner=failing)
+    ok = hooks.dispatch_hook("stuck", params=params, home=home, now=now,
+                             runner=lambda **kw: {"id": "c1"})
+    assert ok["ran"] is True
+    again = hooks.dispatch_hook("stuck", params=params, home=home, now=now,
+                                runner=lambda **kw: {"id": "c2"})
+    assert again["due"] is False and again["ran"] is False
+
+
+def test_pr_review_digest_keeps_an_oversize_diff_inside_the_pack_cap(tmp_path):
+    home = tmp_path / "state"
+    big = "\n".join(f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@\n"
+                    f"+x{i} = 1  # {'p' * 40}\n-y{i}" for i in range(200))
+    assert len(big) > 20_000
+    seen = {}
+
+    def runner(**kw):
+        seen.update(kw)
+        return {"id": "c1"}
+
+    out = hooks.dispatch_hook("pr-review", params={"repo": "o/r", "pr_number": 8,
+                                                    "head_sha": "cafe01", "diff": big},
+                              home=home, runner=runner)
+    assert out["ran"] is True
+    text = open(seen["context_files"][0], encoding="utf-8").read()
+    assert len(text) < 20_000 and "per-file summary only" in text
+    assert "f199.py" in text and "+x0" not in text and "+x199" not in text
+    # short diff still goes in verbatim
+    small = {"repo": "o/r", "pr_number": 9, "head_sha": "cafe02",
+             "diff": "diff --git a/x.py b/x.py\n+hello\n"}
+    hooks.dispatch_hook("pr-review", params=small, home=home, runner=runner)
+    assert "+hello" in open(seen["context_files"][0], encoding="utf-8").read()
+
+
+def test_dispatch_hook_pr_review_permanent_guard_refusal_is_terminal(tmp_path):
+    home = tmp_path / "state"
+    params = {"repo": "o/r", "pr_number": 3, "head_sha": "beef", "diff": "d"}
+
+    def refusing(**kw):
+        raise PolicyRefusal("refused by the privacy guard, nothing was sent: secret-like text")
+
+    out = hooks.dispatch_hook("pr-review", params=params, home=home, runner=refusing)
+    assert out["ran"] is False and out["due"] is True and "privacy guard" in out["refused"]
+    again = hooks.dispatch_hook("pr-review", params=params, home=home, runner=refusing)
+    assert again["due"] is False and again["ran"] is False
+
+
+def test_dispatch_hook_rate_limit_refusal_stays_retryable(tmp_path):
+    home = tmp_path / "state"
+    params = {"repo": "o/r", "pr_number": 4, "head_sha": "cafe", "diff": "d"}
+
+    def limited(**kw):
+        raise PolicyRefusal("refused by per-chatbot rate limits, nothing was sent: try later")
+
+    with pytest.raises(PolicyRefusal):
+        hooks.dispatch_hook("pr-review", params=params, home=home, runner=limited)
+    ok = hooks.dispatch_hook("pr-review", params=params, home=home,
+                             runner=lambda **kw: {"id": "c1"})
+    assert ok["ran"] is True
 
 
 def test_dispatch_hook_nightly_picks_next_unanswered_question(tmp_path):

@@ -21,9 +21,15 @@ class TestProviderAllowed:
         assert provider_allowed("openrouter") is True
         assert provider_allowed("groq") is True
 
-    def test_paid_provider_denied(self):
+    def test_unlisted_provider_denied(self):
+        # Not in OFFICIAL and not in extra -> refused.
         assert provider_allowed("anthropic") is False
         assert provider_allowed("openai") is False
+
+    def test_paid_provider_denied_even_when_declared_extra(self):
+        # PAID_PROVIDERS = {"nous"}: refused even when listed in extra.
+        assert provider_allowed("nous") is False
+        assert provider_allowed("nous", extra=("nous",)) is False
 
     def test_extra_provider_allowed(self):
         assert provider_allowed("my-custom", extra=("my-custom",)) is True

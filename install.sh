@@ -47,7 +47,8 @@ if [[ -z "$PY" ]]; then
   have="not found"
   if command -v python3 >/dev/null 2>&1; then have="$(python3 --version 2>&1)"; fi
   echo "megacook needs Python 3.11 or newer (python3: $have)." >&2
-  echo "  Debian/Ubuntu: sudo apt install python3 python3-venv" >&2
+  echo "  Debian/Ubuntu (3.11+ in repos): sudo apt install python3 python3-venv" >&2
+  echo "  Ubuntu 22.04 (default python3 is 3.10): sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt install python3.11 python3.11-venv" >&2
   echo "  Fedora:        sudo dnf install python3" >&2
   echo "  macOS:         brew install python@3.12  (or https://www.python.org/downloads/)" >&2
   exit 1

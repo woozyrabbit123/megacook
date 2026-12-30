@@ -259,10 +259,35 @@ def test_kill_switch_edge_paths_fail_closed(tmp_path, monkeypatch):
     dir_switch.mkdir()
     assert kill_switch_active(f"{dir_switch}/") is True
 
-    # Dotted and parent-relative segments resolve to the same entry.
+    # Dotted segments resolve to the same entry; '..' is left to the kernel,
+    # never collapsed lexically, so a nonexistent intermediate directory is a
+    # plain ENOENT rather than being optimised away.
     assert kill_switch_active(f"{tmp_path}/./no-such-switch") is False
     assert kill_switch_active(str(tmp_path / "." / "slash-kill-switch")) is True
-    assert kill_switch_active(str(tmp_path / "missing-dir" / ".." / "slash-kill-switch")) is True
+    assert kill_switch_active(str(tmp_path / "missing-dir" / ".." / "slash-kill-switch")) is False
+
+    # Symlinked parent followed by '..': the kernel resolves link -> target/sub
+    # then '..' to target, so this is target/KILL. Lexical normpath would
+    # collapse link/.. to tmp_path and miss it (the original fail-open).
+    sym_root = tmp_path / "symroot"
+    sym_target = sym_root / "target" / "sub"
+    sym_target.mkdir(parents=True)
+    kernel_switch = sym_root / "target" / "KILL"
+    kernel_switch.write_text("stop\n")
+    link = tmp_path / "link"
+    link.symlink_to(sym_target)
+    assert kill_switch_active(str(link / ".." / "KILL")) is True
+
+    # Absence is judged at the kernel-resolved location too: a decoy at the
+    # lexically collapsed path must not mask or fake switch state.
+    decoy = tmp_path / "KILL"
+    kernel_switch.unlink()
+    assert kill_switch_active(str(link / ".." / "KILL")) is False
+    decoy.write_text("decoy\n")
+    assert kill_switch_active(str(link / ".." / "KILL")) is False
+    kernel_switch.write_text("stop\n")
+    assert kill_switch_active(str(link / ".." / "KILL")) is True
+    decoy.unlink()
 
     # Unresolvable ~ (no HOME, no passwd entry) cannot be checked -> ON.
     import pwd

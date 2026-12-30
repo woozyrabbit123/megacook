@@ -15,8 +15,9 @@ Oracles:
   bodies (dict or non-dict) and headers; ``order_for_task`` never drops,
   duplicates or re-orders past the documented preference/availability rules.
 
-One xfail(strict) test remains for the validate() non-dict finding; the
-classify_task non-dict-body finding is fixed and covered by a passing test.
+No xfail(strict) tests remain: both findings from this fuzz work — the
+validate() non-dict config and the classify_task() non-dict body — are fixed
+and covered by passing tests.
 """
 from __future__ import annotations
 
@@ -135,7 +136,7 @@ def _write_locked(path, text):
 
 
 # ---------------------------------------------------------------------------
-# validate(): dict inputs fail closed; non-dict inputs (xfail finding)
+# validate(): dict inputs fail closed; non-dict top-level fails as ConfigError
 # ---------------------------------------------------------------------------
 
 def test_validate_fuzz_random_config_dicts_fail_closed_and_do_not_mutate():
@@ -208,15 +209,12 @@ def test_validate_positive_and_negative_controls():
     bad(lambda c: c["routing"]["prefer"].__setitem__("code", "not-a-list"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="FINDING: validate() runs apply_defaults(copy.deepcopy(cfg)) before its try/except, "
-           "so a non-dict top-level config raises AttributeError instead of ConfigError",
-)
 def test_validate_non_dict_top_level_raises_documented_config_error():
     for bad in (None, [], "x", 42, True):
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError, match="config must be a table"):
             validate(bad)
+    # Control: the top-level guard still accepts a real dict config.
+    assert validate(_template())["server"]["host"] == "127.0.0.1"
 
 
 # ---------------------------------------------------------------------------

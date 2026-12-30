@@ -508,6 +508,8 @@ def test_check_config_failure_is_reported(tmp_path):
 # -- install.sh itself -----------------------------------------------------
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="install.sh refuses to run as root by design")
 def test_install_sh_dry_run(tmp_path):
     pythons = [p for p in ("python3", "python3.13", "python3.12", "python3.11") if shutil.which(p)]
     assert pythons, "no python3 on PATH for install.sh"
@@ -522,6 +524,8 @@ def test_install_sh_dry_run(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="install.sh refuses to run as root by design")
 def test_install_sh_help_and_root_refusal(tmp_path):
     res = subprocess.run(["bash", str(REPO / "install.sh"), "--help"],
                          capture_output=True, text=True, timeout=60)
@@ -542,6 +546,8 @@ def test_install_sh_help_and_root_refusal(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="install.sh refuses to run as root by design")
 def test_install_sh_help_follows_the_header_comment_not_a_line_range(tmp_path):
     copy = tmp_path / "install.sh"
     lines = (REPO / "install.sh").read_text(encoding="utf-8").splitlines(keepends=True)

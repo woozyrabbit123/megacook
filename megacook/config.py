@@ -294,6 +294,8 @@ def _extra_providers(cfg: dict) -> dict:
 
 
 def validate(cfg: dict) -> dict:
+    if not isinstance(cfg, dict):
+        raise ConfigError("config must be a table")
     cfg = apply_defaults(copy.deepcopy(cfg))
     try:
         s = cfg["server"]

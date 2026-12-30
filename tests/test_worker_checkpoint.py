@@ -32,7 +32,10 @@ needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None,
                                  reason="bwrap not installed")
 
 
-FAKE_OPENCODE = r'''#!/usr/bin/python3 -S
+# The shebang is written at run time from ``sys.executable``: a hardcoded
+# /usr/bin/python3 does not exist in python:3.12-slim (python lives in
+# /usr/local/bin), where the fake then fails to exec with FileNotFoundError.
+FAKE_OPENCODE_BODY = r'''
 import json, os, sys, time
 
 args = sys.argv[1:]
@@ -102,11 +105,36 @@ emit({"type": "text", "sessionID": state["session"],
 '''
 
 
+def _fake_python(*, has_system: bool | None = None) -> str:
+    # /usr/bin/python3 is visible inside the bwrap sandbox (--ro-bind / /);
+    # a venv interpreter under $HOME is masked, so prefer the system path
+    # there.  python:3.12-slim has no /usr/bin/python3 (python is in
+    # /usr/local/bin), where the hardcoded path made the fake fail to exec
+    # with FileNotFoundError - fall back to the running interpreter.
+    if has_system is None:
+        has_system = os.path.exists("/usr/bin/python3")
+    return "/usr/bin/python3" if has_system else sys.executable
+
+
 def make_fake_opencode(tmp_path: Path) -> Path:
     path = tmp_path / "fake-opencode"
-    path.write_text(FAKE_OPENCODE, encoding="utf-8")
+    path.write_text("#!%s -S\n%s" % (_fake_python(), FAKE_OPENCODE_BODY), encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def test_fake_opencode_shebang_uses_an_existing_interpreter(tmp_path):
+    # python:3.12-slim has no /usr/bin/python3: a hardcoded shebang there makes
+    # every fake-worker subprocess fail with FileNotFoundError.
+    fake = make_fake_opencode(tmp_path)
+    first = fake.read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("#!"), first
+    interp = first[2:].split()[0]
+    assert os.path.exists(interp), f"fake shebang interpreter missing: {first!r}"
+
+
+def test_fake_python_falls_back_to_the_running_interpreter():
+    assert _fake_python(has_system=False) == sys.executable
 
 
 def pool_cfg(tmp_path: Path, fake_bin: Path, *, max_attempts: int = 2) -> dict:
@@ -293,6 +321,8 @@ def test_save_job_filters_env_and_secret_keys(tmp_path):
 
 
 def test_owner_liveness_detects_dead_and_recycled_pids():
+    if proc_start_time(os.getpid()) is None:
+        pytest.skip("no /proc start times on this platform: the pid-reuse guard is Linux-only")
     me = current_owner("inst")
     assert owner_alive(me)
     assert not owner_alive(dead_owner())
@@ -860,6 +890,8 @@ def test_recovered_queue_line_gets_resume_flag_and_continues_session(tmp_path):
 
 
 def test_recover_kills_orphaned_worker_child_before_resuming(tmp_path):
+    if proc_start_time(os.getpid()) is None:
+        pytest.skip("no /proc start times on this platform: orphan kill is Linux-only")
     cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
     pool = make_pool(cfg, runner=lambda m, p, w, **k: WorkerResult(model=m, success=True, rc=0, seconds=0.0, text="OK"))
     child = subprocess.Popen(["sleep", "60"], start_new_session=True)

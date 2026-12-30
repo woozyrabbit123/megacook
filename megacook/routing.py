@@ -19,10 +19,12 @@ SECOND_HINTS = ("second opinion", "double-check", "sanity check")
 
 
 def classify_task(body, headers, cfg) -> str:
+    if not isinstance(body, dict):
+        body = {}
     hint = task_hint(body, headers)
     if hint in TASK_CLASSES:
         return hint
-    text = "\n".join(message_texts(body.get("messages") if isinstance(body, dict) else None))
+    text = "\n".join(message_texts(body.get("messages")))
     lowered = text.lower()
     routing = cfg.get("routing") or {}
     long_chars = int(routing.get("long_context_chars", 12000))

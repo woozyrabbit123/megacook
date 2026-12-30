@@ -15,8 +15,8 @@ Oracles:
   bodies (dict) and headers; ``order_for_task`` never drops, duplicates or
   re-orders past the documented preference/availability rules.
 
-One xfail(strict) test pins a real robustness finding found by this fuzz work
-(see the module docstring notes on it); it is not fixed here.
+Both non-dict-input findings from this fuzz work are now fixed; no xfail remains
+in this module.
 """
 from __future__ import annotations
 
@@ -477,16 +477,12 @@ def test_classify_task_positive_and_negative_controls():
     assert set(DECISION_CLASSES) <= set(TASK_CLASSES)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="FINDING: classify_task() guards non-dict bodies when reading messages "
-           "(isinstance(body, dict)) but then calls body.get('reasoning_effort') and "
-           "body.get('tools') unguarded, raising AttributeError; task_hint() accepts a "
-           "non-dict body and returns ''",
-)
 def test_classify_task_non_dict_body_is_total():
     for bad in (None, [], "x", 42):
         assert classify_task(bad, {}, {}) in TASK_CLASSES
+    # Control: a real dict body still classifies by hint and by content.
+    assert classify_task({"messages": []}, {"X-Megacook-Task": "code"}, {}) == "code"
+    assert classify_task({"messages": [{"role": "user", "content": "hi"}]}, {}, {}) == "chat"
 
 
 class _FakeStore:

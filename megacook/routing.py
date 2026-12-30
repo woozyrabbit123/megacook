@@ -22,15 +22,16 @@ def classify_task(body, headers, cfg) -> str:
     hint = task_hint(body, headers)
     if hint in TASK_CLASSES:
         return hint
-    text = "\n".join(message_texts(body.get("messages") if isinstance(body, dict) else None))
+    data = body if isinstance(body, dict) else {}
+    text = "\n".join(message_texts(data.get("messages")))
     lowered = text.lower()
     routing = cfg.get("routing") or {}
     long_chars = int(routing.get("long_context_chars", 12000))
     if len(text) >= long_chars:
         return "long_context"
-    if body.get("reasoning_effort") or any(h in lowered for h in REASON_HINTS):
+    if data.get("reasoning_effort") or any(h in lowered for h in REASON_HINTS):
         return "reasoning"
-    if body.get("tools") or any(h.lower() in lowered for h in CODE_HINTS):
+    if data.get("tools") or any(h.lower() in lowered for h in CODE_HINTS):
         return "code"
     if any(h in lowered for h in SECOND_HINTS):
         return "second_opinion"

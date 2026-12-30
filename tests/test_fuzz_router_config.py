@@ -12,11 +12,11 @@ Oracles:
 * ``Router.reload_config`` on malformed/refused configs returns False, keeps the
   old config object and refuses requests with 503 ``config_error`` until fixed;
 * ``routing.classify_task`` / ``task_hint`` return typed values for arbitrary
-  bodies (dict) and headers; ``order_for_task`` never drops, duplicates or
-  re-orders past the documented preference/availability rules.
+  bodies (dict or non-dict) and headers; ``order_for_task`` never drops,
+  duplicates or re-orders past the documented preference/availability rules.
 
-Two xfail(strict) tests pin real robustness findings found by this fuzz work
-(see the module docstring notes on each); they are not fixed here.
+One xfail(strict) test remains for the validate() non-dict finding; the
+classify_task non-dict-body finding is fixed and covered by a passing test.
 """
 from __future__ import annotations
 
@@ -480,16 +480,15 @@ def test_classify_task_positive_and_negative_controls():
     assert set(DECISION_CLASSES) <= set(TASK_CLASSES)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="FINDING: classify_task() guards non-dict bodies when reading messages "
-           "(isinstance(body, dict)) but then calls body.get('reasoning_effort') and "
-           "body.get('tools') unguarded, raising AttributeError; task_hint() accepts a "
-           "non-dict body and returns ''",
-)
 def test_classify_task_non_dict_body_is_total():
     for bad in (None, [], "x", 42):
+        assert task_hint(bad, {}) == ""
         assert classify_task(bad, {}, {}) in TASK_CLASSES
+    # Control: dict bodies keep feature detection and the chat fallback.
+    assert classify_task({"reasoning_effort": "high"}, {}, {}) == "reasoning"
+    assert classify_task({"tools": [{"name": "t"}]}, {}, {}) == "code"
+    assert classify_task({"messages": [{"role": "user", "content": "hello"}]},
+                         {}, {}) == "chat"
 
 
 class _FakeStore:

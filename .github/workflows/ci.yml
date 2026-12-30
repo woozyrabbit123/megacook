@@ -51,13 +51,37 @@ jobs:
 
       - name: pip install . and pytest in a bare python:3.12-slim
         run: |
-          docker run --rm -v "$PWD":/src -w /src python:3.12-slim sh -euxc '
-            apt-get update
-            apt-get install -y --no-install-recommends git
-            python -m pip install --upgrade pip
-            pip install . pytest
+          # Install and test as an unprivileged user: install.sh refuses to run
+          # as root, and its --help/--dry-run tests must exercise the real
+          # normal-user path.  The image puts Python in /usr/local/bin while
+          # some tests invoke "#!/usr/bin/python3" fakes, so link it.  The suite
+          # also exercises the bubblewrap sandbox with --unshare-pid, which
+          # mounts a fresh /proc inside a new PID namespace; Docker's default
+          # seccomp/AppArmor profiles and masked /proc paths deny that
+          # ("Can't mount proc on /proc"), and --cap-add SYS_ADMIN + unconfined
+          # seccomp/AppArmor still fails.  systempaths=unconfined unmasks /proc
+          # for the throwaway container without --privileged.
+          docker run --rm -i \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
+            -v "$PWD":/src:ro \
+            python:3.12-slim sh -euxs <<'CONTAINER'
+          apt-get update
+          apt-get install -y --no-install-recommends git bubblewrap
+          ln -s /usr/local/bin/python3 /usr/bin/python3
+          python -m pip install --upgrade pip
+          useradd -m tester
+          install -d -o tester -g tester /home/tester/src
+          cp -a /src/. /home/tester/src/
+          chown -R tester:tester /home/tester/src
+          su - tester -c '
+            set -e
+            cd /home/tester/src
+            python -m pip install --user . pytest
             cd /tmp
             python -c "import megacook, megacook.cli; print(\"installed import ok:\", megacook.__file__)"
-            cd /src
+            cd /home/tester/src
             python -m pytest -q
           '
+          CONTAINER

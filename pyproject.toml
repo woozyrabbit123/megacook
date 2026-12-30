@@ -13,6 +13,7 @@ dependencies = []
 # SEE stage (megacook.vibe.see): headless screenshots + flow click-through.
 # After installing: python -m playwright install chromium
 see = ["playwright>=1.60"]
+dev = ["pytest>=8"]
 
 [project.scripts]
 megacook = "megacook.cli:main"

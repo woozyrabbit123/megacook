@@ -9,6 +9,9 @@ description = "Free-only local LLM router and worker autoscaler"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.scripts]
 megacook = "megacook.cli:main"
 zc = "megacook.zc:main"

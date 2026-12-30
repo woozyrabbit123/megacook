@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject.toml declares requires-python >= 3.11 (megacook.config imports
+        # tomllib), so 3.10 is not a supported interpreter and is not in the matrix.
+        os: [ubuntu-latest, macos-latest]
+        python-version: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install bubblewrap sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 blocks unprivileged user namespaces via AppArmor by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install package with dev extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+  clean-container:
+    name: clean container install from source (python:3.12-slim)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: pip install . and pytest in a bare python:3.12-slim
+        run: |
+          docker run --rm -v "$PWD":/src -w /src python:3.12-slim sh -euxc '
+            apt-get update
+            apt-get install -y --no-install-recommends git
+            python -m pip install --upgrade pip
+            pip install . pytest
+            cd /tmp
+            python -c "import megacook, megacook.cli; print(\"installed import ok:\", megacook.__file__)"
+            cd /src
+            python -m pytest -q
+          '

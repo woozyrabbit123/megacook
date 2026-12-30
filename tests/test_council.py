@@ -16,6 +16,8 @@ if str(ROOT) not in sys.path:
 from council import common, model_client, rollup, run_council, verify  # noqa: E402
 
 HAS_NODE = shutil.which("node") is not None
+HAS_BWRAP = shutil.which("bwrap") is not None
+NEEDS_NODE_SANDBOX = "node and bwrap are required for the sandboxed JS grade tests"
 
 
 def _task(tid):
@@ -88,8 +90,10 @@ def test_grader_prompt_is_blind_to_arm_names():
 # verifiers on oracle / wrong / empty answers
 
 
-@pytest.mark.parametrize("tid", ["b02-day-window-flipped-guard", "d01-free-provider-config",
-                                 "d02-config-edge-cases", "r01-ranking-score", "r02-providers-doc-facts"])
+@pytest.mark.parametrize("tid", [
+    pytest.param("b02-day-window-flipped-guard",
+                 marks=pytest.mark.skipif(not HAS_BWRAP, reason="bwrap is required for the answer sandbox")),
+    "d01-free-provider-config", "d02-config-edge-cases", "r01-ranking-score", "r02-providers-doc-facts"])
 def test_oracle_answer_scores_full_and_wrong_scores_less(tid):
     task = _task(tid)
     ok = verify.verify(task, task["oracle"])
@@ -101,7 +105,7 @@ def test_oracle_answer_scores_full_and_wrong_scores_less(tid):
     assert verify.answer_key(task, task["oracle"]) != verify.answer_key(task, task["wrong"])
 
 
-@pytest.mark.skipif(not HAS_NODE, reason="node is required for the JS grade tests")
+@pytest.mark.skipif(not HAS_NODE or not HAS_BWRAP, reason=NEEDS_NODE_SANDBOX)
 def test_b01_oracle_and_wrong_answers_with_node():
     task = _task("b01-habit-tick-idempotent")
     ok = verify.verify(task, task["oracle"])
@@ -119,6 +123,7 @@ def test_d01_keyword_is_enforced_not_only_the_boolean():
     assert any(c["claim"].startswith("B:") and not c["survived"] for c in res["claims"])
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap is required for the answer sandbox")
 def test_b02_boundary_mutant_is_penalised():
     task = _task("b02-day-window-flipped-guard")
     res = verify.verify(task, task["wrong"])
@@ -410,6 +415,7 @@ def test_untrusted_answer_tampering_with_protected_artifacts_is_rejected(tmp_pat
     assert target.read_text(encoding="utf-8") == "original\n"
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap is required for the answer sandbox")
 def test_b02_executes_answer_in_scrubbed_subprocess(monkeypatch):
     task = _task("b02-day-window-flipped-guard")
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "sk-secret-should-not-leak")
@@ -428,6 +434,7 @@ def test_b02_executes_answer_in_scrubbed_subprocess(monkeypatch):
     assert res["score"] < 1.0  # logic is wrong, but no parent secret/HOME leaked
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap is required for the answer sandbox")
 def test_b02_child_is_sandboxed_from_host_home_and_repo():
     task = _task("b02-day-window-flipped-guard")
     repo = str(common.REPO_ROOT)
@@ -459,6 +466,7 @@ def test_verifier_fails_closed_when_sandbox_is_unavailable(tmp_path, monkeypatch
         assert res_js["ok"] is False and "sandbox" in (res_js["error"] or "").lower()
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap is required to reach the setup-failure path")
 def test_verifier_fails_closed_when_bwrap_setup_fails(tmp_path, monkeypatch):
     task = _task("b02-day-window-flipped-guard")
     marker = tmp_path / "executed"
@@ -502,7 +510,7 @@ def test_run_task_protects_custom_out_scoreboard(tmp_path, monkeypatch):
     assert not out.exists()
 
 
-@pytest.mark.skipif(not HAS_NODE, reason="node is required for the JS grade tests")
+@pytest.mark.skipif(not HAS_NODE or not HAS_BWRAP, reason=NEEDS_NODE_SANDBOX)
 def test_b01_node_runs_with_scrubbed_env(monkeypatch):
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "sk-secret-should-not-leak")
     task = _task("b01-habit-tick-idempotent")
@@ -517,7 +525,7 @@ def test_b01_node_runs_with_scrubbed_env(monkeypatch):
     assert res["ok"] and res["score"] == 1.0, res
 
 
-@pytest.mark.skipif(not HAS_NODE, reason="node is required for the JS grade tests")
+@pytest.mark.skipif(not HAS_NODE or not HAS_BWRAP, reason=NEEDS_NODE_SANDBOX)
 def test_b01_claim_detail_falls_back_to_test_output(monkeypatch):
     task = copy.deepcopy(_task("b01-habit-tick-idempotent"))
     task["verify"]["params"]["claims"] = [{"claim": "c", "tests": ["a"]}]

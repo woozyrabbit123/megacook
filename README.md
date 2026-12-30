@@ -17,6 +17,61 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
+## Quickstart
+
+Requires Python 3.11+ and `git`. There are no runtime dependencies.
+
+```bash
+git clone https://github.com/woozyrabbit123/megacook.git
+cd megacook
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e .
+megacook --version
+```
+
+`pip install -e .` puts `megacook` and `zc` on your PATH (it fetches only the
+setuptools build backend; the offline install is `install.sh` in [INSTALL.md](INSTALL.md)).
+This command needs no key, no model and no network:
+
+```bash
+megacook selfbuild status
+```
+
+Validate the bundled configuration locally. megacook refuses a config file or directory
+that is writable, so install it read-only; `MEGACOOK_DEV_CONFIG=1` is the development
+override that skips the root-ownership check for a checkout (a real install keeps
+`/etc/megacook/config.toml` root-owned):
+
+```bash
+install -d -m 700 ~/.config/megacook
+install -d ~/.config/megacook/dev
+install -m 444 megacook/config.toml ~/.config/megacook/dev/config.toml
+chmod 555 ~/.config/megacook/dev
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml check-config
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml usage
+```
+
+`check-config` prints `configuration OK`; `usage` prints the (empty) token-usage ledger.
+No provider is called.
+
+A `vibe` run is the shortest real job, and it needs a model. Put at least one
+**free-tier** key (no paid account; paid providers are refused) in
+`~/.config/megacook/env`, mode 600 — `OPENROUTER_API_KEY` for example — then start the
+router in one terminal and ask for a plan in another:
+
+```bash
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml router
+
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml vibe plan "a habit tracker that stores daily ticks in the browser" --out ./vibe-demo
+megacook vibe check ./vibe-demo
+```
+
+`vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
+summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
+check maps to a test and no two tasks in a wave write the same file
+(`OK: ./vibe-demo: ...`). Systemd install, keys and Hermes wiring: [INSTALL.md](INSTALL.md).
+
 - **Free only by design.** Every configured model must be declared `free = true`, and
   OpenRouter model IDs must end in `:free`. Providers outside the built-in free
   allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused

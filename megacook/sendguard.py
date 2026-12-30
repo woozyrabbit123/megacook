@@ -43,12 +43,18 @@ def kill_switch_active(path) -> bool:
     if not path:
         return False
     try:
-        os.stat(os.path.expanduser(path))
+        # Path first so trailing "/" or "/." is normalised like the old
+        # Path.exists() check did, then resolve "~". Path.expanduser() raises
+        # RuntimeError when "~" cannot be resolved, and an embedded NUL or
+        # otherwise unrepresentable path raises ValueError; both mean the
+        # switch state cannot be determined, so fail closed.
+        os.stat(Path(path).expanduser())
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         # Cannot tell whether the switch exists (e.g. PermissionError on an
-        # unsearchable directory): fail closed and treat it as active.
+        # unsearchable directory, a symlink loop, an unresolvable home): fail
+        # closed and treat it as active.
         return True
     return True
 

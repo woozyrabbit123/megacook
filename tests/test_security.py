@@ -217,6 +217,52 @@ def test_kill_switch_other_oserror_fails_closed(tmp_path, monkeypatch):
     assert sendguard.kill_switch_active("") is False
 
 
+def test_kill_switch_trailing_slash_and_dot_still_detected(tmp_path):
+    from megacook import sendguard
+
+    switch = tmp_path / "kill-switch"
+    switch.write_text("stop\n")
+    assert sendguard.kill_switch_active(str(switch) + "/") is True
+    assert sendguard.kill_switch_active(str(switch) + "/.") is True
+    assert sendguard.kill_switch_active(str(tmp_path) + "/./kill-switch") is True
+    missing = tmp_path / "absent-switch"
+    assert sendguard.kill_switch_active(str(missing) + "/") is False
+    assert sendguard.kill_switch_active(str(missing) + "/.") is False
+    assert sendguard.kill_switch_active(str(tmp_path) + "/./absent-switch") is False
+
+
+def test_kill_switch_unresolvable_home_fails_closed(tmp_path, monkeypatch):
+    from megacook import sendguard
+
+    # Unknown user after "~" cannot be expanded: Path.expanduser() raises RuntimeError.
+    assert sendguard.kill_switch_active("~megacook-no-such-user-9f3/kill-switch") is True
+
+    # A "~" left unresolved by os.path.expanduser is also a RuntimeError in Path.
+    real_expanduser = os.path.expanduser
+    monkeypatch.setattr(os.path, "expanduser",
+                        lambda p: p if str(p).startswith("~") else real_expanduser(p))
+    assert sendguard.kill_switch_active("~/kill-switch") is True
+
+
+def test_kill_switch_nul_byte_fails_closed(tmp_path):
+    from megacook import sendguard
+
+    switch = tmp_path / "kill-switch"
+    switch.write_text("stop\n")
+    assert sendguard.kill_switch_active(str(switch) + "\x00") is True
+    assert sendguard.kill_switch_active("bad\x00path") is True
+
+
+def test_kill_switch_symlink_loop_fails_closed(tmp_path):
+    from megacook import sendguard
+
+    first = tmp_path / "loop-a"
+    second = tmp_path / "loop-b"
+    first.symlink_to(second)
+    second.symlink_to(first)
+    assert sendguard.kill_switch_active(str(first)) is True
+
+
 def test_kill_switch_broken_symlink_is_off_and_valid_symlink_is_on(cfg, tmp_path, monkeypatch):
     from megacook import privacy
 

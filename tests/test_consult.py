@@ -402,6 +402,62 @@ def test_dispatch_hook_pr_review_permanent_guard_refusal_is_terminal(tmp_path):
     assert again["due"] is False and again["ran"] is False
 
 
+PR118_BODY_EXCERPT = (
+    "- **Hit-rate ledger** — append-only JSONL (`~/.hermes/state/jarvis-consult.jsonl`,\n"
+    "  override `JARVIS_CONSULT_LEDGER`); rows start `unresolved`, finished with\n"
+    "  `log record`; a hit requires `verified` + `verified-change`/`verified-proposal`\n"
+    "  + non-empty `hit_for`; `hitrate` reports per-chatbot rates and a `--daily` line.\n"
+)
+
+
+def test_pr_review_body_is_sanitised_so_the_pr118_body_passes_the_guard(tmp_path):
+    from megacook.consult import guard
+
+    home = tmp_path / "state"
+    seen = {}
+
+    def runner(**kw):
+        seen.update(kw)
+        return {"id": "c1"}
+
+    out = hooks.dispatch_hook("pr-review", params={
+        "repo": "woozyrabbit123/megacook", "pr_number": 118, "head_sha": "19bd2cd4a4",
+        "body": PR118_BODY_EXCERPT, "diff": "diff --git a/x.py b/x.py\n+ok\n"},
+        home=home, runner=runner)
+    assert out["ran"] is True
+    text = open(seen["context_files"][0], encoding="utf-8").read()
+    assert "~/.hermes/state" not in text
+    assert "[redacted: private credential store path]" in text
+    assert "Hit-rate ledger" in text and "+ok" in text
+    assert guard.scan(text) == []
+
+
+def test_body_digest_is_verbatim_small_and_caps_oversize():
+    assert hooks.body_digest("hello") == "hello"
+    assert "no body" in hooks.body_digest("")
+    long = "x" * (hooks.PR_REVIEW_BODY_BUDGET + 500)
+    capped = hooks.body_digest(long)
+    assert "truncated at" in capped and len(capped) < hooks.PR_REVIEW_BODY_BUDGET + 120
+
+
+def test_dispatch_hook_pr_review_refusal_retries_after_the_body_changes(tmp_path):
+    home = tmp_path / "state"
+    base = {"repo": "o/r", "pr_number": 6, "head_sha": "cafe9", "diff": "d"}
+
+    def refusing(**kw):
+        raise PolicyRefusal("refused by the privacy guard, nothing was sent: secret-like text")
+
+    first = hooks.dispatch_hook("pr-review", params={**base, "body": "body one"},
+                                home=home, runner=refusing)
+    assert first["ran"] is False and "refused" in first
+    same = hooks.dispatch_hook("pr-review", params={**base, "body": "body one"},
+                               home=home, runner=refusing)
+    assert same["due"] is False and same["ran"] is False
+    edited = hooks.dispatch_hook("pr-review", params={**base, "body": "body two"},
+                                 home=home, runner=lambda **kw: {"id": "c1"})
+    assert edited["ran"] is True
+
+
 def test_dispatch_hook_rate_limit_refusal_stays_retryable(tmp_path):
     home = tmp_path / "state"
     params = {"repo": "o/r", "pr_number": 4, "head_sha": "cafe", "diff": "d"}

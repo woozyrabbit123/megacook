@@ -13,7 +13,8 @@ consult runner.  A hook is marked seen only after the runner succeeds, so a tran
 failure retries next time instead of silently swallowing the trigger.  A *permanent*
 guard refusal (privacy or size, deterministic for the same input) is recorded in
 ``refused`` so a poller does not retry it forever; a rate-limit refusal stays transient
-and retries on a later poll.
+and retries on a later poll; a pr-review refusal carries the body's hash, so an edited
+PR body retries once at the same head SHA.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from pathlib import Path
 
 from . import state_home
 from .errors import PolicyRefusal, UsageError
+from .guard import redact
 
 DEFAULT_STUCK_MINUTES = 15
 DEFAULT_FAIL_THRESHOLD = 2
@@ -126,6 +128,23 @@ def stuck_episode_key(stuck_key=None, first_failure=None) -> str:
 
 
 PR_REVIEW_DIFF_BUDGET = 20_000
+PR_REVIEW_BODY_BUDGET = 8_000
+
+
+def body_digest(body: str, budget: int = PR_REVIEW_BODY_BUDGET) -> str:
+    """PR body for a review pack: guard findings neutralised, oversize bodies capped.
+
+    A PR body is quoted text the seats must read (it often cites paths and commands),
+    so guard findings are replaced with a placeholder by :func:`guard.redact` rather
+    than refusing the review; the pack is still scanned after assembly.
+    """
+    if not body:
+        return "(no body supplied)"
+    text = redact(body)
+    if len(text) <= budget:
+        return text
+    return (text[:budget].rstrip()
+            + f"\n... [body is {len(text)} chars, truncated at {budget}]")
 
 
 def diff_digest(diff: str, budget: int = PR_REVIEW_DIFF_BUDGET) -> str:
@@ -249,9 +268,12 @@ class HookState:
     def mark_reset_seen(self, key: str, ts: str) -> None:
         self._update(lambda d: d["reset_seen"].__setitem__(key, ts))
 
-    def mark_refused(self, key: str, ts: str, reason: str) -> None:
+    def mark_refused(self, key: str, ts: str, reason: str, body_sha: str | None = None) -> None:
         def mutate(d):
-            d["refused"][key] = {"ts": ts, "reason": str(reason)[:200]}
+            row = {"ts": ts, "reason": str(reason)[:200]}
+            if body_sha:
+                row["body_sha"] = body_sha
+            d["refused"][key] = row
         self._update(mutate)
 
     def mark_nightly(self, slot_iso: str, question_hash: str) -> None:
@@ -382,10 +404,18 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
         return out
 
     if kind == "pr-review":
+        body_sha = _sha(params.get("body") or "")
+        # A refusal recorded for a body that has since been edited no longer blocks:
+        # the content hash is part of the refusal, so an edited body retries once.
+        refused_seen = {
+            key: row for key, row in data["refused"].items()
+            if not (isinstance(row, dict) and row.get("body_sha")
+                    and str(row.get("body_sha")) != body_sha)
+        }
         decision = pr_review_due(params.get("repo", ""), params.get("pr_number", ""),
                                  params.get("head_sha", ""), state=params.get("state", "OPEN"),
                                  draft=bool(params.get("draft")),
-                                 seen={**data["pr_seen"], **data["refused"]})
+                                 seen={**data["pr_seen"], **refused_seen})
         out = {"hook": kind, **decision}
         if not decision["due"] or dry_run:
             out["ran"] = False
@@ -393,7 +423,7 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
         context = (
             f"# PR {params.get('repo')}#{params.get('pr_number')}: {params.get('title', '')}\n"
             f"URL: {params.get('url', '')}\nHEAD: {params.get('head_sha', '')}\n\n"
-            f"## Body\n{params.get('body', '')}\n\n## Diff\n"
+            f"## Body\n{body_digest(params.get('body') or '')}\n\n## Diff\n"
             f"{diff_digest(params.get('diff', '') or '')}\n"
         )
         path = _write_context(home_path, f"pr-{decision['key']}", context)
@@ -411,7 +441,7 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
             if not _guard_refusal_is_permanent(exc):
                 raise
             if decision.get("key"):
-                state.mark_refused(decision["key"], now_iso, str(exc))
+                state.mark_refused(decision["key"], now_iso, str(exc), body_sha=body_sha)
             out.update({"ran": False, "refused": str(exc)})
             return out
         if decision.get("key"):

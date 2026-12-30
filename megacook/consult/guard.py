@@ -102,6 +102,27 @@ def scan(text: str) -> list[Finding]:
     return findings
 
 
+def redact(text: str) -> str:
+    """Replace every hard-limit finding with a placeholder, never the matched text.
+
+    For quoted text the seats must still read (a pull-request body, for instance):
+    a finding is neutralised instead of refusing the whole pack.  Anything still
+    judged a finding after redaction is caught by the normal scan.
+    """
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        for rule, pattern, label in _RULES:
+            def _sub(match, rule=rule, label=label):
+                if rule == "credential-assignment":
+                    value = match.group(1) if match.groups() else ""
+                    if _looks_like_code_value(value):
+                        return match.group(0)
+                return f"[redacted: {label}]"
+            line = pattern.sub(_sub, line)
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
 def check_text(text: str, source: str = "") -> None:
     """Raise :class:`PolicyRefusal` if ``text`` contains a hard-limit finding."""
     findings = scan(text)

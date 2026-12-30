@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ def _section(text, name):
     return out
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="abstract unix sockets are Linux-only")
 def test_notify_sends_watchdog_datagram():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     path = f"\0megacook-watchdog-{os.getpid()}"

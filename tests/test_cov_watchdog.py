@@ -2,6 +2,7 @@
 import logging
 import os
 import socket
+import sys
 import threading
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from megacook import watchdog
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="abstract unix sockets are Linux-only")
 def test_notify_sends_to_abstract_socket_and_fails_softly(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     name = f"megacook-wd-cov-{os.getpid()}"

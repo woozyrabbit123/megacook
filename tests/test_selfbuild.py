@@ -233,6 +233,7 @@ def _has_flag(argv, flag, value=None):
     return False
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     work = tmp_path / "wt"
     work.mkdir()

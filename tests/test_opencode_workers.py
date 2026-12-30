@@ -100,7 +100,7 @@ def test_run_worker_parses_success_and_writes_answer(tmp_path):
     b = fake_bin(tmp_path, EVENTS_OUT)
     answer = tmp_path / "answer.md"
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, answer_file=str(answer))
+                        opencode_bin=b, answer_file=str(answer), sandbox=False)
     assert result.success and result.rc == 0 and result.text == "ZEN_OK"
     assert result.tokens["total"] == 30 and result.cost == 0.0
     assert result.session_id == "ses_1" and result.error is None
@@ -109,7 +109,8 @@ def test_run_worker_parses_success_and_writes_answer(tmp_path):
 
 def test_run_worker_detects_rate_limit_and_retry_after(tmp_path):
     b = fake_bin(tmp_path, "echo 'Error: 429 rate limit exceeded; retry-after: 45' >&2\nexit 1\n")
-    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b)
+    result = run_worker("opencode/big-pickle", "hello", tmp_path / "work", opencode_bin=b,
+                        sandbox=False)
     assert not result.success and result.rate_limited and result.retry_after == 45.0
     assert "429" in (result.error or "")
 
@@ -118,7 +119,7 @@ def test_run_worker_timeout_kills_process_group(tmp_path):
     b = fake_bin(tmp_path, "sleep 30\n")
     started = time.monotonic()
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=0.4)
+                        opencode_bin=b, timeout=0.4, sandbox=False)
     assert result.timed_out and not result.success and result.rc == -9
     assert time.monotonic() - started < 10
 
@@ -386,6 +387,7 @@ def test_config_defaults_and_metered_model_refusal():
         "opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"]
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_cli_opencode_models_and_run(monkeypatch, capsys, cfg, store, tmp_path):
     import megacook.store as store_mod
     cfg["opencode_workers"]["bin"] = fake_bin(tmp_path, MODELS_OUT + "\n" + EVENTS_OUT)
@@ -410,6 +412,7 @@ def test_cli_opencode_models_and_run(monkeypatch, capsys, cfg, store, tmp_path):
 
 # ----------------------------------------------------------------- sandbox
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_sandbox_argv_masks_home_and_forward_only_explicit_env(tmp_path):
     from megacook.opencode_workers import sandbox_argv
 
@@ -441,6 +444,7 @@ def test_sandbox_argv_masks_home_and_forward_only_explicit_env(tmp_path):
     assert argv_default.count("--setenv") == 4  # only PATH/HOME/TMPDIR/LANG
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_sandbox_argv_resolves_tilde_home_and_rejects_dangerous_workdirs(tmp_path, monkeypatch):
     from megacook.opencode_workers import sandbox_argv
 

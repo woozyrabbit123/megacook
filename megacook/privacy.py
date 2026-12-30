@@ -8,6 +8,9 @@ from pathlib import Path
 from .sendguard import kill_switch_active
 
 PRIVATE_VALUES = {"private", "1", "true", "yes"}
+# System-wide kill switch: honoured whatever security.kill_switch_path says, so an
+# administrator can stop a user-layout router (kill switch at ~/.config/megacook).
+SYSTEM_KILL_SWITCH = "/etc/megacook/kill-switch"
 PUBLIC_TRUST = {"", "public", "0", "false", "no"}
 # Phone numbers in UK national (0... / +44), US (555-123-4567, (555) 123-4567,
 # +1 555 123 4567), Australian ((02) 1234 5678, +61 412 345 678) and other E.164
@@ -481,4 +484,9 @@ def kill_switch_on(cfg) -> bool:
     env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()
     if env_flag in PRIVATE_VALUES:
         return True
-    return kill_switch_active(path)
+    if kill_switch_active(path):
+        return True
+    # System-wide optional override: an administrator can stop every router,
+    # whatever security.kill_switch_path points at (e.g. the user-layout path
+    # ~/.config/megacook/kill-switch), by creating /etc/megacook/kill-switch.
+    return kill_switch_active(SYSTEM_KILL_SWITCH)

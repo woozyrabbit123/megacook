@@ -39,7 +39,7 @@ bash install.sh
 
 ## 2. Layouts
 
-**User layout (default).** Config at `~/.config/megacook/config.toml`, mode 0444 in a 0555 directory; no sudo is used anywhere. The router refuses a config its service user can write, so the config directory stays read-only and the user services are started with `MEGACOOK_DEV_CONFIG=1` (a systemd drop-in written by the installer, `megacook-router.service.d/override.conf` etc.). `security.kill_switch_path` is pointed at `~/.config/megacook/kill-switch` in this layout so the switch is reachable without sudo. To change anything:
+**User layout (default).** Config at `~/.config/megacook/config.toml`, mode 0444 in a 0555 directory; no sudo is used anywhere. The router refuses a config its service user can write, so the config directory stays read-only and the user services are started with `MEGACOOK_DEV_CONFIG=1` (a systemd drop-in written by the installer, `megacook-router.service.d/override.conf` etc.). `security.kill_switch_path` is pointed at `~/.config/megacook/kill-switch` in this layout so the switch is reachable without sudo; a file at `/etc/megacook/kill-switch` is also honoured (an administrator's override for every layout). To change anything:
 
 ```bash
 chmod u+w ~/.config/megacook       # and chmod u+w the file itself if you edit config.toml

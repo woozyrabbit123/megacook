@@ -353,6 +353,8 @@ max_bytes = 8388608
 [security]
 # Create this file to refuse all external model calls (and, when integrated, sends).
 # Place it where agents cannot remove it. Existence of the file activates the switch.
+# /etc/megacook/kill-switch is always honoured too (system-wide override for the
+# user layout, where kill_switch_path points at ~/.config/megacook/kill-switch).
 kill_switch_path = "/etc/megacook/kill-switch"
 # off disables inspection. enforce (default) checks model-proposed send tools
 # against the owner allowlist and replaces a refused call with an assistant message.

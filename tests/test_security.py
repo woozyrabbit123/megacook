@@ -148,6 +148,30 @@ def test_kill_switch_refuses_model_calls_and_sends(cfg, router, upstream, tmp_pa
         guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "k1")
 
 
+def test_system_kill_switch_overrides_configured_user_path(cfg, router, upstream, tmp_path, monkeypatch):
+    from megacook import privacy
+
+    user_switch = tmp_path / "user-kill-switch"
+    cfg["security"]["kill_switch_path"] = str(user_switch)
+    system_switch = tmp_path / "system-kill-switch"
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(system_switch))
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    assert privacy.kill_switch_on(cfg) is False
+
+    system_switch.write_text("stop\n")
+    with pytest.raises(RequestError) as e:
+        router.complete(request("groq/openai/gpt-oss-20b"))
+    assert e.value.code == "kill_switch"
+    assert upstream.calls == []
+
+    guard = SendGuard(OWNER, tmp_path / "keys.sqlite3", kill_switch_path=str(user_switch))
+    with pytest.raises(SendGuardError, match="kill switch"):
+        guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "k2")
+
+    system_switch.unlink()
+    assert privacy.kill_switch_on(cfg) is False
+
+
 def test_sendguard_normalizes_and_enforces_owner(tmp_path):
     store = tmp_path / "keys.sqlite3"
     guard = SendGuard(OWNER, store, plus_addressing="exact")

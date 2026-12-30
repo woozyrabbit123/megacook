@@ -197,7 +197,8 @@ def _clean_env(env: dict | None = None) -> dict:
     # needed by the CLI; never hand it (or router provider secrets) to a worker.
     base.pop("PYTHONPATH", None)
     for name in list(base):
-        if name.startswith("MEGACOOK_") or name == "OPENCODE_GO_API_KEY":
+        if name.startswith(("MEGACOOK_", "HERMES_", "BIGZ_", "GH_", "GITHUB_", "ZENITH_")) \
+                or name == "OPENCODE_GO_API_KEY":
             base.pop(name, None)
     return base
 

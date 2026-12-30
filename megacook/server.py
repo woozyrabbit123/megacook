@@ -104,11 +104,15 @@ class ConfigWatcher(threading.Thread):
         sig = self._stat()
         if sig == self.signature:
             return
-        self.signature = sig
         if sig is None:
+            self.signature = sig
             self.router.cfg_error = f"config file missing: {self.path}"
             return
-        self.router.reload_config(self.path)
+        # Only latch the new signature once the reload succeeds: a transient
+        # failure (e.g. an editor mid-save, or a mode not yet locked down) must
+        # not pin cfg_error forever when the file changes no further.
+        if self.router.reload_config(self.path):
+            self.signature = sig
 
     def run(self):
         while not self.stop_event.wait(self.interval):

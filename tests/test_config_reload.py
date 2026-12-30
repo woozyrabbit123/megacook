@@ -105,7 +105,25 @@ def test_watcher_reloads_on_file_change(tmp_path, router, cfg):
     assert not watcher.is_alive()
 
 
-def test_http_health_and_models_refuse_on_config_error(tmp_path, router):
+def test_watcher_retries_after_transient_unwritable_config(tmp_path, router, cfg):
+    """A poll that lands mid-edit (file not yet locked down) must not pin the error."""
+    p = tmp_path / "config.toml"
+    write_config(p, cfg["server"]["state_dir"])
+    router.config_path = str(p)
+    watcher = ConfigWatcher(router, str(p), interval=0.02)
+    unlock(p)
+    p.write_text(p.read_text().replace("max_attempts_per_task = 6", "max_attempts_per_task = 3", 1))
+    watcher.check_once()
+    assert router.config_reloads == 0
+    assert router.cfg_error and "must not be writable" in router.cfg_error
+    lock(p)
+    watcher.check_once()
+    assert router.config_reloads == 1
+    assert router.cfg_error is None
+    assert router.cfg["limits"]["max_attempts_per_task"] == 3
+
+
+def test_http_health_and_models_refuse_on_config_error(tmp_path, router, cfg):
     server = make_server(router, port=0)
     t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()

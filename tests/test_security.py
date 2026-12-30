@@ -245,6 +245,65 @@ def test_kill_switch_path_shapes(tmp_path, monkeypatch):
     assert kill_switch_active(Path("~/home-kill-switch")) is True
 
 
+def test_kill_switch_edge_paths_fail_closed(tmp_path, monkeypatch):
+    from megacook.sendguard import kill_switch_active
+
+    # Trailing slash: a missing path is OFF, but a present switch (file or
+    # directory) written with a trailing slash must still read ON.
+    absent = tmp_path / "no-such-switch"
+    assert kill_switch_active(f"{absent}/") is False
+    switch = tmp_path / "slash-kill-switch"
+    switch.write_text("stop\n")
+    assert kill_switch_active(f"{switch}/") is True
+    dir_switch = tmp_path / "dir-kill-switch"
+    dir_switch.mkdir()
+    assert kill_switch_active(f"{dir_switch}/") is True
+
+    # Dotted and parent-relative segments resolve to the same entry.
+    assert kill_switch_active(f"{tmp_path}/./no-such-switch") is False
+    assert kill_switch_active(str(tmp_path / "." / "slash-kill-switch")) is True
+    assert kill_switch_active(str(tmp_path / "missing-dir" / ".." / "slash-kill-switch")) is True
+
+    # Unresolvable ~ (no HOME, no passwd entry) cannot be checked -> ON.
+    import pwd
+
+    monkeypatch.delenv("HOME", raising=False)
+
+    def no_passwd(*args, **kwargs):
+        raise KeyError("no passwd entry")
+
+    monkeypatch.setattr(pwd, "getpwuid", no_passwd)
+    assert kill_switch_active("~/kill-switch") is True
+    monkeypatch.setattr(pwd, "getpwnam", no_passwd)
+    assert kill_switch_active("~nosuchuser_xyz/kill-switch") is True
+
+    # Embedded NUL cannot be lstat'ed (ValueError) -> ON.
+    assert kill_switch_active(f"{tmp_path}/bad\x00name") is True
+
+    # ELOOP in a directory component -> ON.
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    assert kill_switch_active(loop_a / "kill-switch") is True
+
+    # lstat is kept: a dangling symlink is still a switch someone put there.
+    dangling = tmp_path / "dangling-edge-switch"
+    dangling.symlink_to(tmp_path / "gone-target")
+    assert dangling.is_symlink() and not dangling.exists()
+    assert kill_switch_active(dangling) is True
+
+
+def test_kill_switch_value_error_from_lstat_fails_closed(tmp_path, monkeypatch):
+    from megacook import sendguard
+
+    def bad(target, *a, **kw):
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(sendguard, "_lstat_switch", bad)
+    assert sendguard.kill_switch_active(tmp_path / "switch") is True
+
+
 def test_sendguard_normalizes_and_enforces_owner(tmp_path):
     store = tmp_path / "keys.sqlite3"
     guard = SendGuard(OWNER, store, plus_addressing="exact")

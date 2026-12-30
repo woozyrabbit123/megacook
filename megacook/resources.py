@@ -284,8 +284,9 @@ def plan(facts: dict) -> dict:
                      "the autoscaler will hold at its RAM safety cap")
     if facts.get("container") and mem.get("cgroup_limit_mb"):
         notes.append(f"container memory limit {mem['cgroup_limit_mb']} MB used instead of host RAM")
-    if facts["keys"]["ready_providers"]:
-        notes.append("provider keys ready: " + ", ".join(facts["keys"]["ready_providers"]))
+    ready = list(facts["keys"]["ready_providers"])
+    if ready:
+        notes.append("provider keys ready: " + ", ".join(ready))
     else:
         notes.append("no default provider has a key yet: add one to ~/.config/megacook/env")
     return {
@@ -295,6 +296,8 @@ def plan(facts: dict) -> dict:
         "reserve_mb": reserve_mb,
         "caps": {"cpu": cpu_cap, "ram": ram_cap},
         "local_model": local_model_plan(facts.get("gpu") or {}, ram),
+        "providers_ready": ready,
+        "has_ready_provider": bool(ready),
         "notes": notes,
     }
 

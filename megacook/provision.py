@@ -197,7 +197,7 @@ class Installer:
     def __init__(self, src, home=None, env=None, run=None, which=None, out=None,
                  facts=None, dry_run=False, no_start=False, system_mode=False,
                  force_config=False, env_file=None, config_template=None,
-                 platform_info=None, pid=None, uid=None, python=None):
+                 platform_info=None, probes=None, pid=None, uid=None, python=None):
         self.src = Path(src).resolve()
         self.home = Path(home or Path.home()).resolve()
         self.env = dict(os.environ if env is None else env)
@@ -211,6 +211,10 @@ class Installer:
         self.env_file = env_file
         self.config_template = config_template
         self.platform_info = platform_info
+        # Extra/injected resources.detect() keyword arguments (read, exists,
+        # logical, darwin_memory, ...).  Tests use this seam to simulate any
+        # machine class without touching the host.
+        self.probes = dict(probes or {})
         self.pid = pid
         self.uid = uid
         self._python = python
@@ -253,6 +257,7 @@ class Installer:
                   "env_file": self.env_file}
         if self.platform_info:
             kwargs.update(self.platform_info)
+        kwargs.update(self.probes)
         return kwargs
 
     # -- steps ------------------------------------------------------------

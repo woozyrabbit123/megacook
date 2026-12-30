@@ -13,6 +13,28 @@
 >   and scales down safely with brakes.
 > - **Gets it DONE** — nothing counts without proof; the eval harness keeps score rising.
 
+### Auto-detect sizing
+
+`install.sh` probes CPU, RAM, GPU/VRAM and provider key names, then writes the
+chosen worker counts into `[autoscaler]`. These four machine classes are pinned
+in `tests/test_install_autodetect.py`:
+
+| machine class | detected probe | `worker_mb` / `reserve_mb` | `max_workers` | local model |
+|---|---|---|---|---|
+| Raspberry Pi 3-class | 4 threads, 1 GB RAM, no GPU (aarch64) | 256 / 384 | 2 (cpu cap 2, ram cap 2) | none (no GPU) |
+| Laptop | 8 threads, 16 GB RAM, no GPU | 512 / 2048 | 4 (cpu cap 4, ram cap 28) | none (no GPU) |
+| Gaming box | 8 threads, 16 GB RAM, 12 GB NVIDIA VRAM | 512 / 2048 | 4 (cpu cap 4, ram cap 28) | medium ~8B q4 |
+| Big server | 64 threads, 128 GB RAM, 24 GB NVIDIA VRAM | 512 / 4096 | 32 (cpu cap 32, ram cap 248; hard cap 32) | large ~32B q4 |
+
+Under 640 MB RAM the plan holds at `max_workers = 1` and adds a below-reserve
+note. Provider keys are detected by **name only** and change the plan without
+changing the hardware worker counts or local-model tier: absent keys give
+`providers_ready = []` / `has_ready_provider = false` and the "no default
+provider has a key yet" note; a ready key such as `OPENROUTER_API_KEY` gives
+`providers_ready = ["openrouter"]` / `has_ready_provider = true` and a "provider
+keys ready" note and install-report line. Key values are never printed or
+written to the plan.
+
 A small, **free-only** local LLM router and quota-aware worker autoscaler for Linux.
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.

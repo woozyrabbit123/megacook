@@ -138,7 +138,7 @@ def test_run_worker_aborts_hung_free_limit_error_event(tmp_path):
     b = fake_bin(tmp_path, body)
     started = time.monotonic()
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=60)
+                        opencode_bin=b, timeout=60, sandbox=False)
     elapsed = time.monotonic() - started
     assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
     assert result.rate_limited and not result.success and not result.timed_out
@@ -156,7 +156,7 @@ def test_run_worker_aborts_hung_free_limit_stderr_log(tmp_path):
     b = fake_bin(tmp_path, body)
     started = time.monotonic()
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=60)
+                        opencode_bin=b, timeout=60, sandbox=False)
     elapsed = time.monotonic() - started
     assert elapsed < 5, f"waited {elapsed:.1f}s for a hung worker"
     assert result.rate_limited and result.retry_after == 45.0
@@ -170,7 +170,7 @@ def test_run_worker_completed_while_logging_429_stays_success(tmp_path, cfg, sto
     body = EVENTS_OUT + "echo 'ERROR 429 rate limit; retrying' >&2\n"
     b = fake_bin(tmp_path, body)
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=10)
+                        opencode_bin=b, timeout=10, sandbox=False)
     assert result.success and result.rc == 0, result
     assert result.text == "ZEN_OK"
     assert not result.rate_limited
@@ -217,7 +217,7 @@ def test_run_worker_delayed_completion_after_429_retrying_stays_success(tmp_path
     )
     b = fake_bin(tmp_path, body)
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=10)
+                        opencode_bin=b, timeout=10, sandbox=False)
     assert result.success and result.rc == 0, result
     assert result.text == "ZEN_OK"
     assert not result.rate_limited
@@ -236,7 +236,7 @@ def test_run_worker_delayed_completion_after_nonterminal_429_event_stays_success
     )
     b = fake_bin(tmp_path, body)
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=10)
+                        opencode_bin=b, timeout=10, sandbox=False)
     assert result.success and result.rc == 0, result
     assert result.text == "ZEN_OK"
     assert not result.rate_limited
@@ -250,7 +250,7 @@ def test_run_worker_failure_after_429_retrying_is_still_rate_limited(tmp_path):
     )
     b = fake_bin(tmp_path, body)
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=10)
+                        opencode_bin=b, timeout=10, sandbox=False)
     assert not result.success and result.rc == 1
     assert result.rate_limited
 
@@ -265,7 +265,7 @@ def test_run_worker_answer_text_mentioning_usage_limit_is_not_rate_limited(tmp_p
     )
     b = fake_bin(tmp_path, body)
     result = run_worker("opencode/big-pickle", "hello", tmp_path / "work",
-                        opencode_bin=b, timeout=10)
+                        opencode_bin=b, timeout=10, sandbox=False)
     assert result.success and not result.rate_limited
     assert "usage limit" in result.text
 

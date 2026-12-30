@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "megacook"
 version = "0.2.0"
 description = "Free-only local LLM router and worker autoscaler"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
 

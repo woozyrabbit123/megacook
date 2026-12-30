@@ -1,0 +1,569 @@
+"""Install megacook on this machine — the logic behind ``install.sh``.
+
+``install.sh`` only finds Python 3.11+ and runs this module from the source
+tree, so every step below is plain Python and testable:
+
+    python3 -m megacook.provision --src <checkout> [--dry-run] [--no-start]
+                                  [--system] [--force-config]
+
+What it does, in order:
+
+1. detects CPU / RAM / GPU / provider keys (:mod:`megacook.resources`) and
+   prints the sizing plan it will write into ``[autoscaler]``;
+2. installs the runtime under ``~/.local/share/megacook`` (venv when Python's
+   ``venv`` module works, a plain site directory otherwise) and the
+   ``~/.local/bin/megacook`` launcher;
+3. writes the config from the shipped template with the detected
+   ``max_workers`` / ``min_workers`` / ``worker_mb`` / ``reserve_mb``;
+4. wires the service manager it found: systemd user units (Linux, WSL with
+   systemd), launchd LaunchAgents (macOS), or no services at all (containers,
+   WSL without systemd) where it prints the two commands to run by hand.
+
+Two layouts:
+
+* **user** (default): config at ``~/.config/megacook/config.toml``, read-only
+  to the user, services run with ``MEGACOOK_DEV_CONFIG=1`` (same layout the
+  live rig runs).  No sudo anywhere.
+* **system** (``--system``): the classic root-owned ``/etc/megacook/config.toml``
+  and unmodified systemd units; needs ``sudo``.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from . import resources
+
+ROOT = Path(__file__).resolve().parent
+SYSTEM_CONFIG = "/etc/megacook/config.toml"
+SYSTEM_CONFIG_DIR = "/etc/megacook"
+USER_CONFIG_REF = "%h/.config/megacook/config.toml"
+USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
+
+UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+         "megacook-heartbeat.service", "megacook-backup.service",
+         "megacook-backup.timer", "megacook-alert@.service")
+# Units that load the config file: they get the dev-config drop-in in user mode.
+CONFIG_UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+                "megacook-heartbeat.service", "megacook-backup.service",
+                "megacook-alert@.service")
+LAUNCHD_LABELS = {"router": "com.megacook.router", "autoscaler": "com.megacook.autoscaler"}
+
+ENV_TEMPLATE = """\
+# megacook provider keys. Keep this file chmod 600.
+# Use one existing account per provider. Leave unused providers empty.
+OPENROUTER_API_KEY=
+NOUS_API_KEY=
+GROQ_API_KEY=
+CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ACCOUNT_ID=
+GEMINI_API_KEY=
+NVIDIA_API_KEY=
+# Shared by both machines when heartbeat is enabled. Never commit this value.
+MEGACOOK_HEARTBEAT_SECRET=
+COHERE_API_KEY=
+ZAI_API_KEY=
+"""
+
+DEV_DROPIN = "[Service]\nEnvironment=MEGACOOK_DEV_CONFIG=1\n"
+
+
+# --------------------------------------------------------------------------
+# Pure helpers (no filesystem side effects beyond the paths given)
+# --------------------------------------------------------------------------
+
+def render_unit(text: str, config_ref: str) -> str:
+    """Point a unit template at this layout's config file."""
+    return text.replace(SYSTEM_CONFIG, config_ref)
+
+
+def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
+    """Unit files and drop-ins for ~/.config/systemd/user.
+
+    Returns ``{"units": {name: text}, "dropins": {relative_path: text}}``.
+    """
+    template_dir = Path(template_dir)
+    units, dropins = {}, {}
+    for name in UNITS:
+        text = (template_dir / name).read_text(encoding="utf-8")
+        units[name] = render_unit(text, config_ref)
+        if dev_override and name in CONFIG_UNITS:
+            dropins[f"{name}.d/override.conf"] = DEV_DROPIN
+    return {"units": units, "dropins": dropins}
+
+
+def launchd_plist(label: str, args, env: dict, log_dir) -> str:
+    """A LaunchAgent that keeps the service alive, as a plist XML string."""
+    log_dir = Path(log_dir)
+    body = {
+        "Label": label,
+        "ProgramArguments": [str(a) for a in args],
+        "EnvironmentVariables": {str(k): str(v) for k, v in env.items()},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(log_dir / f"{label}.out.log"),
+        "StandardErrorPath": str(log_dir / f"{label}.err.log"),
+    }
+    return plistlib.dumps(body, fmt=plistlib.FMT_XML).decode("utf-8")
+
+
+def user_config_text(template_text: str, pl: dict) -> str:
+    """Config for the user layout: detected autoscaler numbers + a kill switch
+    the user can actually reach without sudo."""
+    text = resources.apply_plan(template_text, {
+        "min_workers": pl["min_workers"], "max_workers": pl["max_workers"],
+        "worker_mb": pl["worker_mb"], "reserve_mb": pl["reserve_mb"],
+    })
+    return resources.set_config_value(text, "security", "kill_switch_path", USER_KILL_SWITCH)
+
+
+def system_config_text(template_text: str, pl: dict) -> str:
+    return resources.apply_plan(template_text, {
+        "min_workers": pl["min_workers"], "max_workers": pl["max_workers"],
+        "worker_mb": pl["worker_mb"], "reserve_mb": pl["reserve_mb"],
+    })
+
+
+def launcher_text(python: str, extra_args=()) -> str:
+    """Executable script that runs megacook.cli with an isolated interpreter."""
+    head = f"#!{python}"
+    if extra_args:
+        head += " " + " ".join(extra_args)
+    return head + "\nfrom megacook.cli import main\nraise SystemExit(main())\n"
+
+
+def runner_text(site_dir) -> str:
+    """Standalone runner for the no-venv fallback (isolated mode drops sys.path[0])."""
+    return (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(site_dir)!r})\n"
+        "from megacook.cli import main\n"
+        "raise SystemExit(main())\n"
+    )
+
+
+def shell_launcher_text(python: str, runner) -> str:
+    """POSIX launcher: a shebang line carries only one argument, so use sh."""
+    return f'#!/bin/sh\nexec "{python}" -I "{runner}" "$@"\n'
+
+
+def _relax_permissions(root: Path) -> None:
+    """copy2 preserves source modes; a read-only source dir would make the next
+    install unable to replace the copy, so normalise to 0755 dirs / 0644 files."""
+    for dirpath, _dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, 0o755)
+        for name in filenames:
+            try:
+                os.chmod(os.path.join(dirpath, name), 0o644)
+            except OSError:
+                pass
+
+
+def copy_package(src: Path, site: Path) -> None:
+    """Copy the megacook package (no bytecode) over the installed copy."""
+    new = site / "megacook.new"
+    if new.exists():
+        _relax_permissions(new)
+        shutil.rmtree(new)
+    shutil.copytree(src, new, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _relax_permissions(new)
+    old = site / "megacook"
+    if old.exists():
+        _relax_permissions(old)
+        shutil.rmtree(old)
+    new.rename(old)
+
+
+class Result:
+    """The bits of subprocess.CompletedProcess the installer reads."""
+
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+# --------------------------------------------------------------------------
+# Installer
+# --------------------------------------------------------------------------
+
+class Installer:
+    def __init__(self, src, home=None, env=None, run=None, which=None, out=None,
+                 facts=None, dry_run=False, no_start=False, system_mode=False,
+                 force_config=False, env_file=None, config_template=None,
+                 platform_info=None, pid=None, uid=None, python=None):
+        self.src = Path(src).resolve()
+        self.home = Path(home or Path.home()).resolve()
+        self.env = dict(os.environ if env is None else env)
+        self._run = run or self._default_run
+        self._which = which or shutil.which
+        self.out = out or print
+        self.dry_run = dry_run
+        self.no_start = no_start
+        self.system_mode = system_mode
+        self.force_config = force_config
+        self.env_file = env_file
+        self.config_template = config_template
+        self.platform_info = platform_info
+        self.pid = pid
+        self.uid = uid
+        self._python = python
+
+        self.share = self.home / ".local/share/megacook"
+        self.conf = self.home / ".config/megacook"
+        self.venv = self.share / "venv"
+        self.state = self.home / ".local/state/megacook"
+        self.bin_dir = self.home / ".local/bin"
+        self.bin = self.bin_dir / "megacook"
+        self.units_dir = self.home / ".config/systemd/user"
+        self.agents_dir = self.home / "Library/LaunchAgents"
+        self.user_config = self.conf / "config.toml"
+        self.resources_report = self.state / "resources.json"
+
+        self.facts = facts
+        self.pl = {}
+        self.launcher = None
+        self.python = None
+        self.config_path = None
+
+    # -- plumbing ---------------------------------------------------------
+
+    def _default_run(self, args, **kwargs):
+        kwargs.setdefault("capture_output", True)
+        kwargs.setdefault("text", True)
+        return subprocess.run(args, **kwargs)
+
+    def run(self, args, check=True, **kwargs):
+        res = self._run(list(args), **kwargs)
+        if check and res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip().splitlines()
+            tail = detail[-1] if detail else ""
+            raise RuntimeError(f"command failed ({res.returncode}): {' '.join(args)}"
+                               + (f" — {tail}" if tail else ""))
+        return res
+
+    def _detect_kwargs(self):
+        kwargs = {"env": self.env, "which": self._which, "run": self._run,
+                  "env_file": self.env_file}
+        if self.platform_info:
+            kwargs.update(self.platform_info)
+        return kwargs
+
+    # -- steps ------------------------------------------------------------
+
+    def step_detect(self):
+        if self.facts is None:
+            self.facts = resources.detect(**self._detect_kwargs())
+        self.pl = resources.plan(self.facts)
+        self.out(resources.report(self.facts, self.pl).rstrip("\n"))
+        return self.pl
+
+    def step_dirs(self):
+        for path in (self.share, self.bin_dir, self.state):
+            path.mkdir(parents=True, exist_ok=True)
+        self.conf.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        os.chmod(self.conf, 0o700)
+
+    def step_env_file(self):
+        path = self.conf / "env"
+        if path.exists():
+            os.chmod(path, 0o600)
+            return False
+        path.write_text(ENV_TEMPLATE, encoding="utf-8")
+        os.chmod(path, 0o600)
+        return True
+
+    def step_runtime(self):
+        """venv (preferred) or the plain-site fallback; then the launcher."""
+        uninstall = self.src / "uninstall.sh"
+        if uninstall.exists():
+            shutil.copy2(uninstall, self.share / "uninstall.sh")
+            os.chmod(self.share / "uninstall.sh", 0o755)
+        python = self._python or sys.executable
+        use_venv = (self.venv / "bin/python").exists()
+        if not use_venv:
+            res = self._run([python, "-m", "venv", "--without-pip", str(self.venv)])
+            use_venv = res.returncode == 0 and (self.venv / "bin/python").exists()
+        if use_venv:
+            venv_python = str(self.venv / "bin/python")
+            purelib = self.run([venv_python, "-c",
+                                "import sysconfig; print(sysconfig.get_paths()['purelib'])"])
+            site = Path(purelib.stdout.strip())
+            site.mkdir(parents=True, exist_ok=True)
+            copy_package(self.src / "megacook", site)
+            launcher = self.venv / "bin/megacook"
+            launcher.write_text(launcher_text(venv_python, ("-I",)), encoding="utf-8")
+            os.chmod(launcher, 0o755)
+            self.python = venv_python
+            self.launcher = launcher
+            self.out(f"runtime: venv at {self.venv}")
+        else:
+            site = self.share / "lib"
+            site.mkdir(parents=True, exist_ok=True)
+            copy_package(self.src / "megacook", site)
+            runner = site / "run_megacook.py"
+            runner.write_text(runner_text(site), encoding="utf-8")
+            launcher = self.share / "megacook-runner"
+            launcher.write_text(shell_launcher_text(python, runner), encoding="utf-8")
+            os.chmod(launcher, 0o755)
+            self.python = python
+            self.launcher = launcher
+            self.out(f"runtime: python venv unavailable, installed to {site}")
+        self._link_launcher(launcher)
+
+    def _link_launcher(self, launcher: Path):
+        if self.bin.exists() or self.bin.is_symlink():
+            if self.bin.is_symlink() and os.readlink(self.bin) == str(launcher):
+                return
+            self.out(f"note: {self.bin} exists and was left alone; use {launcher}")
+            return
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.bin.symlink_to(launcher)
+
+    @staticmethod
+    def _backup_stamp():
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    def step_config(self):
+        """Write the config for the chosen layout; keep an existing one unless asked."""
+        template = self.config_template
+        if template is None:
+            template = (self.src / "megacook/config.toml").read_text(encoding="utf-8")
+        if self.system_mode:
+            text = system_config_text(template, self.pl)
+            self._system_config(text)
+            return
+        target = self.user_config
+        if target.exists() and not self.force_config:
+            self.config_path = target
+            os.chmod(self.conf, 0o555)
+            self.out(f"config: kept existing {target} (pass --force-config to rewrite it)")
+            self._write_report()
+            return
+        text = user_config_text(template, self.pl)
+        self.conf.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.conf, 0o700)
+        if target.exists():
+            os.chmod(target, 0o600)
+            backup = target.with_name(f"{target.name}.bak-{self._backup_stamp()}")
+            shutil.copy2(target, backup)
+            os.chmod(backup, 0o600)
+            self.out(f"config: backed up the previous config to {backup}")
+        target.write_text(text, encoding="utf-8")
+        os.chmod(target, 0o444)
+        os.chmod(self.conf, 0o555)
+        self.config_path = target
+        self.out(f"config: {target} (mode 0444; edit with chmod u+w {self.conf} first)")
+        self._write_report()
+
+    def _write_report(self):
+        import json
+        self.state.mkdir(parents=True, exist_ok=True)
+        if self.resources_report.exists():
+            os.chmod(self.resources_report, 0o600)
+        self.resources_report.write_text(
+            json.dumps({"facts": self.facts, "plan": self.pl}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        os.chmod(self.resources_report, 0o444)
+
+    def _system_config(self, text: str):
+        sudo = self._which("sudo")
+        if not sudo:
+            raise RuntimeError("--system needs sudo; use the default user layout instead")
+        self.config_path = Path(SYSTEM_CONFIG)
+        if Path(SYSTEM_CONFIG).exists() and not self.force_config:
+            self.out(f"config: kept existing {SYSTEM_CONFIG} (pass --force-config to rewrite it)")
+            self._write_report()
+            return
+        if Path(SYSTEM_CONFIG).exists():
+            backup = f"{SYSTEM_CONFIG}.bak-{self._backup_stamp()}"
+            self.run([sudo, "cp", "-a", SYSTEM_CONFIG, backup])
+            self.out(f"config: backed up the previous config to {backup}")
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False,
+                                         dir=str(self.state)) as fh:
+            fh.write(text)
+            tmp = Path(fh.name)
+        try:
+            os.chmod(tmp, 0o600)
+            self.run([sudo, "install", "-d", "-o", "root", "-g", "root", "-m", "755",
+                      SYSTEM_CONFIG_DIR])
+            self.run([sudo, "install", "-o", "root", "-g", "root", "-m", "644", str(tmp),
+                      SYSTEM_CONFIG])
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.out(f"config: {SYSTEM_CONFIG} (root-owned, mode 0644)")
+        self._write_report()
+
+    def step_services(self):
+        init = self.facts.get("init")
+        if init == "systemd":
+            self._install_systemd()
+        elif init == "launchd":
+            self._install_launchd()
+        else:
+            self._print_manual_start()
+        return init
+
+    def _install_systemd(self):
+        conf_ref = SYSTEM_CONFIG if self.system_mode else USER_CONFIG_REF
+        rendered = render_units(self.src / "systemd", conf_ref, dev_override=not self.system_mode)
+        self.units_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in rendered["units"].items():
+            path = self.units_dir / name
+            path.write_text(text, encoding="utf-8")
+            os.chmod(path, 0o644)
+        for rel, text in rendered["dropins"].items():
+            path = self.units_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.out(f"systemd: wrote {len(rendered['units'])} units to {self.units_dir}")
+        if self.no_start:
+            self.out("systemd: --no-start given; units written but not enabled or started")
+            return
+        self.run(["systemctl", "--user", "daemon-reload"])
+        self.run(["systemctl", "--user", "enable", "megacook-router.service",
+                  "megacook-autoscaler.service", "megacook-backup.timer"])
+        self.run(["systemctl", "--user", "restart", "megacook-router.service",
+                  "megacook-autoscaler.service"])
+        self.run(["systemctl", "--user", "start", "megacook-backup.timer"])
+        self.out("systemd: enabled and started router + autoscaler (+ backup timer)")
+        if self._which("loginctl"):
+            res = self.run(["loginctl", "enable-linger", self._user_name()], check=False)
+            if res.returncode != 0:
+                self.out(f"systemd: could not enable linger; retry: sudo loginctl enable-linger "
+                         f"{self._user_name()}")
+
+    def _user_name(self):
+        return self.env.get("USER") or os.environ.get("USER") or ""
+
+    def _macos_env(self):
+        env = {"HOME": str(self.home),
+               "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+        if not self.system_mode:
+            env["MEGACOOK_DEV_CONFIG"] = "1"
+        return env
+
+    def _install_launchd(self):
+        logs = self.state / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        self.agents_dir.mkdir(parents=True, exist_ok=True)
+        plists = {}
+        for name, sub in (("router", "router"), ("autoscaler", "autoscaler")):
+            label = LAUNCHD_LABELS[name]
+            text = launchd_plist(label, [str(self.launcher), "--config", str(self.config_path), sub],
+                                 self._macos_env(), logs)
+            path = self.agents_dir / f"{label}.plist"
+            path.write_text(text, encoding="utf-8")
+            plists[name] = path
+        self.out(f"launchd: wrote LaunchAgents to {self.agents_dir}")
+        if self.no_start:
+            self.out("launchd: --no-start given; plists written but not bootstrapped")
+            return
+        uid = self.uid if self.uid is not None else os.getuid()
+        for path in plists.values():
+            self.run(["launchctl", "bootout", f"gui/{uid}/{path.stem}"], check=False)
+            self.run(["launchctl", "bootstrap", f"gui/{uid}", str(path)])
+        self.out("launchd: bootstrapped router + autoscaler")
+
+    def _print_manual_start(self):
+        cmd = (f"MEGACOOK_DEV_CONFIG=1 {self.launcher} --config {self.config_path} router")
+        auto = (f"MEGACOOK_DEV_CONFIG=1 {self.launcher} --config {self.config_path} autoscaler")
+        self.out("services: no systemd user session or launchd here; start by hand:")
+        self.out(f"  {cmd}")
+        self.out(f"  {auto}")
+        if self.facts.get("wsl"):
+            self.out("WSL: enable systemd for the user services — put [boot] systemd=true in "
+                     "/etc/wsl.conf, run `wsl --shutdown` from Windows, then re-run bash install.sh")
+
+    def step_verify(self):
+        cfg = str(self.config_path)
+        env = dict(self.env)
+        if not self.system_mode:
+            env["MEGACOOK_DEV_CONFIG"] = "1"
+        # Verify through the installed launcher, not ``python -m megacook``:
+        # in the venv-less fallback the package lives in
+        # ~/.local/share/megacook/lib, which only the launcher's runner adds
+        # to sys.path (the system python has no megacook installed).
+        res = self.run([str(self.launcher), "--config", cfg, "check-config"],
+                       check=False, env=env, cwd=self.home)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"check-config failed for {cfg}: {detail}")
+        self.out(f"check-config: OK ({cfg})")
+
+    def summary(self):
+        self.out("")
+        self.out("Installed megacook.")
+        self.out(f"  command:  {self.bin}  (launcher: {self.launcher})")
+        self.out(f"  config:   {self.config_path}")
+        self.out(f"  keys:     {self.conf / 'env'} (chmod 600) — edit to add provider keys")
+        self.out(f"  detected: {self.resources_report}")
+        self.out(f"  autoscaler: max_workers={self.pl['max_workers']} "
+                 f"worker_mb={self.pl['worker_mb']} reserve_mb={self.pl['reserve_mb']} "
+                 f"(starts in dry-run until [autoscaler.adapter] is configured)")
+        self.out("  router:   http://127.0.0.1:8787/v1  (model: auto)")
+        if not self.system_mode:
+            self.out(f"  layout:   user (config read-only; MEGACOOK_DEV_CONFIG=1 in the unit)")
+
+    # -- entry point ------------------------------------------------------
+
+    def run_all(self) -> int:
+        self.step_detect()
+        if self.dry_run:
+            self.out("dry run: detection and plan only, nothing written")
+            return 0
+        self.step_dirs()
+        created = self.step_env_file()
+        if created:
+            self.out(f"keys: wrote empty template {self.conf / 'env'} (chmod 600)")
+        self.step_runtime()
+        self.step_config()
+        self.step_services()
+        self.step_verify()
+        self.summary()
+        return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="install.sh",
+        description="Install megacook on this machine (Linux, macOS, WSL).")
+    parser.add_argument("--src", default=str(ROOT.parent), help=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="detect and print the plan, write nothing")
+    parser.add_argument("--no-start", action="store_true",
+                        help="install files and service definitions but do not start anything")
+    parser.add_argument("--system", dest="system_mode", action="store_true",
+                        help="classic layout: root-owned /etc/megacook/config.toml (needs sudo)")
+    parser.add_argument("--force-config", action="store_true",
+                        help="rewrite an existing config instead of keeping it")
+    parser.add_argument("--env-file", help="provider key file to read for key detection")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    installer = Installer(args.src, dry_run=args.dry_run, no_start=args.no_start,
+                          system_mode=args.system_mode, force_config=args.force_config,
+                          env_file=args.env_file)
+    try:
+        return installer.run_all()
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"install failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

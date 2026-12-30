@@ -156,6 +156,10 @@ per task):
   under `drop`, the ones that earned their place under `keep`
 - **routing** — per task type (`bug`, `design`, `research`): council wins vs solo
   wins → `council`, `solo` or `hold`
+- **voided rounds** — a round whose latest row carries a non-empty
+  `served_by_mismatches` (a role was served by a substituted model, so family
+  distinctness is lost) is excluded from every score above and listed under
+  `voided` / `tasks_voided`; the markdown roll-up names the voided tasks.
 
 ## Evidence classes
 

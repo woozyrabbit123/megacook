@@ -233,6 +233,7 @@ def _has_flag(argv, flag, value=None):
     return False
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     work = tmp_path / "wt"
     work.mkdir()
@@ -912,6 +913,22 @@ def test_sd_notify_sends_ready_watchdog_stopping(tmp_path, monkeypatch):
     finally:
         srv.close()
     assert sd_notify("READY=1", sock_path=socks[1]) is False
+
+
+def test_watchdog_does_not_shadow_thread_internals(tmp_path):
+    # Thread.join() calls self._stop() on Python <=3.12, so storing an Event
+    # under that name turns join() into TypeError: 'Event' is not callable.
+    # Assert no Watchdog instance attribute shadows a callable Thread member.
+    wd = Watchdog(interval=1.0, notify_fn=lambda *_: None)
+    for name in dir(threading.Thread):
+        if name in vars(wd) and callable(getattr(threading.Thread, name, None)):
+            assert callable(vars(wd)[name]), f"Watchdog shadows Thread.{name}"
+    assert "_stop" not in vars(wd)
+    assert isinstance(wd._stop_event, threading.Event)
+    wd.start()
+    wd.stop()
+    wd.join(timeout=2)
+    assert not wd.is_alive()
 
 
 def test_watchdog_thread_ticks_until_stopped(tmp_path):

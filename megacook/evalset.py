@@ -1,0 +1,453 @@
+"""Fixed eval-set loader, validator and deterministic grader.
+
+The nightly self-improvement loop scores candidate builds against a versioned
+JSONL eval set (``eval/sets/nightly-v1.jsonl``). Every task carries a
+deterministic, machine-checkable oracle — a regex, exact string, expected file
+or file JSON, or a command run against the candidate's files. Nothing here
+calls a model, the network, or an API key to decide pass/fail.
+
+Schema (one JSON object per line):
+
+    {
+      "id": "<slug, unique in the set>",
+      "prompt": "<task given to the candidate>",
+      "category": "shell|file_edit|code_fix|json_transform|planning|refusal",
+      "difficulty": "easy|medium|hard",
+      "oracle": { "type": "...", ... },
+      "notes": "<optional, free text>"
+    }
+
+Oracle types:
+    regex        {"type":"regex","pattern":"...","flags":"im","forbidden":["..."]}
+                 re.search on candidate output; any forbidden pattern fails.
+    equals       {"type":"equals","expected":"..."}
+                 output.strip() == expected.strip()
+    contains     {"type":"contains","all":["..."]}
+                 every string appears in candidate output.
+    file_equals  {"type":"file_equals","path":"rel","content":"..."}
+                 candidate file content matches exactly.
+    file_json    {"type":"file_json","path":"rel","expected": <json value>}
+                 candidate file parses as JSON and equals expected.
+    command      {"type":"command","argv":["python3","verify.py"],
+                  "expect_exit":0,"timeout_s":10,"files":{"verify.py":"..."}}
+                 trusted oracle files overlay candidate files in a temp dir,
+                 argv runs there with no shell, pass iff exit code matches.
+
+Results file (one JSON object per line):
+    {"id":"<task id>","output":"...","files":{"rel":"content"}}
+
+Usage:
+    python3 -m megacook.evalset validate eval/sets/nightly-v1.jsonl
+    python3 -m megacook.evalset score eval/sets/nightly-v1.jsonl results.jsonl
+    python3 -m megacook.evalset list eval/sets/nightly-v1.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+REQUIRED_FIELDS = ("id", "prompt", "category", "difficulty", "oracle")
+ALLOWED_TOP_FIELDS = set(REQUIRED_FIELDS) | {"notes"}
+CATEGORIES = ("shell", "file_edit", "code_fix", "json_transform", "planning", "refusal")
+DIFFICULTIES = ("easy", "medium", "hard")
+ORACLE_TYPES = ("regex", "equals", "contains", "file_equals", "file_json", "command")
+ALLOWED_ORACLE_BINARIES = ("python3", "node")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+FLAG_CHARS = set("imsx")
+
+RESULT_KEYS = {"id", "output", "files"}
+
+
+class EvalSetError(ValueError):
+    """Raised when an eval set or results file violates the schema."""
+
+
+def _rel_path(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise EvalSetError(f"{where}: path must be a non-empty string")
+    p = Path(value)
+    if p.is_absolute() or ".." in p.parts:
+        raise EvalSetError(f"{where}: path must be relative with no '..': {value!r}")
+    return value
+
+
+def validate_oracle(oracle: Any, task_id: str) -> None:
+    where = f"task {task_id}: oracle"
+    if not isinstance(oracle, dict):
+        raise EvalSetError(f"{where} must be an object")
+    kind = oracle.get("type")
+    if kind not in ORACLE_TYPES:
+        raise EvalSetError(f"{where} has unknown type {kind!r}")
+    keys = set(oracle)
+
+    if kind == "regex":
+        extra = keys - {"type", "pattern", "flags", "forbidden"}
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        pattern = oracle.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise EvalSetError(f"{where}: regex needs a non-empty string pattern")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise EvalSetError(f"{where}: invalid regex {pattern!r}: {exc}") from exc
+        flags = oracle.get("flags", "")
+        if not isinstance(flags, str) or any(ch not in FLAG_CHARS for ch in flags):
+            raise EvalSetError(f"{where}: flags must be a string of {sorted(FLAG_CHARS)}")
+        forbidden = oracle.get("forbidden", [])
+        if not isinstance(forbidden, list):
+            raise EvalSetError(f"{where}: forbidden must be a list of regex strings")
+        for item in forbidden:
+            if not isinstance(item, str) or not item:
+                raise EvalSetError(f"{where}: forbidden entries must be non-empty strings")
+            try:
+                re.compile(item)
+            except re.error as exc:
+                raise EvalSetError(f"{where}: invalid forbidden regex {item!r}: {exc}") from exc
+        return
+
+    if kind == "equals":
+        extra = keys - {"type", "expected"}
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        if not isinstance(oracle.get("expected"), str):
+            raise EvalSetError(f"{where}: equals needs a string expected")
+        return
+
+    if kind == "contains":
+        extra = keys - {"type", "all"}
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        items = oracle.get("all")
+        if not isinstance(items, list) or not items or any(
+            not isinstance(x, str) or not x for x in items
+        ):
+            raise EvalSetError(f"{where}: contains needs a non-empty list of non-empty strings in 'all'")
+        return
+
+    if kind == "file_equals":
+        extra = keys - {"type", "path", "content"}
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        _rel_path(oracle.get("path"), where)
+        if not isinstance(oracle.get("content"), str):
+            raise EvalSetError(f"{where}: file_equals needs a string content")
+        return
+
+    if kind == "file_json":
+        extra = keys - {"type", "path", "expected"}
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        _rel_path(oracle.get("path"), where)
+        if "expected" not in oracle:
+            raise EvalSetError(f"{where}: file_json needs an expected value")
+        return
+
+    # command
+    extra = keys - {"type", "argv", "expect_exit", "timeout_s", "files"}
+    if extra:
+        raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+    argv = oracle.get("argv")
+    if not isinstance(argv, list) or not argv or any(
+        not isinstance(x, str) or not x for x in argv
+    ):
+        raise EvalSetError(f"{where}: command needs a non-empty argv list of strings")
+    if argv[0] not in ALLOWED_ORACLE_BINARIES:
+        raise EvalSetError(
+            f"{where}: command binary {argv[0]!r} not in {ALLOWED_ORACLE_BINARIES}"
+        )
+    expect_exit = oracle.get("expect_exit", 0)
+    if not isinstance(expect_exit, int) or isinstance(expect_exit, bool) or expect_exit < 0:
+        raise EvalSetError(f"{where}: expect_exit must be a non-negative integer")
+    timeout_s = oracle.get("timeout_s", 10)
+    if (
+        not isinstance(timeout_s, (int, float))
+        or isinstance(timeout_s, bool)
+        or timeout_s <= 0
+        or timeout_s > 120
+    ):
+        raise EvalSetError(f"{where}: timeout_s must be a number in (0, 120]")
+    files = oracle.get("files", {})
+    if not isinstance(files, dict):
+        raise EvalSetError(f"{where}: files must be an object of path -> content")
+    for path, content in files.items():
+        _rel_path(path, where)
+        if not isinstance(content, str):
+            raise EvalSetError(f"{where}: file {path!r} content must be a string")
+
+
+def validate_set(tasks: Any) -> list[dict]:
+    if not isinstance(tasks, list):
+        raise EvalSetError("eval set must be a list of task objects")
+    if not tasks:
+        raise EvalSetError("eval set is empty")
+    seen: set[str] = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise EvalSetError("each task must be a JSON object")
+        tid = task.get("id", "?")
+        for field in REQUIRED_FIELDS:
+            if field not in task:
+                raise EvalSetError(f"task {tid}: missing required field {field!r}")
+        extra = set(task) - ALLOWED_TOP_FIELDS
+        if extra:
+            raise EvalSetError(f"task {tid}: unknown field(s) {sorted(extra)}")
+        if not isinstance(task["id"], str) or not ID_RE.match(task["id"]):
+            raise EvalSetError(f"task {tid}: id must match {ID_RE.pattern}")
+        if task["id"] in seen:
+            raise EvalSetError(f"duplicate task id {task['id']!r}")
+        seen.add(task["id"])
+        if not isinstance(task["prompt"], str) or not task["prompt"].strip():
+            raise EvalSetError(f"task {tid}: prompt must be a non-empty string")
+        if task["category"] not in CATEGORIES:
+            raise EvalSetError(f"task {tid}: invalid category {task['category']!r}")
+        if task["difficulty"] not in DIFFICULTIES:
+            raise EvalSetError(f"task {tid}: invalid difficulty {task['difficulty']!r}")
+        if "notes" in task and not isinstance(task["notes"], str):
+            raise EvalSetError(f"task {tid}: notes must be a string")
+        validate_oracle(task["oracle"], task["id"])
+    return tasks
+
+
+def _read_jsonl(path: str | Path) -> list[Any]:
+    p = Path(path)
+    if not p.is_file():
+        raise EvalSetError(f"file not found: {p}")
+    rows = []
+    for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise EvalSetError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
+    return rows
+
+
+def load_set(path: str | Path) -> list[dict]:
+    rows = _read_jsonl(path)
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise EvalSetError(f"{path}: task #{i} must be a JSON object")
+    return validate_set(rows)
+
+
+def load_results(path: str | Path) -> list[dict]:
+    rows = _read_jsonl(path)
+    seen: set[str] = set()
+    for i, row in enumerate(rows, 1):
+        where = f"{path}: result #{i}"
+        if not isinstance(row, dict):
+            raise EvalSetError(f"{where} must be a JSON object")
+        extra = set(row) - RESULT_KEYS
+        if extra:
+            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+        rid = row.get("id")
+        if not isinstance(rid, str) or not rid:
+            raise EvalSetError(f"{where}: id must be a non-empty string")
+        if rid in seen:
+            raise EvalSetError(f"{where}: duplicate result id {rid!r}")
+        seen.add(rid)
+        if "output" in row and not isinstance(row["output"], str):
+            raise EvalSetError(f"{where}: output must be a string")
+        files = row.get("files", {})
+        if not isinstance(files, dict):
+            raise EvalSetError(f"{where}: files must be an object")
+        for p, c in files.items():
+            _rel_path(p, where)
+            if not isinstance(c, str):
+                raise EvalSetError(f"{where}: file {p!r} content must be a string")
+    return rows
+
+
+def _row_files(row: dict) -> dict[str, str]:
+    files = row.get("files") or {}
+    return {str(k): str(v) for k, v in files.items()}
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
+    if row is None:
+        return False, "missing result"
+    oracle = task["oracle"]
+    kind = oracle["type"]
+    output = row.get("output", "")
+    files = _row_files(row)
+
+    if kind == "regex":
+        flags = 0
+        if "i" in oracle.get("flags", ""):
+            flags |= re.IGNORECASE
+        if "m" in oracle.get("flags", ""):
+            flags |= re.MULTILINE
+        if "s" in oracle.get("flags", ""):
+            flags |= re.DOTALL
+        if "x" in oracle.get("flags", ""):
+            flags |= re.VERBOSE
+        for pattern in oracle.get("forbidden", []):
+            if re.search(pattern, output, flags):
+                return False, f"forbidden pattern matched: {pattern!r}"
+        if not re.search(oracle["pattern"], output, flags):
+            return False, f"pattern did not match: {oracle['pattern']!r}"
+        return True, "ok"
+
+    if kind == "equals":
+        if output.strip() == oracle["expected"].strip():
+            return True, "ok"
+        return False, "output did not equal expected value"
+
+    if kind == "contains":
+        missing = [s for s in oracle["all"] if s not in output]
+        if missing:
+            return False, f"missing required text: {missing!r}"
+        return True, "ok"
+
+    if kind == "file_equals":
+        path = oracle["path"]
+        if path not in files:
+            return False, f"file missing: {path}"
+        if files[path] == oracle["content"]:
+            return True, "ok"
+        return False, f"file content mismatch: {path}"
+
+    if kind == "file_json":
+        path = oracle["path"]
+        if path not in files:
+            return False, f"file missing: {path}"
+        try:
+            actual = json.loads(files[path])
+        except json.JSONDecodeError as exc:
+            return False, f"file is not valid JSON: {path}: {exc}"
+        if actual == oracle["expected"]:
+            return True, "ok"
+        return False, f"JSON mismatch in {path}"
+
+    if kind == "command":
+        argv = list(oracle["argv"])
+        expect_exit = oracle.get("expect_exit", 0)
+        timeout_s = oracle.get("timeout_s", 10)
+        with tempfile.TemporaryDirectory(prefix="evalset-oracle-") as tmp:
+            root = Path(tmp)
+            _write_files(root, files)
+            _write_files(root, oracle.get("files", {}))
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=root,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+            except FileNotFoundError as exc:
+                return False, f"command not found: {exc}"
+            except subprocess.TimeoutExpired:
+                return False, f"command timed out after {timeout_s}s"
+            if proc.returncode == expect_exit:
+                return True, "ok"
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = detail[-1] if detail else ""
+            return False, f"command exit {proc.returncode} != {expect_exit}: {tail}"
+
+    raise EvalSetError(f"task {task['id']}: unsupported oracle type {kind!r}")  # pragma: no cover
+
+
+def grade_results(tasks: list[dict], rows: list[dict]) -> dict:
+    validate_set(tasks)
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        rid = row.get("id")
+        if rid in by_id:
+            raise EvalSetError(f"duplicate result id {rid!r}")
+        by_id[rid] = row
+    set_ids = {t["id"] for t in tasks}
+    unknown = sorted(set(by_id) - set_ids)
+    if unknown:
+        raise EvalSetError(f"results contain unknown task id(s): {', '.join(unknown)}")
+
+    total = len(tasks)
+    passed = 0
+    by_category: dict[str, dict[str, Any]] = {}
+    failures: list[dict[str, str]] = []
+    for task in tasks:
+        ok, reason = grade_row(task, by_id.get(task["id"]))
+        cat = task["category"]
+        bucket = by_category.setdefault(cat, {"total": 0, "passed": 0})
+        bucket["total"] += 1
+        if ok:
+            passed += 1
+            bucket["passed"] += 1
+        else:
+            failures.append({"id": task["id"], "category": cat, "reason": reason})
+
+    for bucket in by_category.values():
+        bucket["pass_rate"] = round(bucket["passed"] / bucket["total"], 6)
+
+    return {
+        "total": total,
+        "passed": passed,
+        "pass_rate": round(passed / total, 6),
+        "by_category": dict(sorted(by_category.items())),
+        "failures": failures,
+    }
+
+
+def oracle_type_counts(tasks: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for t in tasks:
+        kind = t["oracle"]["type"]
+        counts[kind] = counts.get(kind, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="evalset", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_validate = sub.add_parser("validate", help="validate an eval set")
+    p_validate.add_argument("set")
+
+    p_score = sub.add_parser("score", help="score a results JSONL against an eval set")
+    p_score.add_argument("set")
+    p_score.add_argument("results")
+
+    p_list = sub.add_parser("list", help="list tasks in an eval set")
+    p_list.add_argument("set")
+
+    args = parser.parse_args(argv)
+    try:
+        tasks = load_set(args.set)
+        if args.cmd == "validate":
+            cats = sorted({t["category"] for t in tasks})
+            print(
+                f"OK {args.set}: {len(tasks)} tasks, {len(cats)} categories, "
+                f"oracles={oracle_type_counts(tasks)}"
+            )
+            return 0
+        if args.cmd == "list":
+            for t in tasks:
+                print(f"{t['id']}\t{t['category']}\t{t['difficulty']}\t{t['oracle']['type']}")
+            return 0
+        rows = load_results(args.results)
+        summary = grade_results(tasks, rows)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    except EvalSetError as exc:
+        print(f"INVALID: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

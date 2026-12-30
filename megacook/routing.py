@@ -79,11 +79,26 @@ def order_for_task(cfg, store, models, ranked, task):
         if pair not in seen and provider_allows(cfg, pair[0], task):
             ordered.append(pair)
             seen.add(pair)
-    # Remaining quota is a tie-break among equal preference: keep order, but drop
-    # models the store already knows are unavailable so failover starts sooner.
-    available = []
-    delayed = []
-    for provider, mid in ordered:
-        status = store.status(provider, mid)
-        (available if status["available"] else delayed).append((provider, mid))
-    return available + delayed
+    return adaptive_order(cfg, store, ordered)
+
+
+def adaptive_order(cfg, store, ordered):
+    """Move providers with recent 429s or slow responses behind healthy ones.
+
+    `ordered` is the task-preference / model-ranking list. The reorder is stable:
+    among healthy providers the configured preference and the model ranking still
+    decide everything. Availability stays a primary key, so failover still starts
+    with models the store knows it can call right now, and a demoted provider is
+    only delayed — never removed — so it still serves when nothing healthy can.
+    """
+    if not ordered or not (cfg.get("adaptive") or {}).get("enabled", True):
+        return list(ordered)
+    health = store.provider_health([p for p, _ in ordered])
+
+    def key(pair):
+        provider, mid = pair
+        demoted = 1 if (health.get(provider) or {}).get("demoted") else 0
+        available = 0 if store.status(provider, mid)["available"] else 1
+        return (available, demoted)
+
+    return sorted(ordered, key=key)

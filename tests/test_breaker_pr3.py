@@ -300,6 +300,8 @@ def test_group_writable_config_is_refused(tmp_path):
         unlock(tmp_path / "grp-sw")
 
 
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="a root-owned config is the expected owner when running as root")
 def test_non_root_owned_config_is_refused(tmp_path):
     path = write_locked_config(tmp_path / "noroot", tmp_path / "noroot-sw")
     try:

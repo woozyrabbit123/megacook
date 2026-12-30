@@ -531,6 +531,8 @@ def test_takeover_and_peer_down_hooks_are_off_by_default(cfg, tmp_path):
     assert not marker.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="owner-mismatch refusal is intentionally bypassed for root")
 def test_cli_restore_refuses_non_owner_callers(cfg, store, tmp_path, monkeypatch, capsys):
     from megacook.backup import BackupError, assert_owner_restore
     from megacook.cli import main

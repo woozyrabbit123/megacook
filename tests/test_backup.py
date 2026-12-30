@@ -219,6 +219,8 @@ def test_cli_restore_refuses_agent_and_systemd_context(cfg, store, tmp_path, mon
     assert used(Store(cfg, store.clock)) == 2
 
 
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="owner-mismatch refusal is intentionally bypassed for root")
 def test_restore_refuses_when_backups_or_db_not_owned(cfg, store, tmp_path, monkeypatch):
     from megacook.backup import assert_owner_restore
     config_path = write_config(cfg, tmp_path)
@@ -231,6 +233,8 @@ def test_restore_refuses_when_backups_or_db_not_owned(cfg, store, tmp_path, monk
     assert "owned" in str(e.value).lower()
 
 
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="needs a non-root owner uid; files created as root are owned by root")
 def test_sudo_restore_accepts_invoking_user_owned_backups(cfg, store, tmp_path):
     from megacook.backup import assert_owner_restore
     config_path = write_config(cfg, tmp_path)

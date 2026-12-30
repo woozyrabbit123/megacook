@@ -5,8 +5,10 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import subprocess
+import sys
 import threading
 import urllib.request
 from pathlib import Path
@@ -149,7 +151,82 @@ def make_adapter(cfg) -> WorkerAdapter:
     return adapter
 
 
+def _macos_run(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+
+def _parse_size_mb(raw: str):
+    """'2048.00M' / '512K' / '2G' (sysctl vm.swapusage units) -> MiB."""
+    raw = raw.strip()
+    scale = {"K": 1 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+    for suffix in ("T", "G", "M", "K"):
+        if raw.endswith(suffix):
+            try:
+                return float(raw[:-1]) * scale[suffix]
+            except ValueError:
+                return None
+    try:
+        return float(raw) / (1024.0 * 1024.0)  # bare bytes
+    except ValueError:
+        return None
+
+
+def read_memory_darwin(run=None):
+    """macOS memory figures in the same shape as read_memory().
+
+    Total from ``sysctl hw.memsize``; swap from ``sysctl vm.swapusage``;
+    "available" approximates Linux MemAvailable as free + inactive +
+    speculative + purgeable pages reported by ``vm_stat``.
+    """
+    run = run or _macos_run
+    try:
+        total = run(["sysctl", "-n", "hw.memsize"])
+        if total.returncode != 0:
+            raise RuntimeError("sysctl hw.memsize failed")
+        total_mb = int((total.stdout or "").strip()) / (1024.0 * 1024.0)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError(f"cannot read macOS memory: {exc}") from None
+    swap_total = swap_free = 0.0
+    try:
+        swap = run(["sysctl", "-n", "vm.swapusage"])
+        body = swap.stdout or ""
+        m = re.search(r"total\s*=\s*(\S+)", body)
+        if m and _parse_size_mb(m.group(1)) is not None:
+            swap_total = _parse_size_mb(m.group(1))
+        m = re.search(r"free\s*=\s*(\S+)", body)
+        if m and _parse_size_mb(m.group(1)) is not None:
+            swap_free = _parse_size_mb(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    available = None
+    try:
+        stats = run(["vm_stat"])
+        text = stats.stdout or ""
+        page = re.search(r"page size of (\d+) bytes", text)
+        page_size = int(page.group(1)) if page else 16384
+        wanted = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
+        pages = 0
+        seen = 0
+        for line in text.splitlines():
+            key, _, rest = line.partition(":")
+            if key.strip() in wanted:
+                digits = "".join(ch for ch in rest if ch.isdigit())
+                if digits:
+                    pages += int(digits)
+                    seen += 1
+        if stats.returncode == 0 and seen:
+            available = pages * page_size / (1024.0 * 1024.0)
+    except (OSError, subprocess.SubprocessError):
+        available = None
+    if available is None:
+        available = max(0.0, total_mb - 2048.0)
+    return {"available_mb": available, "total_mb": total_mb,
+            "swap_total_mb": swap_total, "swap_free_mb": swap_free}
+
+
 def read_memory(path="/proc/meminfo"):
+    if path == "/proc/meminfo" and not Path(path).exists() and sys.platform == "darwin":
+        return read_memory_darwin()
     values = {}
     for line in Path(path).read_text().splitlines():
         key, _, rest = line.partition(":")

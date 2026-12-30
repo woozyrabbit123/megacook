@@ -49,9 +49,12 @@ def test_429_cools_only_the_model_and_rotates_to_the_next_free_one(cfg, router, 
 def test_429_uses_jittered_exponential_backoff_per_model(cfg, router, store, upstream, clock):
     only(cfg, "openrouter")
     add_second(cfg)
+    # Per-call retry/failover off: this pins the raw per-model backoff ladder.
+    # The retry path for an explicit model is covered in test_worker_call_retry.py.
+    cfg["retry"]["enabled"] = False
     router.rand = lambda: 0.0      # 0.75x
     upstream.responses["openrouter"] = [{"status": 429}]
-    with pytest.raises(RequestError):  # explicit model has no sibling candidate
+    with pytest.raises(RequestError):  # explicit model, no failover while retry is off
         router.complete(request("openrouter/" + OR))
     assert store.status("openrouter", OR)["cooling_until"] - clock.now == 1.5  # 2.0 base * 0.75
 
@@ -73,6 +76,7 @@ def test_429_uses_jittered_exponential_backoff_per_model(cfg, router, store, ups
 def test_429_metrics_recorded(cfg, router, store, upstream, clock):
     only(cfg, "openrouter")
     add_second(cfg)
+    cfg["retry"]["enabled"] = False  # pin the raw 429 accounting, not the retry path
     upstream.responses["openrouter"] = [
         {"status": 429, "headers": {"Retry-After": "30"}},
         {"status": 200},
@@ -98,6 +102,7 @@ def test_429_metrics_recorded(cfg, router, store, upstream, clock):
 def test_429_does_not_cool_sibling_and_cooled_model_is_not_called(cfg, router, store, upstream, clock):
     only(cfg, "openrouter")
     add_second(cfg)
+    cfg["retry"]["enabled"] = False  # pin the strict pinned-model contract without failover
     upstream.responses["openrouter"] = [{"status": 429}, {"status": 200}]
     selected, _ = router.complete(request())
     assert selected == "openrouter/" + SECOND

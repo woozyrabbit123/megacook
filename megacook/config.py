@@ -113,12 +113,15 @@ OPTIONAL_DEFAULTS = {
         "bin": "opencode",
         "models": [],
         "queue_file": "",
+        "checkpoint_dir": "",
+        "events_max_bytes": 8 * 1024 * 1024,
         "max_concurrency": 8,
         "job_timeout_seconds": 900,
         "max_attempts": 2,
         "backoff_base_seconds": 30,
         "backoff_max_seconds": 600,
         "poll_seconds": 2,
+        "state_refresh_seconds": 5,
         "retry_delay_seconds": 1,
         "max_retries": 3,
         "retry_backoff_seconds": 30,
@@ -309,6 +312,26 @@ def validate(cfg: dict) -> dict:
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
 
+        ad = cfg.get("adaptive")
+        if ad is None:
+            ad = {}
+        if not isinstance(ad, dict):
+            raise ConfigError("adaptive must be a table")
+        ad.setdefault("enabled", True)
+        ad.setdefault("half_life_seconds", 60.0)
+        ad.setdefault("rate_limit_threshold", 0.20)
+        ad.setdefault("rate_limit_streak", 2)
+        ad.setdefault("slow_seconds", 10.0)
+        if not isinstance(ad["enabled"], bool):
+            raise ConfigError("adaptive.enabled must be boolean")
+        _num(ad, "half_life_seconds", 0, True)
+        _num(ad, "rate_limit_threshold", 0)
+        if ad["rate_limit_threshold"] > 1:
+            raise ConfigError("adaptive.rate_limit_threshold must be <= 1 (0 disables 429 demotion)")
+        _int(ad, "rate_limit_streak", 1, 1000)
+        _num(ad, "slow_seconds", 0)
+        cfg["adaptive"] = ad
+
         lim = cfg.get("limits")
         if lim is None:
             lim = {}
@@ -319,6 +342,22 @@ def validate(cfg: dict) -> dict:
         _int(lim, "max_attempts_per_task", 1, 1000)
         _int(lim, "max_identical_requests_per_task", 1, 1000)
         cfg["limits"] = lim
+
+        rt = cfg.get("retry")
+        if rt is None:
+            rt = {}
+        if not isinstance(rt, dict):
+            raise ConfigError("retry must be a table")
+        rt.setdefault("enabled", True)
+        rt.setdefault("max_retries", 2)
+        rt.setdefault("max_wait_seconds", 8.0)
+        if not isinstance(rt["enabled"], bool):
+            raise ConfigError("retry.enabled must be boolean")
+        _int(rt, "max_retries", 0, 10)
+        _num(rt, "max_wait_seconds", 0)
+        if rt["max_wait_seconds"] > 60:
+            raise ConfigError("retry.max_wait_seconds must be <= 60")
+        cfg["retry"] = rt
 
         tr = cfg.get("tool_results")
         if tr is None:
@@ -638,12 +677,16 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("opencode_workers.dead_letter_file must be a path string")
         _int(ow, "max_retries", 0, 20)
         _num(ow, "retry_backoff_seconds", 0)
+        if not isinstance(ow["checkpoint_dir"], str):
+            raise ConfigError("opencode_workers.checkpoint_dir must be a path string")
+        _int(ow, "events_max_bytes", 1024)
         _int(ow, "max_concurrency", 1, 64)
         _int(ow, "job_timeout_seconds", 1)
         _int(ow, "max_attempts", 1, 10)
         _num(ow, "backoff_base_seconds", 0, True)
         _num(ow, "backoff_max_seconds", 0, True)
         _num(ow, "poll_seconds", 0, True)
+        _num(ow, "state_refresh_seconds", 0, True)
         _num(ow, "retry_delay_seconds", 0, True)
 
         sg = cfg.setdefault("sendguard", {})

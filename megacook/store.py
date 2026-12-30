@@ -69,6 +69,20 @@ def model_key(provider: str, mid: str) -> str:
     return f"{provider}/{mid}"
 
 
+LEDGER_DEFAULTS = {
+    "requests": 0, "successes": 0, "failures": 0, "rate_limits": 0,
+    "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+    "latency_total": 0.0, "latency_samples": 0,
+    "last_request": None, "last_success": None, "last_failure": None, "last_rate_limit": None,
+    "day_start": 0.0, "day_requests": 0, "day_successes": 0, "day_failures": 0,
+    "day_rate_limits": 0, "day_total_tokens": 0,
+    "recent_updated": 0.0, "recent_attempts": 0.0, "recent_successes": 0.0,
+    "recent_rate_limits": 0.0, "recent_latency_sum": 0.0, "rl_streak": 0,
+}
+
+LEDGER_COLUMNS = ("provider",) + tuple(LEDGER_DEFAULTS)
+
+
 class Store:
     def __init__(self, cfg, clock=time.time):
         self.cfg = cfg
@@ -132,6 +146,29 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS rate_limits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
                 provider TEXT NOT NULL, model TEXT NOT NULL, retry_after TEXT)""")
+            # Per-provider usage ledger. Cumulative and daily counters answer "how
+            # much has this provider cost us today"; the recent_* columns hold
+            # time-decayed outcome weights the adaptive router reads to steer away
+            # from a provider that is rate-limiting or slow.
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_ledger (
+                provider TEXT PRIMARY KEY,
+                requests INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0, rate_limits INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_total REAL NOT NULL DEFAULT 0, latency_samples INTEGER NOT NULL DEFAULT 0,
+                last_request REAL, last_success REAL, last_failure REAL, last_rate_limit REAL,
+                day_start REAL NOT NULL DEFAULT 0, day_requests INTEGER NOT NULL DEFAULT 0,
+                day_successes INTEGER NOT NULL DEFAULT 0, day_failures INTEGER NOT NULL DEFAULT 0,
+                day_rate_limits INTEGER NOT NULL DEFAULT 0,
+                day_total_tokens INTEGER NOT NULL DEFAULT 0,
+                recent_updated REAL NOT NULL DEFAULT 0,
+                recent_attempts REAL NOT NULL DEFAULT 0,
+                recent_successes REAL NOT NULL DEFAULT 0,
+                recent_rate_limits REAL NOT NULL DEFAULT 0,
+                recent_latency_sum REAL NOT NULL DEFAULT 0,
+                rl_streak INTEGER NOT NULL DEFAULT 0)""")
         if not initialised:
             self._write_marker(marker)
 
@@ -261,12 +298,84 @@ class Store:
                 (target, until, failures))
         return until - now
 
+    def _ledger_half_life(self):
+        return float((self.cfg.get("adaptive") or {}).get("half_life_seconds", 60.0))
+
+    def _ledger_day_start(self, provider, now):
+        p = self.cfg["providers"].get(provider) or {}
+        start, _ = day_window(now, p.get("reset_timezone", "UTC"), p.get("reset_time", "00:00"))
+        return start
+
+    @staticmethod
+    def _decay(elapsed, half_life):
+        if elapsed <= 0 or half_life <= 0:
+            return 1.0 if elapsed <= 0 else 0.0
+        return 0.5 ** (elapsed / half_life)
+
+    def _ledger_touch(self, db, provider, now, attempt=False, success=False, latency=0.0,
+                      usage=None, rate_limit=False):
+        """Update one provider's ledger row and decay its recent-health weights to `now`."""
+        row = db.execute("SELECT * FROM provider_ledger WHERE provider=?", (provider,)).fetchone()
+        cur = {"provider": provider, **LEDGER_DEFAULTS}
+        if row is not None:
+            cur.update({k: row[k] for k in LEDGER_DEFAULTS})
+        factor = self._decay(max(0.0, now - (cur["recent_updated"] or now)), self._ledger_half_life())
+        for k in ("recent_attempts", "recent_successes", "recent_rate_limits", "recent_latency_sum"):
+            cur[k] *= factor
+        cur["recent_updated"] = now
+        start = self._ledger_day_start(provider, now)
+        if start > cur["day_start"]:
+            cur.update(day_start=start, day_requests=0, day_successes=0, day_failures=0,
+                       day_rate_limits=0, day_total_tokens=0)
+        if attempt:
+            try:
+                lat = max(0.0, float(latency or 0.0))
+            except (TypeError, ValueError):
+                lat = 0.0
+            cur["requests"] += 1
+            cur["latency_total"] += lat
+            cur["latency_samples"] += 1
+            cur["last_request"] = now
+            cur["day_requests"] += 1
+            cur["recent_attempts"] += 1.0
+            cur["recent_latency_sum"] += lat
+            if success:
+                cur["successes"] += 1
+                cur["day_successes"] += 1
+                cur["last_success"] = now
+                cur["recent_successes"] += 1.0
+                cur["rl_streak"] = 0
+            else:
+                cur["failures"] += 1
+                cur["day_failures"] += 1
+                cur["last_failure"] = now
+            if isinstance(usage, dict):
+                added = 0
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    try:
+                        v = int(usage.get(k) or 0)
+                    except (TypeError, ValueError):
+                        v = 0
+                    cur[k] += max(0, v)
+                    if k == "total_tokens":
+                        added = max(0, v)
+                cur["day_total_tokens"] += added
+        if rate_limit:
+            cur["rate_limits"] += 1
+            cur["day_rate_limits"] += 1
+            cur["last_rate_limit"] = now
+            cur["recent_rate_limits"] += 1.0
+            cur["rl_streak"] += 1
+        db.execute("INSERT OR REPLACE INTO provider_ledger(" + ", ".join(LEDGER_COLUMNS) + ") VALUES ("
+                   + ", ".join(":" + c for c in LEDGER_COLUMNS) + ")", cur)
+
     def record(self, provider, mid, success, latency, error=None, usage=None,
                task_id=None, role=None):
         key = model_key(provider, mid)
+        now = self.clock()
         with self.tx() as db:
             db.execute("INSERT INTO events(model,ts,success,latency,error) VALUES(?,?,?,?,?)",
-                       (key, self.clock(), int(success), max(0.0, latency), error))
+                       (key, now, int(success), max(0.0, latency), error))
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
             if usage is not None or task_id is not None:
@@ -286,14 +395,24 @@ class Store:
                 # A concurrent success must not clear an active cooldown imposed by another request.
                 db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND until<=?",
                            (provider, key, self.clock()))
+            try:
+                self._ledger_touch(db, provider, now, attempt=True, success=bool(success),
+                                   latency=latency, usage=usage)
+            except Exception:  # noqa: BLE001 - ledger accounting must never fail a completion
+                log.warning("provider ledger not updated", exc_info=True)
 
     def record_rate_limit(self, provider, mid, retry_after=None):
         """Count a 429 for the metrics; the model cooldown itself is in `cooldowns`."""
+        now = self.clock()
         with self.tx() as db:
             db.execute("INSERT INTO rate_limits(ts,provider,model,retry_after) VALUES(?,?,?,?)",
-                       (self.clock(), provider, mid,
+                       (now, provider, mid,
                         str(retry_after) if retry_after is not None else None))
             db.execute("DELETE FROM rate_limits WHERE id <= (SELECT MAX(id) FROM rate_limits) - 10000")
+            try:
+                self._ledger_touch(db, provider, now, rate_limit=True)
+            except Exception:  # noqa: BLE001 - ledger accounting must never fail a request
+                log.warning("provider ledger 429 not recorded", exc_info=True)
 
     def recent_rate_limits(self, seconds):
         """Number of 429s recorded in the last `seconds` (for the autoscaler brake)."""
@@ -315,6 +434,122 @@ class Store:
         return {"total": total, "today": today, "by_model": {
             model_key(r["provider"], r["model"]): {"count": r["n"], "today": r["today"],
                                                    "last_at": r["last"]} for r in rows}}
+
+    def provider_ledger(self):
+        """Per-provider usage ledger: cumulative, today and decayed recent health."""
+        now = self.clock()
+        half = self._ledger_half_life()
+        with self.tx() as db:
+            rows = db.execute("SELECT * FROM provider_ledger ORDER BY provider").fetchall()
+        out = {}
+        for row in rows:
+            provider = row["provider"]
+            requests = int(row["requests"])
+            successes = int(row["successes"])
+            rate_limits = int(row["rate_limits"])
+            factor = self._decay(max(0.0, now - (row["recent_updated"] or now)), half)
+            attempts = row["recent_attempts"] * factor
+            recent_successes = row["recent_successes"] * factor
+            recent_rate_limits = row["recent_rate_limits"] * factor
+            recent_latency = row["recent_latency_sum"] * factor
+            rolled = self._ledger_day_start(provider, now) > row["day_start"]
+            day = (0, 0, 0, 0, 0) if rolled else (
+                row["day_requests"], row["day_successes"], row["day_failures"],
+                row["day_rate_limits"], row["day_total_tokens"])
+            out[provider] = {
+                "requests": requests, "successes": successes, "failures": int(row["failures"]),
+                "success_rate": round(successes / requests, 4) if requests else None,
+                "rate_limits": rate_limits,
+                "rate_limit_rate": round(rate_limits / requests, 4) if requests else None,
+                "prompt_tokens": int(row["prompt_tokens"]),
+                "completion_tokens": int(row["completion_tokens"]),
+                "total_tokens": int(row["total_tokens"]),
+                "mean_latency_seconds": (round(row["latency_total"] / row["latency_samples"], 4)
+                                         if row["latency_samples"] else None),
+                "last_request_at": row["last_request"],
+                "last_success_at": row["last_success"],
+                "last_failure_at": row["last_failure"],
+                "last_rate_limit_at": row["last_rate_limit"],
+                "today": {"requests": day[0], "successes": day[1], "failures": day[2],
+                          "rate_limits": day[3], "total_tokens": day[4]},
+                "recent": {
+                    "attempts": round(attempts, 4),
+                    "successes": round(recent_successes, 4),
+                    "rate_limits": round(recent_rate_limits, 4),
+                    "mean_latency_seconds": (round(recent_latency / attempts, 4)
+                                             if attempts > 1e-9 else None),
+                },
+            }
+        return out
+
+    def provider_health(self, providers=None):
+        """Decayed per-provider health, the input to adaptive ordering.
+
+        A provider is demoted when either:
+          * `rate_limit_streak` consecutive 429s were recorded with no success in
+            between, and the last one is no older than two half-lives, or
+          * its decayed recent 429 share (`rate_limit_rate`, smoothed by a six-
+            attempt prior) is above `adaptive.rate_limit_threshold`, or
+          * its decayed mean latency (one-attempt prior) is above
+            `adaptive.slow_seconds`.
+        Demotion is an ordering hint, never a hard refusal: a demoted provider is
+        still tried when no healthy provider can serve the request.
+        """
+        now = self.clock()
+        ad = self.cfg.get("adaptive") or {}
+        half = float(ad.get("half_life_seconds", 60.0))
+        threshold = float(ad.get("rate_limit_threshold", 0.20))
+        streak_min = int(ad.get("rate_limit_streak", 2))
+        slow = float(ad.get("slow_seconds", 10.0))
+        r = self.cfg.get("ranking") or {}
+        lat_scale = float(r.get("latency_scale_seconds", 10.0))
+        lat_penalty = float(r.get("latency_penalty", 0.30))
+        names = list(providers) if providers is not None else sorted(self.cfg["providers"])
+        if not names:
+            return {}
+        with self.tx() as db:
+            rows = {row["provider"]: row for row in db.execute("SELECT * FROM provider_ledger")}
+        out = {}
+        for name in dict.fromkeys(names):
+            row = rows.get(name)
+            if row is None:
+                out[name] = {"score": 0.8, "demoted": False, "reasons": [],
+                             "recent_attempts": 0.0, "success_rate": 0.8,
+                             "rate_limit_rate": 0.0, "mean_latency_seconds": 0.0,
+                             "rate_limit_streak": 0}
+                continue
+            factor = self._decay(max(0.0, now - (row["recent_updated"] or now)), half)
+            w = row["recent_attempts"] * factor
+            s = row["recent_successes"] * factor
+            rl = row["recent_rate_limits"] * factor
+            ls = row["recent_latency_sum"] * factor
+            # Same pseudo-observation as the model ranking for the success rate;
+            # the 429 share has a six-attempt zero prior and latency a one-attempt
+            # zero prior so a short history is not judged as harshly as a long one.
+            success_rate = (s + 0.8) / (w + 1.0)
+            rl_rate = rl / (w + 6.0)
+            mean_latency = ls / (w + 1.0)
+            lat_pen = (lat_penalty * mean_latency / (mean_latency + lat_scale) if lat_scale > 0
+                       else 0.0)
+            rl_pen = min(1.0, rl_rate / threshold) if threshold > 0 else 0.0
+            score = success_rate * (1.0 - lat_pen) * (1.0 - 0.5 * rl_pen)
+            streak = int(row["rl_streak"] or 0)
+            last_rl = row["last_rate_limit"]
+            burst = (streak >= streak_min and last_rl is not None
+                     and now - last_rl <= 2.0 * half)
+            reasons = []
+            if burst or (threshold > 0 and rl_rate > threshold):
+                reasons.append("rate_limits")
+            if slow > 0 and mean_latency > slow:
+                reasons.append("slow")
+            out[name] = {
+                "score": round(score, 6), "demoted": bool(reasons), "reasons": reasons,
+                "recent_attempts": round(w, 4), "success_rate": round(success_rate, 4),
+                "rate_limit_rate": round(rl_rate, 4),
+                "mean_latency_seconds": round(mean_latency, 4),
+                "rate_limit_streak": streak,
+            }
+        return out
 
     def last_errors(self, limit=20):
         """Most recent failed attempts (model, time, message), newest first."""

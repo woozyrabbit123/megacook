@@ -154,6 +154,8 @@ def test_cloudflare_neuron_budget(cfg, router, store, upstream):
 @pytest.mark.parametrize("status", [500, 503])
 def test_backoff_and_failover(cfg, router, store, upstream, clock, status):
     only(cfg, "openrouter", "gemini")
+    # Retry off: this pins the cooldown ladder after two failures on one model.
+    cfg["retry"]["enabled"] = False
     cfg["providers"]["openrouter"]["models"].append({
         **cfg["providers"]["openrouter"]["models"][0], "id": "example/second:free"})
     upstream.responses["openrouter"] = [

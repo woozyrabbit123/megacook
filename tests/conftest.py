@@ -228,5 +228,15 @@ def env():
 
 
 @pytest.fixture
-def router(cfg, store, upstream, env):
-    return Router(cfg, store, transport=upstream.transport, env=env, rand=lambda: 0.5)
+def sleeps():
+    return []
+
+
+@pytest.fixture
+def router(cfg, store, upstream, env, clock, sleeps):
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    return Router(cfg, store, transport=upstream.transport, env=env, rand=lambda: 0.5,
+                  sleep=fake_sleep)

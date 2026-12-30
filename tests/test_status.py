@@ -49,6 +49,7 @@ def call(base, path, body=None, headers=None):
 def test_v1_status_has_providers_models_workers_cooldowns_and_errors(cfg, router, store,
                                                                      upstream, local_server, clock):
     only(cfg, "openrouter")
+    cfg["retry"]["enabled"] = False  # this pins cooldown/status reporting, not the retry path
     # a 500 -> provider cooldown + an error line
     upstream.responses["openrouter"] = [{"status": 500}]
     with pytest.raises(RequestError):

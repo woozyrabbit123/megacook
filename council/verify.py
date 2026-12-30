@@ -288,7 +288,12 @@ def verify_bug_js_tests(task, answer):
         env["EVAL_WORKDIR"] = "/work/habit-lib"
         grade_sandbox_path = "/work/" + grade_rel.as_posix()
 
-        base = _run_sandboxed(root, [node, "--test", "--test-reporter=tap", "tests"],
+        # Pass the baseline test files explicitly: Node 24 rejects a directory
+        # argument to ``node --test`` (MODULE_NOT_FOUND / zero tests), while
+        # explicit file paths work on every Node version the CI matrix covers.
+        base_files = sorted(p.relative_to(wd).as_posix()
+                            for p in (wd / "tests").rglob("*.test.*") if p.is_file())
+        base = _run_sandboxed(root, [node, "--test", "--test-reporter=tap", *base_files],
                               sandbox_cwd="/work/habit-lib", env=env, timeout=120)
         _bt, bok, bbad = _tap_summary(base.stdout + "\n" + base.stderr)
         baseline_ok = base.returncode == 0 and not bbad and bool(bok)
@@ -314,7 +319,7 @@ def verify_bug_js_tests(task, answer):
         claims.append({
             "claim": p["baseline_claim"],
             "survived": base_claim_ok,
-            "evidence": f"node --test tests/: exit={base.returncode}, ok={len(bok)}, failed={len(bbad)}",
+            "evidence": f"node --test {len(base_files)} baseline test file(s): exit={base.returncode}, ok={len(bok)}, failed={len(bbad)}",
         })
         summary = (f"edited line {info['line_number']} ({info['matched_by']}); "
                    f"grade passed {len(gok)}/{gtests if gtests is not None else '?'}, "

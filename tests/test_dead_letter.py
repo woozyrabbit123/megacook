@@ -2,6 +2,7 @@
 with their failure reason; the parked list is exposed on GET /v1/status."""
 
 import json
+import stat
 import threading
 import tomllib
 import urllib.error
@@ -11,7 +12,8 @@ import pytest
 
 from megacook.config import DEFAULT_TEMPLATE, ConfigError, validate
 from megacook.opencode_workers import (
-    DEFAULT_DEAD_LETTER_FILE, WorkerPool, WorkerResult, dead_letter_path, read_dead_letter,
+    DEFAULT_DEAD_LETTER_FILE, DeadLetterError, WorkerPool, WorkerResult, dead_letter_path,
+    read_dead_letter,
 )
 from megacook.server import make_server
 
@@ -228,7 +230,7 @@ def test_dead_letter_file_is_configurable(cfg, tmp_path):
     assert summary["file"] == str(custom) and summary["count"] == 1
 
 
-def test_read_dead_letter_is_newest_first_capped_and_tolerant(cfg, tmp_path):
+def test_read_dead_letter_is_newest_first_capped(cfg, tmp_path):
     cfg["opencode_workers"]["dead_letter_file"] = str(tmp_path / "dl" / "parked.jsonl")
     path = dead_letter_path(cfg)
     # no file at all: an empty summary, never an exception
@@ -240,7 +242,7 @@ def test_read_dead_letter_is_newest_first_capped_and_tolerant(cfg, tmp_path):
                                  "reason": "boom", "attempts": [{"model": "opencode/a"},
                                                                 {"model": "opencode/b"}],
                                  "job": {"prompt": f"secret-{i}"}}))
-    path.write_text("\n".join(lines) + "\nnot json\n\n" + json.dumps([1, 2]) + "\n")
+    path.write_text("\n\n".join(lines) + "\n\n")
     summary = read_dead_letter(cfg, limit=20)
     assert summary["count"] == 25 and len(summary["items"]) == 20
     assert summary["items"][0]["job_id"] == "j24"  # newest first
@@ -249,6 +251,251 @@ def test_read_dead_letter_is_newest_first_capped_and_tolerant(cfg, tmp_path):
     assert item == {"job_id": "j24", "retries": 3, "reason": "boom", "failed_at": 1024,
                     "attempts": 2, "models": ["opencode/a", "opencode/b"]}
     assert "secret" not in json.dumps(summary)
+
+
+def test_dead_letter_readers_surface_corrupt_lines_instead_of_counting_zero(cfg, tmp_path):
+    cfg["opencode_workers"]["dead_letter_file"] = str(tmp_path / "dl" / "parked.jsonl")
+    path = dead_letter_path(cfg)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"job_id": "ok"}) + "\nnot json at all\n")
+    with pytest.raises(DeadLetterError, match="corrupt at line 2: invalid JSON"):
+        read_dead_letter(cfg)
+    pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
+    with pytest.raises(DeadLetterError, match="corrupt at line 2: invalid JSON"):
+        pool.dead_letter_count()
+    # a valid-JSON non-object line is corruption too, not silently skipped
+    path.write_text(json.dumps({"job_id": "ok"}) + "\n[1, 2]\n")
+    with pytest.raises(DeadLetterError, match="line 2: expected a JSON object"):
+        read_dead_letter(cfg)
+    with pytest.raises(DeadLetterError, match="line 2: expected a JSON object"):
+        pool.dead_letter_count()
+
+
+def test_dead_letter_readers_surface_unreadable_file(cfg, tmp_path):
+    path = tmp_path / "not-a-file"
+    path.mkdir()
+    cfg["opencode_workers"]["dead_letter_file"] = str(path)
+    with pytest.raises(DeadLetterError, match="cannot read dead-letter file"):
+        read_dead_letter(cfg)
+    pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
+    with pytest.raises(DeadLetterError, match="cannot read dead-letter file"):
+        pool.dead_letter_count()
+
+
+def test_non_utf8_dead_letter_bytes_are_reported_not_a_500(cfg, router, live_server):
+    path = dead_letter_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe not json \x80\n")
+    with pytest.raises(DeadLetterError, match="corrupt at line 1"):
+        read_dead_letter(cfg)
+    pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
+    with pytest.raises(DeadLetterError, match="corrupt at line 1"):
+        pool.dead_letter_count()
+    status, raw = http_get(live_server, "/v1/status")
+    assert status == 200
+    dl = json.loads(raw)["dead_letter"]
+    assert dl["file"] == str(path) and dl["count"] is None and dl["items"] == []
+    assert "corrupt at line 1" in dl["error"]
+
+
+def test_whitespace_dead_letter_file_falls_back_to_default(cfg):
+    cfg["opencode_workers"]["dead_letter_file"] = "   "
+    pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
+    expected = pool.state_dir / DEFAULT_DEAD_LETTER_FILE
+    assert dead_letter_path(cfg) == expected
+    assert pool.dead_letter_file == expected
+
+
+def test_dead_letter_and_queue_files_are_private_0600(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+    pool.enqueue({"id": "p1", "prompt": "SECRET-PROMPT"})
+    assert stat.S_IMODE(pool.queue_file.stat().st_mode) == 0o600
+    pool.run_once(desired=1)
+    jobs = pool.state_dir / "opencode_jobs.jsonl"
+    for path in (pool.queue_file, pool.dead_letter_file, jobs):
+        assert path.exists(), path
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+    # a later append / claim rewrite must not widen the queue back to 0644
+    pool.enqueue({"id": "p2", "prompt": "SECOND"})
+    assert stat.S_IMODE(pool.queue_file.stat().st_mode) == 0o600
+    assert pool.claim_job()["id"] == "p2"
+    assert stat.S_IMODE(pool.queue_file.stat().st_mode) == 0o600
+
+
+def test_requeue_resets_retry_state(cfg):
+    cfg["opencode_workers"]["max_retries"] = 1
+    clock = Ticker(1000.0)
+    runner = ScriptedRunner(fail_first=None)
+    pool = make_pool(cfg, None, runner, clock)
+    pool.enqueue({"id": "rq", "prompt": "the task"})
+    s = pool.run_once(desired=1)
+    assert s["requeued"] == 1 and s["parked"] == 0
+    clock.t = 1030.0
+    s = pool.run_once(desired=1)
+    assert s["parked"] == 1 and pool.queue_depth() == 0
+    entry = parked_entries(pool)[0]
+    assert entry["job"]["_retries"] == 1 and entry["job"]["_last_error"] == "upstream exploded"
+
+    job = pool.requeue_dead_letter("rq")
+    assert job == {"id": "rq", "prompt": "the task"}
+    assert pool.dead_letter_count() == 0 and parked_entries(pool) == []
+    assert pool.queue_depth() == 1
+    queued = json.loads(pool.queue_file.read_text().splitlines()[0])
+    assert queued == {"id": "rq", "prompt": "the task"}
+
+    # the retry budget is reset: one failure re-queues again instead of parking
+    clock.t = 1040.0
+    s = pool.run_once(desired=1)
+    assert s["requeued"] == 1 and s["parked"] == 0
+    queued = json.loads(pool.queue_file.read_text().splitlines()[0])
+    assert queued["_retries"] == 1 and queued["_not_before"] == 1070.0
+
+
+def test_requeue_twice_does_not_duplicate_the_job(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+    pool.enqueue({"id": "twice", "prompt": "p"})
+    pool.run_once(desired=1)
+    assert pool.dead_letter_count() == 1
+
+    first = pool.requeue_dead_letter("twice")
+    assert first["id"] == "twice" and first["prompt"] == "p"
+    second = pool.requeue_dead_letter("twice")
+    assert second is None
+    assert pool.requeue_dead_letter("never-parked") is None
+    assert pool.queue_depth() == 1
+    assert pool.dead_letter_count() == 0 and parked_entries(pool) == []
+
+
+def test_two_worker_dlq_requeue_keeps_both_jobs(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    runner = ScriptedRunner(fail_first=None)
+    seed = make_pool(cfg, None, runner, Ticker())
+    seed.enqueue({"id": "w1", "prompt": "one"})
+    seed.enqueue({"id": "w2", "prompt": "two"})
+    seed.run_once(desired=2)
+    assert {e["job_id"] for e in parked_entries(seed)} == {"w1", "w2"}
+
+    pools = [make_pool(cfg, None, runner, Ticker()) for _ in range(2)]
+    barrier = threading.Barrier(2)
+    results = {}
+
+    def requeue(pool, job_id):
+        barrier.wait()
+        results[job_id] = pool.requeue_dead_letter(job_id)
+
+    threads = [threading.Thread(target=requeue, args=(pools[i], jid))
+               for i, jid in enumerate(("w1", "w2"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results["w1"]["id"] == "w1" and results["w2"]["id"] == "w2"
+    queued = [json.loads(line)["id"] for line in pool_lines(seed.queue_file)]
+    assert sorted(queued) == ["w1", "w2"]
+    assert seed.dead_letter_count() == 0 and parked_entries(seed) == []
+
+
+def test_two_workers_requeue_the_same_job_only_once(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    runner = ScriptedRunner(fail_first=None)
+    seed = make_pool(cfg, None, runner, Ticker())
+    seed.enqueue({"id": "same", "prompt": "p"})
+    seed.run_once(desired=1)
+
+    pools = [make_pool(cfg, None, runner, Ticker()) for _ in range(2)]
+    barrier = threading.Barrier(2)
+    results = []
+
+    def requeue(pool):
+        barrier.wait()
+        results.append(pool.requeue_dead_letter("same"))
+
+    threads = [threading.Thread(target=requeue, args=(p,)) for p in pools]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(r is not None for r in results) == 1
+    assert results.count(None) == 1
+    assert [json.loads(line)["id"] for line in pool_lines(seed.queue_file)] == ["same"]
+    assert seed.dead_letter_count() == 0
+
+
+def test_settle_failure_is_loud_and_still_records_the_failed_job(cfg, monkeypatch):
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+
+    def boom(job, record):
+        raise OSError("Read-only file system")
+
+    monkeypatch.setattr(pool, "settle_failure", boom)
+    pool.enqueue({"id": "loud", "prompt": "p"})
+    with pytest.raises(DeadLetterError, match="cannot settle failed opencode job loud"):
+        pool.run_once(desired=1)
+    records = job_records(pool)
+    assert len(records) == 1 and records[0]["job_id"] == "loud" and records[0]["success"] is False
+    assert pool.queue_depth() == 0
+
+
+def test_cli_opencode_requeue(cfg, capsys, monkeypatch):
+    from megacook import cli
+
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+    pool.enqueue({"id": "cli-rq", "prompt": "p"})
+    pool.run_once(desired=1)
+    monkeypatch.setattr(cli, "load", lambda path: cfg)
+    assert cli.main(["--config", "/nonexistent", "opencode", "requeue", "cli-rq"]) == 0
+    assert capsys.readouterr().out.strip() == "cli-rq"
+    assert pool.dead_letter_count() == 0 and pool.queue_depth() == 1
+    assert cli.main(["--config", "/nonexistent", "opencode", "requeue", "cli-rq"]) == 1
+    assert "no parked opencode job" in capsys.readouterr().err
+
+
+def test_cli_opencode_status_corrupt_dead_letter_exits_2(cfg, capsys, monkeypatch):
+    from megacook import cli
+
+    path = dead_letter_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "load", lambda p: cfg)
+    rc = cli.main(["--config", "/nonexistent", "opencode", "status"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "corrupt at line 1" in captured.err
+    assert "Traceback" not in captured.err and "Traceback" not in captured.out
+
+
+def test_requeue_does_not_duplicate_a_job_already_on_the_queue(cfg):
+    cfg["opencode_workers"]["max_retries"] = 0
+    pool = make_pool(cfg, None, ScriptedRunner(fail_first=None), Ticker())
+    pool.enqueue({"id": "dup", "prompt": "p"})
+    pool.run_once(desired=1)
+    assert pool.dead_letter_count() == 1
+    # crash between the queue append and the dead-letter replace: the job is in both
+    pool._append_jsonl(pool.queue_file, {"id": "dup", "prompt": "p"})
+    assert pool.queue_depth() == 1
+    job = pool.requeue_dead_letter("dup")
+    assert job == {"id": "dup", "prompt": "p"}
+    assert pool.dead_letter_count() == 0 and parked_entries(pool) == []
+    assert pool.queue_depth() == 1
+    assert [json.loads(line)["id"] for line in pool_lines(pool.queue_file)] == ["dup"]
+
+
+def test_invalid_workdir_parks_instead_of_dropping_the_job(cfg):
+    pool = make_pool(cfg, None, ScriptedRunner(), Ticker())
+    pool.enqueue({"id": "badwd", "prompt": "p", "workdir": "/"})
+    s = pool.run_once(desired=1)
+    assert s["ran"] == 1 and s["parked"] == 1 and s["requeued"] == 0
+    entry = parked_entries(pool)[0]
+    assert entry["job_id"] == "badwd" and entry["retries"] == 0
+    assert entry["reason"].startswith("invalid job workdir:")
+
+
+def pool_lines(path):
+    return path.read_text().splitlines() if path.exists() else []
 
 
 def http_get(base, path, body=None):

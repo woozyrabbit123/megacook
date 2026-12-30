@@ -89,6 +89,13 @@ def _opencode(cfg, args):
     if args.opencode_command == "status":
         print(json.dumps(pool.summary(), indent=2))
         return 0
+    if args.opencode_command == "requeue":
+        job = pool.requeue_dead_letter(args.job_id)
+        if job is None:
+            print(f"megacook: no parked opencode job with id {args.job_id!r}", file=sys.stderr)
+            return 1
+        print(job["id"])
+        return 0
     return 2
 
 
@@ -106,6 +113,9 @@ def main(argv=None):
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
     sub.add_parser("check-config", help="validate configuration without calling providers")
+    doc = sub.add_parser("doctor",
+                         help="diagnose env, keys (present/absent), providers and GPU")
+    doc.add_argument("--json", action="store_true", help="print the report as redacted JSON")
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
@@ -150,6 +160,12 @@ def main(argv=None):
     oc_submit.add_argument("--workdir")
     oc_submit.add_argument("--out")
     osub.add_parser("status", help="show the opencode worker pool state")
+    oc_requeue = osub.add_parser("requeue", help="move a parked job back onto the queue")
+    oc_requeue.add_argument("job_id", help="job id shown in the dead-letter list")
+    rq = sub.add_parser("remote-queue",
+                        help="shared lease-based queue for workers on several rigs (serve | submit | status | job | work)")
+    rq.add_argument("remote_queue_args", nargs=argparse.REMAINDER,
+                    help="arguments for `megacook remote-queue` (try: megacook remote-queue --help)")
     sb = sub.add_parser("selfbuild",
                         help="self-build service: build megacook from a plain request (run | serve | submit | status)")
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
@@ -211,6 +227,23 @@ def main(argv=None):
             # `vibe check` is pure file inspection; `vibe plan` loads config itself.
             from .vibe.cli import vibe_command
             return vibe_command(args)
+        if args.command == "remote-queue":
+            # Shared multi-rig queue: needs no router config, only a URL/token.
+            from .remote_queue import main as remote_queue_main
+            if not args.remote_queue_args:
+                try:
+                    remote_queue_main(["--help"])
+                except SystemExit:
+                    pass
+                return 2
+            try:
+                return remote_queue_main(args.remote_queue_args)
+            except SystemExit as e:  # argparse --help / usage errors
+                return e.code if isinstance(e.code, int) else 2
+        if args.command == "doctor":
+            # Read-only diagnosis: reports a broken config instead of failing on it.
+            from .doctor import run_cli
+            return run_cli(args.config, as_json=args.json)
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
@@ -219,7 +252,12 @@ def main(argv=None):
             print("configuration OK")
             return 0
         if args.command == "opencode":
-            return _opencode(cfg, args)
+            from .opencode_workers import DeadLetterError
+            try:
+                return _opencode(cfg, args)
+            except DeadLetterError as e:
+                print(f"megacook: {e}", file=sys.stderr)
+                return 2
         if args.command == "record-crash":
             from .crashlog import record_crash
             path = record_crash(cfg, args.unit)
@@ -333,8 +371,11 @@ def main(argv=None):
             live = live_or_local(cfg, router)
             data = live.get("usage") or {}
             tasks = live.get("tasks") or {}
+            providers = live.get("provider_usage") or {}
+            health = live.get("provider_health") or {}
             if args.json:
-                print(json.dumps({"usage": data, "tasks": tasks}, indent=2))
+                print(json.dumps({"usage": data, "tasks": tasks, "providers": providers,
+                                  "provider_health": health}, indent=2))
             else:
                 empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
                                            "completion_tokens", "reasoning_tokens", "cached_tokens")},
@@ -368,6 +409,23 @@ def main(argv=None):
                     trow("ALL", tasks)
                     for name, row in sorted((tasks.get("by_role") or {}).items()):
                         trow(name, row)
+                if providers:
+                    print()
+                    print(f"{'PROVIDER':24} {'REQS':>6} {'OK':>6} {'429s':>6} {'TODAY':>6} "
+                          f"{'TOKENS':>11} {'MEAN(s)':>8} {'RECENT429':>10}  HEALTH")
+                    for name in sorted(providers):
+                        row = providers[name] or {}
+                        h = health.get(name) or {}
+                        mean = row.get("mean_latency_seconds")
+                        rate = h.get("rate_limit_rate")
+                        state = ("demoted:" + ",".join(h.get("reasons") or [])
+                                 if h.get("demoted") else "ok")
+                        print(f"{name:24} {row.get('requests', 0):6d} "
+                              f"{row.get('successes', 0):6d} {row.get('rate_limits', 0):6d} "
+                              f"{(row.get('today') or {}).get('requests', 0):6d} "
+                              f"{row.get('total_tokens', 0):11d} "
+                              f"{('-' if mean is None else f'{float(mean):.2f}'):>8} "
+                              f"{('-' if rate is None else f'{float(rate):.3f}'):>10}  {state}")
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)

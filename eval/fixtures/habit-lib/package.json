@@ -5,6 +5,6 @@
   "type": "module",
   "description": "Tiny dependency-free habit-tracking library used as the fixed eval fixture.",
   "scripts": {
-    "test": "node --test --test-reporter=tap tests/"
+    "test": "node --test --test-reporter=tap tests/habits.test.mjs"
   }
 }

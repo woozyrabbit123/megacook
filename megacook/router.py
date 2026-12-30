@@ -20,14 +20,14 @@ from .privacy import (
     no_personal_context_ok, personal_source_markers, redact_messages, redact_tools,
     training_data_ok,
 )
-from .routing import classify_task, order_for_task, provider_allows
+from .routing import adaptive_order, classify_task, order_for_task, provider_allows
 from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
 )
 from .config import load as load_config, provider_allowed
 from .store import model_key
-from .opencode_workers import read_dead_letter
+from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
 from .store import day_window
 from .config import env_with_file
@@ -59,6 +59,21 @@ class UpstreamError(Exception):
         self.provider_code = provider_code
         self.provider_message = provider_message
         super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
+
+
+# Upstream answers that mean "not now": rate limited (429) or overloaded /
+# temporarily unavailable (503). Every other status is a real answer and is
+# never retried or failed over on behalf of an explicitly requested model.
+RETRYABLE_STATUSES = frozenset({429, 503})
+
+
+def retryable_error(error) -> bool:
+    """True when an upstream failure is transient: HTTP 429 or 503."""
+    if not isinstance(error, UpstreamError):
+        return False
+    if str(error.provider_code) == "1302":
+        return True  # z.ai rate-limit code; _failure() records it as a 429
+    return error.status in RETRYABLE_STATUSES
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -449,7 +464,7 @@ class Stream:
 
 
 class Router:
-    def __init__(self, cfg, store, transport=None, env=None, rand=random.random):
+    def __init__(self, cfg, store, transport=None, env=None, rand=random.random, sleep=time.sleep):
         self.cfg = cfg
         self.store = store
         self.transport = transport or http_transport
@@ -457,6 +472,7 @@ class Router:
         # ~/.config/megacook/env for keys that are missing or empty.
         self.env = env_with_file(env) if env is None else env
         self.rand = rand
+        self.sleep = sleep
         self._local = threading.local()
         c = cfg.get("cache") or {}
         self.cache = ResponseCache(
@@ -559,6 +575,69 @@ class Router:
                 out.extend(chain)
                 inserted = True
         return out
+
+    def _refusal(self, provider, mid, body, headers, task, trust, allowed_private=None):
+        """Why policy forbids this provider/model for this request, or None if it may serve."""
+        if allowed_private is not None and provider not in allowed_private:
+            return "private_provider_required"
+        spec = self.cfg["providers"].get(provider) or {}
+        if spec.get("no_personal_context") and not no_personal_context_ok(body, headers, self.cfg, trust):
+            return "personal_context_refused"
+        if provider == "zai" and task in ("feedback", "rating"):
+            return "task_not_allowed"
+        if self.model_trains(provider, mid) and not training_data_ok(body, headers, self.cfg, trust):
+            return "training_data_refused"
+        return None
+
+    def _retry_policy(self):
+        """(enabled, retry passes, longest wait) for 429/503 recovery per call."""
+        r = self.cfg.get("retry")
+        if not isinstance(r, dict):
+            r = {}
+        if not r.get("enabled", True):
+            return False, 0, 0.0
+        try:
+            retries = max(0, int(r.get("max_retries", 2)))
+        except (TypeError, ValueError):
+            retries = 2
+        try:
+            wait = max(0.0, float(r.get("max_wait_seconds", 8.0)))
+        except (TypeError, ValueError):
+            wait = 8.0
+        return True, retries, wait
+
+    def _fallback_chain(self, pinned, task):
+        """Free models to fail over to after an explicitly requested model.
+
+        Same order an `auto` request uses (task preference, ranking, adaptive
+        health), minus the requested model and minus cohere (never a failover
+        target: its trial terms forbid rotating through the provider).
+        """
+        ranked = self.resolve("auto")
+        if (self.cfg.get("routing") or {}).get("enabled", True):
+            ordered = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        else:
+            ordered = adaptive_order(self.cfg, self.store, ranked)
+        return [(p, m) for p, m in ordered if (p, m) not in pinned and p != "cohere"]
+
+    def _cooling(self, provider, mid):
+        """True when the provider or model is in a cooldown right now."""
+        until = self.store.status(provider, mid).get("cooling_until")
+        return bool(until and until > self.store.clock())
+
+    def _next_retry_delay(self, candidates):
+        """Seconds until the soonest cooling candidate can be tried again.
+
+        None when nothing is cooling: with no known cooldown to wait out there
+        is nothing a short retry could fix.
+        """
+        now = self.store.clock()
+        delays = []
+        for provider, mid in candidates:
+            until = self.store.status(provider, mid).get("cooling_until")
+            if until and until > now:
+                delays.append(until - now)
+        return min(delays) if delays else None
 
     def resolve(self, requested):
         models = self.models()
@@ -695,10 +774,18 @@ class Router:
         trust = classify_trust(work, headers, self.cfg)
         agent = agent_identity(work, headers)
         self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
-        if requested == "auto" and (self.cfg.get("routing") or {}).get("enabled", True):
-            ranked = candidates
-            candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        retry_enabled = self._retry_policy()[0]
+        primary = 0
+        if requested == "auto":
+            if (self.cfg.get("routing") or {}).get("enabled", True):
+                ranked = candidates
+                candidates = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+            else:
+                # Task-class preference is off, but 429/slow-provider avoidance is not.
+                candidates = adaptive_order(self.cfg, self.store, candidates)
         candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
+        if requested != "auto" and not pinned_cohere:
+            primary = len(candidates)
         if not candidates:
             raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
         try:
@@ -714,28 +801,25 @@ class Router:
         work["messages"] = redact_messages(work["messages"], terms, patterns)
         if work.get("tools"):
             work["tools"] = redact_tools(work["tools"], terms, patterns)
+        allowed_private = None
         if trust == "private":
-            allowed = set(self.cfg.get("security", {}).get("private_providers") or [])
-            candidates = [(p, m) for p, m in candidates if p in allowed]
+            allowed_private = set(self.cfg.get("security", {}).get("private_providers") or [])
+            candidates = [(p, m) for p, m in candidates if p in allowed_private]
             if not candidates:
                 raise RequestError(
                     403, "private request refused: no allowlisted provider is available",
                     "private_provider_required")
         gated = []
-        training_refused = False
+        refused = set()
         for provider, mid in candidates:
-            spec = self.cfg["providers"].get(provider) or {}
-            if spec.get("no_personal_context") and not no_personal_context_ok(body, headers, self.cfg, trust):
-                continue
-            if provider == "zai" and task in ("feedback", "rating"):
-                continue
-            if self.model_trains(provider, mid) and not training_data_ok(body, headers, self.cfg, trust):
-                training_refused = True
+            why = self._refusal(provider, mid, body, headers, task, trust, allowed_private)
+            if why:
+                refused.add(why)
                 continue
             gated.append((provider, mid))
         candidates = gated
         if not candidates:
-            if training_refused:
+            if "training_data_refused" in refused:
                 raise RequestError(
                     403, "request refused: training-on-data model needs a labelled public request "
                          "(x-megacook-content-source: code|technical|public_doc) with no personal, "
@@ -744,6 +828,13 @@ class Router:
             raise RequestError(
                 403, "request refused: provider requires a non-personal content label",
                 "personal_context_refused")
+        if primary and retry_enabled and len(candidates) == primary and not pinned_cohere:
+            # An explicitly requested model stays first; the rest of the free chain
+            # follows as failover targets for a transient 429/503. They passed the
+            # same policy gates as the requested model just did.
+            extra = [pm for pm in self._fallback_chain(candidates, task)
+                     if self._refusal(pm[0], pm[1], body, headers, task, trust, allowed_private) is None]
+            candidates = candidates + extra
 
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}
@@ -785,7 +876,7 @@ class Router:
                                                         task_id=task_id, role=role,
                                                         max_attempts=max_attempts,
                                                         pinned_cohere=pinned_cohere,
-                                                        session=session)
+                                                        session=session, primary=primary)
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -799,11 +890,70 @@ class Router:
             raise
 
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
-                           max_attempts=6, pinned_cohere=False, session=None):
+                           max_attempts=6, pinned_cohere=False, session=None, primary=0):
+        """One walk down the candidate chain per pass, retrying transient 429/503s.
+
+        A call that only saw 429/503 (or found every candidate cooling) waits
+        out the shortest cooldown, as long as that wait is at most
+        ``retry.max_wait_seconds``, and walks the chain again — up to
+        ``retry.max_retries`` times — instead of failing the call.
+
+        Retried attempts count against the per-task attempt budget
+        (``max_attempts_per_task``): the router never starts a retry it has no
+        budget for, and a retry pass stops cleanly when the budget is spent
+        instead of tripping the task breaker mid-pass — the call then fails
+        with the same 503 as with retry off.
+        """
+        _, retry_max, retry_wait = self._retry_policy()
         errors = []
-        left_other_provider = False
-        for provider, mid in candidates:
+        tries = 0
+        while True:
+            out = self._attempt_pass(
+                work, candidates, streaming, errors, task_id=task_id, role=role,
+                max_attempts=max_attempts, pinned_cohere=pinned_cohere,
+                session=session, primary=primary, retry_pass=tries > 0)
+            if out[0] is not None:
+                return out
+            retryable_only = out[1]
+            if tries >= retry_max or not retryable_only:
+                break
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                break  # no per-task attempt budget left for another pass
+            delay = self._next_retry_delay(candidates)
+            if delay is None or delay > retry_wait:
+                break
+            tries += 1
+            log.warning("upstream only answered 429/503; retrying in %.1fs (retry %d of %d)",
+                        delay, tries, retry_max)
+            self.sleep(delay)
+        status = 503
+        message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
+        if errors:
+            message += "; " + "; ".join(errors)
+        raise RequestError(status, message, "no_free_model_available")
+
+    def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,
+                      max_attempts=6, pinned_cohere=False, session=None, primary=0,
+                      retry_pass=False):
+        """Walk the candidate chain once; returns (model, obj) or (None, retryable_only).
+
+        ``primary`` is how many leading candidates come from an explicitly
+        requested model: those only move on to a fallback target on a transient
+        429/503, never on a real error answer. ``retryable_only`` reports
+        whether every upstream failure this pass was a transient 429/503.
+        ``retry_pass`` marks passes the retry loop started on its own: those
+        stop at the per-task attempt budget instead of raising the breaker, so
+        a retry cannot turn a 503 into a mid-pass task_attempt_limit.
+        """
+        retryable_only = True
+        left_other_provider = False
+        dropped = set()
+        for index, (provider, mid) in enumerate(candidates):
+            if provider in dropped:
+                continue
+            if task_id and self.store.task_attempts(task_id) >= max_attempts:
+                if retry_pass:
+                    break
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
                                         f"({max_attempts} failed upstream attempts){last}",
@@ -816,12 +966,21 @@ class Router:
                 left_other_provider = True
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
+                if index < primary:
+                    retryable_only = False
+                    break
                 continue
             if self.store.unavailable(f"unavailable_model:{model_key(provider, mid)}"):
                 errors.append(f"{model_key(provider, mid)}: marked unavailable")
+                if index < primary:
+                    retryable_only = False
+                    break
                 continue
             key, base = self.credentials(provider)
             if not key:
+                if index < primary:
+                    retryable_only = False
+                    break
                 continue
             slot = self._slots.get(provider)
             if slot is not None and not slot.acquire(blocking=False):
@@ -832,11 +991,19 @@ class Router:
                 if slot is not None:
                     slot.release()
                 errors.append(f"{model_key(provider, mid)}: request too large")
+                if index < primary:
+                    retryable_only = False
+                    break
                 continue
             payload, neurons = prepared
             if not self.store.consume(provider, mid, neurons):
                 if slot is not None:
                     slot.release()
+                if index < primary and not self._cooling(provider, mid):
+                    # The requested model is out of local quota or budget, not
+                    # cooling from a 429/503: report that instead of drifting.
+                    retryable_only = False
+                    break
                 continue
             started = time.monotonic()
             resp = None
@@ -936,16 +1103,31 @@ class Router:
                                       task_id=task_id, role=role)
                     log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
                     errors.append(f"{model_key(provider, mid)}: model not found")
+                    retryable_only = False
+                    if index < primary:
+                        # The requested model does not exist upstream: that is a
+                        # real answer from it, not a transient failure to route around.
+                        break
                     continue
                 errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                transient = retryable_error(e)
+                if not transient:
+                    retryable_only = False
                 if pinned_cohere and provider == "cohere":
                     break
+                if index < primary and not transient:
+                    # An explicitly requested model answered with something other
+                    # than 429/503: report that instead of quietly serving another model.
+                    break
+                if (not streaming and provider not in dropped
+                        and any(p != provider for p, _ in candidates[index + 1:])
+                        and self._provider_demoted(provider)):
+                    # The provider just crossed into demoted territory (for example
+                    # after repeated 429s): do not spend the rest of this request on
+                    # its other models when a healthy provider is still queued.
+                    dropped.add(provider)
 
-        status = 503
-        message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
-        if errors:
-            message += "; " + "; ".join(errors)
-        raise RequestError(status, message, "no_free_model_available")
+        return None, retryable_only
 
     def _check_prefix(self, body, scope):
         """Report-only stable-prefix guard: log when system+tools prefix changes per scope."""
@@ -981,6 +1163,11 @@ class Router:
         if json.dumps(obj, sort_keys=True, default=str) != before:
             self.last_flags["send_tools"] = ["refused"]
         return obj
+
+    def _provider_demoted(self, provider):
+        if not (self.cfg.get("adaptive") or {}).get("enabled", True):
+            return False
+        return bool((self.store.provider_health([provider]).get(provider) or {}).get("demoted"))
 
     def _failure(self, provider, mid, latency, error, task_id=None, role=None):
         if isinstance(error, UpstreamError):
@@ -1033,6 +1220,8 @@ class Router:
             "config": {"reloads": self.config_reloads, "error": self.cfg_error},
             "models": ranking,
             "providers": self.store.quota_snapshot(),
+            "provider_usage": self.store.provider_ledger(),
+            "provider_health": self.store.provider_health(),
             "autoscaler": json.loads(auto) if auto else None,
             "usage": self.store.usage_summary(),
             "tasks": self.store.task_summary(),
@@ -1060,6 +1249,8 @@ class Router:
             auto = {"status": "unreadable"}
         cooldowns = {}
         providers = {}
+        usage_by_provider = self.store.provider_ledger()
+        health_by_provider = self.store.provider_health()
         for name, p in self.cfg["providers"].items():
             if not p.get("enabled", True):
                 providers[name] = {"enabled": False}
@@ -1076,7 +1267,15 @@ class Router:
                 "rate_limits_today": sum(rl["by_model"][k]["today"] for k in mine),
                 "last_rate_limited_at": max((rl["by_model"][k]["last_at"] for k in mine),
                                             default=None),
+                "usage": usage_by_provider.get(name),
+                "health": health_by_provider.get(name),
             }
+        try:
+            dead_letter = read_dead_letter(self.cfg, limit=20)
+        except DeadLetterError as e:
+            # An unreadable/corrupt dead-letter file must be visible, not look empty.
+            dead_letter = {"file": str(dead_letter_path(self.cfg)), "count": None,
+                           "items": [], "error": str(e)}
         workers = {
             "current": auto.get("current_workers") if auto else None,
             "target": auto.get("target_workers") if auto else None,
@@ -1109,7 +1308,7 @@ class Router:
             "cooldowns": cooldowns,
             "rate_limits": rl,
             "last_errors": self.store.last_errors(20),
-            "dead_letter": read_dead_letter(self.cfg, limit=20),
+            "dead_letter": dead_letter,
             "paid": paid,
             "tokens": self.tokens_split(),
         }

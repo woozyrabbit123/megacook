@@ -27,10 +27,39 @@ half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
 
+# Adaptive provider ordering (auto model only; free allowlist unchanged).
+# The per-provider ledger decays recent outcomes with half_life_seconds and moves
+# a provider behind healthy ones once it records rate_limit_streak consecutive
+# 429s (held for two half-lives), its decayed recent 429 share passes
+# rate_limit_threshold (six-attempt prior, 0 disables), or its decayed mean
+# latency passes slow_seconds (0 disables). Demotion is an ordering hint; a
+# demoted provider still serves when no healthy provider can.
+[adaptive]
+enabled = true
+half_life_seconds = 60.0
+rate_limit_threshold = 0.20
+rate_limit_streak = 2
+slow_seconds = 10.0
+
 # Per-task circuit breaker (task id comes from the X-Megacook-Task-Id header).
 [limits]
 max_attempts_per_task = 6
 max_identical_requests_per_task = 3
+
+# Per worker call: a model call that gets HTTP 429 or 503 retries after a short
+# backoff and fails over to the next free model in the normal order instead of
+# failing the call. The backoff is the cooldown the failed target already got
+# (backoff_base_seconds in [server], or the upstream Retry-After) and is only
+# waited when it is at most max_wait_seconds; a longer cooldown fails the call
+# as before. An explicitly requested model is tried first and fails over on
+# 429/503 only — any other error from it is reported unchanged. Cohere is never
+# a failover target (its trial terms forbid rotating through the provider); a
+# pinned cohere model may still be retried after its cooldown expires, with
+# Retry-After honoured.
+[retry]
+enabled = true
+max_retries = 2
+max_wait_seconds = 8.0
 
 # One-time tool-result normalisation (deterministic, idempotent; default off).
 # NOTE: the rewritten content is compacted JSON plus a trailing marker line, so it is
@@ -483,6 +512,10 @@ timeout_seconds = 15
 bin = "opencode"
 models = []
 queue_file = ""
+# Per-job checkpoints for mid-task crash resume ("" = <state_dir>/opencode-checkpoints).
+checkpoint_dir = ""
+# Event journal is rotated to <name>.1 when it exceeds this size (0600 files).
+events_max_bytes = 8388608
 # Measured on this rig 30 Dec: 8 concurrent short jobs on 8 different free
 # models, 8/8 OK in 8.2s wall, no 429. The free tier is a per-IP limit shared
 # by every worker on the rig, so the pool cools as one bucket on the first 429.
@@ -492,6 +525,9 @@ max_attempts = 2
 backoff_base_seconds = 30
 backoff_max_seconds = 600
 poll_seconds = 2
+# Refresh the opencode_workers.json snapshot this often while jobs are in
+# flight; without it the adapter sees a snapshot older than 180 s as 0 workers.
+state_refresh_seconds = 5
 retry_delay_seconds = 1
 # Dead-letter policy: a job whose run fails is re-queued up to max_retries times
 # (waiting retry_backoff_seconds, doubling each retry, capped at

@@ -63,7 +63,7 @@ class Watchdog(threading.Thread):
         self.interval = max(0.01, float(interval))
         self.notify_fn = notify_fn
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self.ticks = 0
 
     def beat(self) -> None:
@@ -78,11 +78,11 @@ class Watchdog(threading.Thread):
         self.ticks += 1
 
     def run(self) -> None:  # pragma: no cover - timing thread
-        while not self._stop.wait(self.interval):
+        while not self._stop_event.wait(self.interval):
             self.beat()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
 
 class ServiceStop(Exception):

@@ -320,8 +320,19 @@ def grade_node_test(task, workdir, artifacts_dir, timeout):
     for k, v in (task["grader"].get("env") or {}).items():
         env[str(k)] = str(v)
     args = ["node", "--test", "--test-reporter=tap"]
-    if (workdir / "tests").is_dir():
-        args.append("tests")
+    tests_dir = workdir / "tests"
+    if tests_dir.is_dir():
+        # Pass the baseline test files explicitly: Node 24 rejects a directory
+        # argument to ``node --test`` (MODULE_NOT_FOUND / zero tests), while
+        # explicit file paths work on every Node version.
+        base_files = sorted(
+            p.relative_to(workdir).as_posix()
+            for p in tests_dir.rglob("*.test.*")
+            if p.is_file()
+        )
+        if not base_files:
+            info["errors"].append("fixture tests/ directory has no *.test.* files")
+        args.extend(base_files)
     else:
         info["errors"].append("fixture tests/ directory missing from workdir")
     args.append(str(grade_test))

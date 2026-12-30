@@ -17,6 +17,61 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
+## Quickstart
+
+Requires Python 3.11+ and `git`. There are no runtime dependencies.
+
+```bash
+git clone https://github.com/woozyrabbit123/megacook.git
+cd megacook
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e .
+megacook --version
+```
+
+`pip install -e .` puts `megacook` and `zc` on your PATH (it fetches only the
+setuptools build backend; the offline install is `install.sh` in [INSTALL.md](INSTALL.md)).
+This command needs no key, no model and no network:
+
+```bash
+megacook selfbuild status
+```
+
+Validate the bundled configuration locally. megacook refuses a config file or directory
+that is writable, so install it read-only; `MEGACOOK_DEV_CONFIG=1` is the development
+override that skips the root-ownership check for a checkout (a real install keeps
+`/etc/megacook/config.toml` root-owned):
+
+```bash
+install -d -m 700 ~/.config/megacook
+install -d ~/.config/megacook/dev
+install -m 444 megacook/config.toml ~/.config/megacook/dev/config.toml
+chmod 555 ~/.config/megacook/dev
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml check-config
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml usage
+```
+
+`check-config` prints `configuration OK`; `usage` prints the (empty) token-usage ledger.
+No provider is called.
+
+A `vibe` run is the shortest real job, and it needs a model. Put at least one
+**free-tier** key (no paid account; paid providers are refused) in
+`~/.config/megacook/env`, mode 600 — `OPENROUTER_API_KEY` for example — then start the
+router in one terminal and ask for a plan in another:
+
+```bash
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml router
+
+MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/dev/config.toml vibe plan "a habit tracker that stores daily ticks in the browser" --out ./vibe-demo
+megacook vibe check ./vibe-demo
+```
+
+`vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
+summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
+check maps to a test and no two tasks in a wave write the same file
+(`OK: ./vibe-demo: ...`). Systemd install, keys and Hermes wiring: [INSTALL.md](INSTALL.md).
+
 - **Free only by design.** Every configured model must be declared `free = true`, and
   OpenRouter model IDs must end in `:free`. Providers outside the built-in free
   allowlist (e.g. Nous, whose `:free` ids still bill a paid balance) are refused
@@ -26,6 +81,12 @@ provider tiers and decides how many local agent workers the machine can afford t
 - **Rate-limit aware.** A 429 puts only that model on a jittered exponential cooldown
   (honouring `Retry-After`) and the request rotates to the next free model on the same
   provider; counts and last-hit times appear in `/stats` under `rate_limits`.
+- **Retry or fail over per call.** When a model call gets HTTP 429 or 503 the router
+  waits out a short cooldown (at most `retry.max_wait_seconds`) and walks the free chain
+  again, and an explicitly requested model fails over to the next free model in the
+  normal order instead of failing the call. Other error answers (400, 404, no key, out
+  of local budget) are reported as before, and failover targets pass the same policy
+  gates as an `auto` request. `[retry]` (below) tunes or switches it off.
 - **Key-gated free providers.** Groq, Gemini, Cloudflare, NVIDIA and OpenRouter are only listed
   and routed when their key is present; a provider with no key is skipped (never called,
   absent from `/v1/models` and `auto`). Missing environment values are read from
@@ -33,6 +94,11 @@ provider tiers and decides how many local agent workers the machine can afford t
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
+  and latency for the whole provider. `auto` moves a provider behind healthy free ones
+  after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over
+  `slow_seconds`), and rots through to it again when no healthy provider can serve.
+  Demotion is an ordering hint, never a ban; the free allowlist is unchanged.
 - **Autoscaler.** Sizes a worker pool from queue depth, available RAM, swap pressure and
   remaining free quota. Starts in **dry run** and changes nothing until you configure an
   adapter (command, HTTP or Python plugin). After a service restart it starts at
@@ -51,34 +117,70 @@ provider tiers and decides how many local agent workers the machine can afford t
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
-## Install from a tagged release
+## Install
 
-1. Open the [releases page](https://github.com/woozyrabbit123/megacook/releases) and
-   download `megacook-0.2.0.tar.gz` from the latest release (`v0.2.0`).
-2. Check its SHA-256 against the value printed in the release notes.
-3. Extract it, then follow [INSTALL.md](INSTALL.md). In short:
+One command on Linux, macOS or WSL2 — bash and Python 3.11+, nothing downloaded:
 
-   ```bash
-   tar -xzf megacook-0.2.0.tar.gz
-   cd megacook-0.2.0
-   install -d -m 700 ~/.config/megacook
-   (umask 077; touch ~/.config/megacook/env)   # add your free-tier keys, chmod 600
-   bash install.sh
-   ~/.local/bin/megacook --config /etc/megacook/config.toml check-config
-   ```
+```bash
+tar -xzf megacook-0.2.0.tar.gz      # from the releases page; check the published SHA-256
+cd megacook-0.2.0
+bash install.sh
+```
 
-   `install.sh` creates a private venv under `~/.local/share/megacook`, installs the
-   systemd **user** services and backup timer. Runtime configuration is the
-   root-owned `/etc/megacook/config.toml` described in INSTALL.md.
-4. Point your OpenAI-compatible client at `http://127.0.0.1:8787/v1` with model `auto`.
-5. Keep every provider account on its free or unbilled plan. megacook enforces its own
-   request limits but cannot see usage from other clients or change provider billing.
+`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`,
+Apple Silicon unified memory) and which provider keys are already set, prints the plan,
+and writes it into `[autoscaler]`: one worker per two logical CPUs, RAM after a reserve,
+hard cap 32 (`max_workers`, `worker_mb`, `reserve_mb`), plus a local-model tier
+(none / ~3B / ~8B / ~32B) reported from VRAM. It writes `~/.config/megacook/config.toml`
+(mode 0444, no sudo) and an empty `~/.config/megacook/env` (mode 0600) for your free-tier
+keys, installs the runtime under `~/.local/share/megacook`, and then:
 
-`uninstall.sh` removes the services and venv; it keeps `~/.config/megacook` and the quota
-database in `~/.local/state/megacook`.
+- **Linux with a systemd user session** (and WSL2 with systemd): installs, enables and
+  starts the user units `megacook-router`, `megacook-autoscaler` and the backup timer
+  (`megacook-heartbeat` is installed but left disabled).
+- **macOS**: writes `~/Library/LaunchAgents/com.megacook.{router,autoscaler}.plist` and
+  bootstraps them.
+- **No service manager** (containers, WSL2 without systemd): installs everything and
+  prints the two commands that start the router and autoscaler by hand.
+
+`bash install.sh --dry-run` prints detection and plan and writes nothing; `--no-start`
+writes units but starts nothing; `--force-config` rewrites an existing config. Add your
+keys to `~/.config/megacook/env`, restart the services, then
+`~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config` with
+`MEGACOOK_DEV_CONFIG=1` set (the user layout's services set it too). See
+[INSTALL.md](INSTALL.md) for the root-owned `/etc/megacook/config.toml` layout
+(`bash install.sh --system`), the detection table, and WSL and macOS notes.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.
+
+## Diagnose with `megacook doctor`
+
+One read-only command checks the environment, credentials, providers and GPU. It never
+calls a provider, never writes state, and never prints a credential value — keys are
+reported `present`/`absent` with their source (`environment` or `env-file`), and the
+rendered text/JSON gets a final redaction sweep of every known credential value.
+
+    megacook --config /etc/megacook/config.toml doctor
+    megacook --config /etc/megacook/config.toml doctor --json
+
+    megacook doctor
+    [ok  ] env.python             3.12.3 (needs >= 3.11)
+    [ok  ] env.platform           Linux 6.8.0 (x86_64)
+    [ok  ] env.config             /etc/megacook/config.toml valid (8 provider(s))
+    [info] env.dev_config         not set (production config permission checks apply)
+    [ok  ] env.key_file           ~/.config/megacook/env mode 0600, 4 variable(s)
+    [ok  ] providers.configured   8 configured, 4 enabled, 3 routable
+    [ok  ] providers.routable     3 provider(s) routable
+    [ok  ] providers.paid_deny    paid deny active: nous refused
+    [info] gpu.nvidia             no NVIDIA GPU detected (optional; the router is cloud-only)
+
+Exit code is 0 when no check failed (warnings allowed) and 1 when any check failed. It
+reports a broken config instead of raising on it, so a live-config failure is diagnosed
+rather than hidden: an invalid file falls back to the parsed raw stanzas (or the built-in
+defaults) to still show keys and providers. The GPU check is optional — the router is
+cloud-only; `nvidia-smi` is queried when present and otherwise the driver is probed at
+`/proc/driver/nvidia/version`.
 
 ## OpenCode CLI workers (Zen free models)
 
@@ -96,7 +198,14 @@ Only `opencode/<id>` ids are accepted (`[opencode_workers] models = []` selects 
 live `opencode models` free list, the named families first); metered `opencode-go/*`
 ids are refused. The free tier is one per-IP limit shared by every worker on the rig,
 so the first 429 cools the whole pool (exponential backoff, honouring `Retry-After`)
-and leaves the rest of the queue for after the cooldown. Each attempt is a usage row
+and leaves the rest of the queue for after the cooldown. Worker stdout/stderr are
+streamed while the process runs: a terminal quota refusal (a rate-limit error
+event, or the CLI's `Free usage limit reached` log line on stderr) kills the hung
+`opencode run` child quickly and returns `rate_limited`, instead of occupying a
+pool slot until `job_timeout_seconds`. A worker that logs a transient
+`429 rate limit; retrying` line (or any non-terminal rate-limit backoff) on the
+way but still exits 0 with a valid answer stays a success and does not cool the
+provider. Each attempt is a usage row
 under `opencode/<id>` with `role = opencode-worker`, so `megacook usage` and `/stats`
 count those tokens next to router calls.
 
@@ -119,7 +228,41 @@ unparseable queue line — is **parked** in the dead-letter file
 job id, retry count, failure reason and attempt summary. `GET /v1/status`
 exposes the parked list under `dead_letter` (`file`, `count`, and the 20 newest
 `items` — job id, retries, reason, failed_at, models; never the prompt or the
-job payload).
+job payload). An unreadable or corrupt dead-letter file is surfaced (the status
+block carries `count: null` and an `error`) rather than looking empty. Move one
+parked job back onto the queue with its retry state reset via
+`megacook opencode requeue <job-id>` (`WorkerPool.requeue_dead_letter`). The
+queue, dead-letter and jobs JSONL files are written `0600` because they carry
+prompt and error text.
+
+### Crash checkpoints and mid-task resume
+
+Long jobs survive a crash, a kill or a service restart instead of restarting from
+scratch. Every job keeps a checkpoint under `<state_dir>/opencode-checkpoints/`
+(`opencode_workers.checkpoint_dir` overrides): `<key>.json` is rewritten atomically
+as the worker streams JSON events (opencode `sessionID`, steps, tokens, child pid,
+owner pid plus its `/proc` start time), `<key>.events.jsonl` journals every stdout
+line (bounded by rotation at `events_max_bytes`, default 8 MiB), and
+`<key>.job.json` holds the job spec and prompt with env/secret keys filtered out.
+The claim checkpoint is written *before* the queue line is removed, so a crash
+between claim and start loses nothing. The checkpoint directory is `0700` and all
+checkpoint/job/journal files are `0600` (worker output and prompts are owner-only).
+
+At start (and on each `run_forever` tick) the pool scans for `claimed`/`running`
+checkpoints whose owner process is gone, puts those jobs back at the head of the
+queue flagged `_resume`, and runs them with `opencode run --session <session-id>`
+plus a short continuation prompt: the same opencode conversation continues from
+where it stopped rather than starting the task over. If the worker child is killed
+while the pool stays alive, the killed attempt has already captured the session and
+step count, so the retry also continues with `--session`. A job whose answer was
+already recorded is replayed from the checkpoint without running again. A resume
+is only allowed when the checkpoint version matches and an opencode session id was
+recorded: a checkpoint that crashed before any session id existed is failed loudly
+rather than silently re-running the prompt (which could double-apply side effects).
+A corrupt or unknown-version checkpoint is moved to `opencode-checkpoints/quarantine/`
+and the job fails loudly instead of being treated as fresh.
+`megacook opencode status` reports `checkpoints` counts and the
+`recoverable` job ids; `pool.run_once()` includes `recovered` in its summary.
 
 To let the autoscaler size the opencode pool, use the plugin adapter:
 
@@ -135,6 +278,28 @@ An autoscaler has one adapter; a plugin adapter replaces the command/HTTP adapte
 
 The default `max_concurrency = 8` was measured on the rig (8 concurrent short jobs on
 8 different free models, 8/8 OK, no 429); lower it if other clients share the IP.
+
+## Shared queue across rigs (`megacook remote-queue`)
+
+A second machine can drain the same jobs as the rig. `megacook remote-queue`
+is a tiny stdlib HTTP queue with claims, time-boxed leases, heartbeats and
+global / per-node / per-worker caps. A worker on Sentinel's laptop or the
+Oracle standby box claims a job, heartbeats while the model runs, and
+finishes with the answer and token usage. Workers are plumbing, never a new
+agent.
+
+The HTTP listener is off by default: `serve` needs `--enable-listener` and the
+operator's explicit approval before it may be exposed.
+
+    megacook remote-queue serve --enable-listener --state queue.json --port 8789 --token-file tok
+    megacook remote-queue submit --url http://HUB:8789 --token-file tok 'the job'
+    megacook remote-queue status --url http://HUB:8789 --token-file tok
+    megacook remote-queue work --url http://HUB:8789 --token-file tok \
+        --node laptop --worker-id laptop-1 --llm-url http://127.0.0.1:8787/v1 --once
+
+See [docs/multi-rig-queue.md](docs/multi-rig-queue.md) for the API, lease and
+cap rules, and how an existing authenticated listener (the standby gateway)
+can host the queue without opening another port once the operator approves it.
 
 ## Adding another free provider
 
@@ -165,6 +330,85 @@ provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
 rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
 key in `api_key_env` — megacook sends that key with every request to the URL you name.
+
+## Retry or fail over on 429/503 (per call)
+
+A model call that hits HTTP 429 (rate limit) or 503 (overloaded / temporarily
+unavailable) no longer fails on the first answer. `[retry]` (optional; the defaults are
+in the shipped template):
+
+```toml
+[retry]
+enabled = true
+max_retries = 2          # extra passes over the candidate chain after a 429/503-only pass
+max_wait_seconds = 8.0   # never wait longer than this inside one request (max 60)
+```
+
+- **Explicitly requested model.** It is tried first. On 429/503 the router fails over to
+  the next free model in the order `auto` would use (task class, ranking, adaptive
+  health), never to cohere (its trial terms forbid rotating through the provider), and it
+  skips a model that is already cooling from an earlier 429/503 in favour of the next
+  free one. Any other answer from the requested model — 400, 404 / model-not-found, a
+  hard-disabled provider, no key, or a locally exhausted quota or budget — is reported
+  as before; the call does not quietly drift to a different model. Failover targets pass
+  the same policy gates as an `auto` request (privacy, `no_personal_context`, training,
+  task class, private allowlist), so a refused private request is never rescued by a
+  fallback.
+- **Backoff.** A pass in which every upstream failure was a 429/503 — or in which every
+  candidate was skipped because it was cooling — waits out the shortest cooldown in the
+  chain (the jittered `backoff_base_seconds` ladder from `[server]`, or the upstream
+  `Retry-After`, whichever is longer) and walks the chain again, up to `max_retries`
+  times. A cooldown longer than `max_wait_seconds` is not waited: the call fails with
+  the same `no_free_model_available` 503 as before instead of holding the request open.
+  Cohere is never a failover target; a pinned cohere model may still be retried once its
+  cooldown expires (Retry-After honoured), because that does not rotate the provider.
+- **Per-task budget.** Retried attempts count against `limits.max_attempts_per_task`:
+  the retry loop never starts a pass it has no budget for and stops cleanly when the
+  budget is spent, so the call fails with the same 503 as with retry off rather than a
+  mid-pass `task_attempt_limit`. A call that starts with the budget already exhausted
+  still gets the `task_attempt_limit` breaker.
+- `enabled = false` restores the previous behaviour exactly (no wait, no failover for an
+  explicitly requested model).
+
+## Adaptive provider routing
+
+`[adaptive]` (all values optional; the defaults are in the shipped template):
+
+```toml
+[adaptive]
+enabled = true
+half_life_seconds = 60.0       # decay of the recent-health window
+rate_limit_threshold = 0.20    # demote when the decayed recent 429 share exceeds this (0 disables)
+rate_limit_streak = 2          # consecutive 429s (no success between) that demote a provider
+slow_seconds = 10.0            # demote when decayed recent mean latency exceeds this (0 disables)
+```
+
+The per-provider ledger lives in the same SQLite store (`provider_ledger` table) and is
+written by the existing `record()` / `record_rate_limit()` calls — model-scoped 429
+cooldowns are unchanged. For each provider it keeps cumulative and per-day counters
+(requests, successes, failures, rate limits, prompt/completion/total tokens), total
+latency and a half-life-decayed recent window. `GET /v1/status` exposes it as
+`provider_usage` and `provider_health` (per provider inside `providers[*]`), and
+`megacook usage` prints a provider table (`megacook usage --json` adds `providers` and
+`provider_health`).
+
+`auto` ordering puts healthy providers first and demoted providers last, keeping the
+ranking and task preference inside each group. A provider is demoted while any of these
+hold, and never removed from the candidate list: `rate_limit_streak` consecutive 429s
+were seen and the last is at most two half-lives old; the decayed recent 429 share
+(smoothed by six pseudo-attempts) is over `rate_limit_threshold`; or the decayed recent
+mean latency (one pseudo-attempt) is over `slow_seconds`. When a provider demotes in the
+middle of a request, its remaining models are skipped for that request when another
+provider is still queued. Explicit model requests and the free-only allowlist are not
+affected.
+
+`scripts/storm_sim.py` measures the effect with a deterministic in-process fake
+transport and simulated clock (no network, no sleeps):
+
+```
+python scripts/storm_sim.py --adaptive off   # baseline ordering
+python scripts/storm_sim.py --adaptive on    # adaptive ordering
+```
 
 ## Jarvis shared awareness (`zc`)
 

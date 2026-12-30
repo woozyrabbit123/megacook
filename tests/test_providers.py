@@ -139,9 +139,11 @@ def test_zai_class_allowlist_and_paid_runtime_guard(cfg, router, upstream):
 def test_zai_1302_backs_off_and_1113_hard_disables(cfg, router, store, upstream, clock):
     enable(cfg, "zai")
     upstream.responses["zai"] = [{"status": 429, "code": "1302", "headers": {"Retry-After": "12"}}]
-    with pytest.raises(RequestError):
-        router.complete(request(ZAI), headers={
-            "X-Megacook-Task": "drafting", "X-Megacook-Content-Source": "public_doc"})
+    # A pinned model that gets 429/503 fails over to the next free model in the
+    # normal order while the rate-limited one cools.
+    selected, _ = router.complete(request(ZAI), headers={
+        "X-Megacook-Task": "drafting", "X-Megacook-Content-Source": "public_doc"})
+    assert selected != ZAI
     cool = store.quota_snapshot()["zai"]["cooldowns"][ZAI]
     assert cool["until"] - clock.now == 12
 

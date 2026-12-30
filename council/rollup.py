@@ -37,6 +37,16 @@ def _latest_rows(rows):
 
 def build_rollup(rows):
     latest = _latest_rows(rows)
+    voided = []
+    scored = {}
+    for tid, r in sorted(latest.items()):
+        mismatches = r.get("served_by_mismatches") or {}
+        if mismatches:
+            # A role was served by a different model than the one configured
+            # (family distinctness lost). The round is void, not a datapoint.
+            voided.append({"task_id": tid, "served_by_mismatches": mismatches})
+            continue
+        scored[tid] = r
     by_task = []
     counts = {"council": 0, "solo": 0, "tie": 0}
     sc = {"council": [], "solo": []}
@@ -58,7 +68,7 @@ def build_rollup(rows):
     model_stats = defaultdict(lambda: {"roles": set(), "tasks": 0, "wins": 0, "losses": 0, "ties": 0})
     per_type = defaultdict(lambda: {"council": 0, "solo": 0, "tie": 0})
 
-    for tid, r in sorted(latest.items()):
+    for tid, r in sorted(scored.items()):
         w = r["winner"]
         counts[w] += 1
         per_type[r.get("task_type", "?")][w] += 1
@@ -127,7 +137,7 @@ def build_rollup(rows):
             "falsifier_verdict": verdict or None, "arbiter_changed": changed,
         })
 
-    n = len(latest)
+    n = len(scored)
     decisive = counts["council"] + counts["solo"]
 
     def _mean(xs):
@@ -141,6 +151,8 @@ def build_rollup(rows):
         "generated_at": common.utcnow(),
         "rows_total": len(rows),
         "tasks_scored": n,
+        "tasks_voided": len(voided),
+        "voided": voided,
         "totals": {
             "council_wins": counts["council"], "solo_wins": counts["solo"], "ties": counts["tie"],
             "council_win_rate_all_tasks": round(counts["council"] / n, 4) if n else None,
@@ -231,6 +243,13 @@ def render_md(r):
         "",
         f"Generated {r['generated_at']} · {r['tasks_scored']} tasks scored "
         f"({r['rows_total']} scoreboard rows)",
+    ]
+    if r.get("tasks_voided"):
+        voided = ", ".join(f"{v['task_id']} ({', '.join(sorted(v['served_by_mismatches']))})"
+                           for v in r.get("voided", []))
+        lines.append(f"- {r['tasks_voided']} round(s) voided for served_by mismatch "
+                     f"(substituted model; not scored): {voided}")
+    lines += [
         "",
         "## Win rate",
         f"- Council {t['council_wins']} · solo {t['solo_wins']} · ties {t['ties']}",

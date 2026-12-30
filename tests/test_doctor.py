@@ -1,0 +1,477 @@
+"""`megacook doctor`: env, keys (present/absent only), providers, GPU - all read-only."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import megacook.cli as cli_mod
+from megacook import doctor
+from megacook.config import DEFAULT_TEMPLATE, load, validate
+
+SECRET = "sk-or-canary-VALUE-9f3a2b7c1111"
+
+
+def _lock(path: Path) -> Path:
+    os.chmod(path, 0o444)
+    os.chmod(path.parent, 0o555)
+    return path
+
+
+def _write_config(tmp_path: Path, text: str) -> Path:
+    d = tmp_path / "cfgdir"
+    d.mkdir(mode=0o755)
+    p = d / "config.toml"
+    p.write_text(text, encoding="utf-8")
+    return _lock(p)
+
+
+def _template_text() -> str:
+    return DEFAULT_TEMPLATE.read_text(encoding="utf-8")
+
+
+def _fake_gpu():
+    return {"available": True, "tool": "nvidia-smi",
+            "devices": [{"name": "Fake RTX", "memory": "8192", "driver": "999.1"}]}
+
+
+_KEY_VARS = ("OPENROUTER_API_KEY", "GROQ_API_KEY", "NVIDIA_API_KEY",
+             "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GEMINI_API_KEY",
+             "COHERE_API_KEY", "ZAI_API_KEY", "OPENCODE_GO_API_KEY", "NOUS_API_KEY",
+             "MEGACOOK_HEARTBEAT_SECRET", "MEGACOOK_OWNER_EMAIL", "MEGACOOK_CONFIG",
+             "MEGACOOK_ENV_FILE")
+
+
+def _clear_key_vars(monkeypatch):
+    for var in _KEY_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def no_keys(monkeypatch):
+    _clear_key_vars(monkeypatch)
+
+
+def _rows(report, name):
+    return [c for c in report["checks"] if c["name"] == name]
+
+
+def test_report_structure_keys_present_absent_and_no_values(tmp_path):
+    env_file = tmp_path / "env-missing"
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE),
+        env={"GROQ_API_KEY": SECRET},
+        env_file=str(env_file),
+        gpu_probe=_fake_gpu,
+    )
+    assert report["object"] == "megacook.doctor"
+    assert report["ok"] is True
+    assert report["config"]["source"] == "file"
+
+    groq = next(k for k in report["keys"] if k["provider"] == "groq")
+    assert groq["vars"] == [{"name": "GROQ_API_KEY", "state": "present", "source": "environment"}]
+    assert groq["status"] == "ok"
+    openrouter = next(k for k in report["keys"] if k["provider"] == "openrouter")
+    assert openrouter["vars"] == [{"name": "OPENROUTER_API_KEY", "state": "absent", "source": "absent"}]
+    assert openrouter["status"] == "warn"
+    nvidia = next(k for k in report["keys"] if k["provider"] == "nvidia")
+    assert nvidia["status"] == "info"  # disabled provider, key absent
+
+    prow = {r["name"]: r for r in report["providers"]}
+    assert prow["groq"]["routable"] is True and prow["groq"]["key_present"] is True
+    assert prow["openrouter"]["routable"] is False and prow["openrouter"]["key_present"] is False
+    assert prow["nvidia"]["enabled"] is False and prow["nvidia"]["status"] == "info"
+    assert _rows(report, "providers.paid_deny")[0]["status"] == "ok"
+
+    blob = json.dumps(report)
+    assert SECRET not in blob
+    assert "sk-or-canary" not in blob
+    # Every key entry carries only name/state/source/note - never a value field.
+    for k in report["keys"]:
+        for st in k["vars"]:
+            assert set(st) <= {"name", "state", "source", "note"}
+
+
+def test_zero_routable_providers_fails(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=_fake_gpu)
+    assert report["ok"] is False
+    row = _rows(report, "providers.routable")[0]
+    assert row["status"] == "fail"
+    assert "0 enabled providers are routable" in row["detail"]
+    assert _rows(report, "env.config")[0]["status"] == "ok"
+
+
+def test_env_file_fills_missing_but_explicit_env_wins(tmp_path):
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "GROQ_API_KEY=from-file-secret\n"
+        "CLOUDFLARE_API_TOKEN=cf-token-secret\n"
+        "CLOUDFLARE_ACCOUNT_ID=acct-123\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE),
+        env={"GROQ_API_KEY": "from-env-secret"},
+        env_file=str(env_file), gpu_probe=_fake_gpu)
+    keys = {k["provider"]: k for k in report["keys"]}
+    assert keys["groq"]["vars"][0]["source"] == "environment"
+    cf = {v["name"]: v for v in keys["cloudflare"]["vars"]}
+    assert cf["CLOUDFLARE_API_TOKEN"] == {"name": "CLOUDFLARE_API_TOKEN",
+                                          "state": "present", "source": "env-file"}
+    assert cf["CLOUDFLARE_ACCOUNT_ID"]["state"] == "present"
+    assert keys["cloudflare"]["status"] == "ok"
+    blob = json.dumps(report)
+    for value in ("from-file-secret", "from-env-secret", "cf-token-secret", "acct-123"):
+        assert value not in blob
+    assert _rows(report, "env.key_file")[0]["status"] == "ok"
+    assert "mode 0600" in _rows(report, "env.key_file")[0]["detail"]
+
+
+def test_key_file_world_readable_warns(tmp_path):
+    env_file = tmp_path / "env"
+    env_file.write_text("GROQ_API_KEY=file-secret\n", encoding="utf-8")
+    os.chmod(env_file, 0o644)
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"}, env_file=str(env_file),
+        gpu_probe=_fake_gpu)
+    row = _rows(report, "env.key_file")[0]
+    assert row["status"] == "warn"
+    assert "chmod 600" in row["detail"]
+    assert "file-secret" not in json.dumps(report)
+
+
+def test_missing_key_file_is_info_not_failure(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"},
+        env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    row = _rows(report, "env.key_file")[0]
+    assert row["status"] == "info"
+    assert "not found" in row["detail"]
+    assert report["ok"] is True
+
+
+def test_invalid_config_fails_but_still_reports_parsed_providers(tmp_path):
+    text = _template_text() + (
+        "\n[providers.nous]\nenabled = true\n"
+        "base_url = \"https://api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\n"
+    )
+    path = _write_config(tmp_path, text)
+    report = doctor.run_doctor(config_file=str(path), env={"GROQ_API_KEY": "x"},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    assert report["ok"] is False
+    cfg_row = _rows(report, "env.config")[0]
+    assert cfg_row["status"] == "fail"
+    assert "paid provider refused" in cfg_row["detail"]
+    assert report["config"]["source"] == "raw file"
+    nous = next(r for r in report["providers"] if r["name"] == "nous")
+    assert nous["enabled"] is True and nous["paid_blocked"] is True
+    assert nous["status"] == "fail"
+    assert _rows(report, "providers.paid_deny")[0]["status"] == "fail"
+
+
+def test_missing_config_fails_and_falls_back_to_defaults(tmp_path):
+    report = doctor.run_doctor(config_file=str(tmp_path / "nope.toml"),
+                               env={"GROQ_API_KEY": "x"},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    assert report["ok"] is False
+    row = _rows(report, "env.config")[0]
+    assert row["status"] == "fail"
+    assert "built-in defaults" in row["detail"]
+    assert report["config"]["source"] == "built-in defaults"
+    assert any(r["name"] == "openrouter" for r in report["providers"])
+
+
+def test_writable_config_fails(tmp_path):
+    d = tmp_path / "wd"
+    d.mkdir()
+    p = d / "config.toml"
+    p.write_text(_template_text(), encoding="utf-8")
+    os.chmod(p, 0o644)
+    report = doctor.run_doctor(config_file=str(p), env={"GROQ_API_KEY": "x"},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    row = _rows(report, "env.config")[0]
+    assert row["status"] == "fail"
+    assert "must not be writable" in row["detail"]
+
+
+def _template_cfg():
+    import tomllib
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        return validate(tomllib.load(fh))
+
+
+def test_provider_with_key_but_no_enabled_free_model_warns():
+    cfg = _template_cfg()
+    for m in cfg["providers"]["groq"]["models"]:
+        m["enabled"] = False
+    provider_rows, key_rows = doctor._inspect_providers(
+        cfg, {"GROQ_API_KEY": "present-secret"}, {})
+    groq = next(r for r in provider_rows if r["name"] == "groq")
+    assert groq["key_present"] is True
+    assert groq["models_usable"] == 0
+    assert groq["status"] == "warn" and groq["routable"] is False
+    assert "no enabled free model" in groq["detail"]
+
+
+def test_cloudflare_requires_both_token_and_account_id():
+    cfg = _template_cfg()
+    rows, keys = doctor._inspect_providers(
+        cfg, {"CLOUDFLARE_API_TOKEN": "tok-secret", "CLOUDFLARE_ACCOUNT_ID": "bad account!"}, {})
+    cf = next(r for r in rows if r["name"] == "cloudflare")
+    assert cf["key_present"] is False and cf["routable"] is False
+    states = {v["name"]: v for v in next(k for k in keys if k["provider"] == "cloudflare")["vars"]}
+    assert states["CLOUDFLARE_ACCOUNT_ID"]["state"] == "invalid"
+
+
+def test_unknown_provider_enabled_is_flagged_not_allowed():
+    raw = {"providers": {"bogus": {"enabled": True, "base_url": "https://example.invalid/v1",
+                                   "api_key_env": "BOGUS_KEY",
+                                   "models": [{"id": "bogus/model", "free": True}]}}}
+    rows, keys = doctor._inspect_providers(raw, {"BOGUS_KEY": "secret-value"}, {})
+    bogus = rows[0]
+    assert bogus["allowed"] is False and bogus["enabled"] is True
+    assert bogus["status"] == "fail" and bogus["routable"] is False
+    assert "free allowlist" in bogus["detail"]
+
+
+def test_extra_provider_is_allowed_when_declared():
+    raw = {"extra_providers": {"custom": "https://free.example.invalid/v1"},
+           "providers": {"custom": {"enabled": True, "base_url": "https://free.example.invalid/v1",
+                                    "api_key_env": "CUSTOM_KEY",
+                                    "models": [{"id": "custom/free-model", "free": True}]}}}
+    rows, keys = doctor._inspect_providers(raw, {"CUSTOM_KEY": "secret-value"}, {})
+    custom = rows[0]
+    assert custom["allowed"] is True and custom["key_present"] is True
+    assert custom["routable"] is True and custom["status"] == "ok"
+
+
+def test_probe_gpu_parses_nvidia_smi():
+    class R:
+        returncode = 0
+        stdout = "NVIDIA GeForce RTX 3060, 12288, 595.11\nNVIDIA GeForce RTX 4090, 24564, 595.11\n"
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return R()
+
+    gpu = doctor.probe_gpu(which=lambda name: "/usr/bin/nvidia-smi",
+                           run=fake_run, exists=lambda p: False)
+    assert gpu["available"] is True and gpu["tool"] == "nvidia-smi"
+    assert [d["name"] for d in gpu["devices"]] == ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 4090"]
+    assert gpu["devices"][0]["memory"] == "12288"
+    assert gpu["devices"][1]["driver"] == "595.11"
+    assert calls and calls[0][0] == "/usr/bin/nvidia-smi"
+    assert any("noheader" in a and "nounits" in a for a in calls[0])
+
+
+def test_probe_gpu_absent_and_failures():
+    absent = doctor.probe_gpu(which=lambda name: None, run=None, exists=lambda p: False)
+    assert absent["available"] is False and absent["tool"] is None
+    assert "no NVIDIA driver" in absent["reason"]
+
+    class Fail:
+        returncode = 9
+        stdout = ""
+
+    failed = doctor.probe_gpu(which=lambda name: "/usr/bin/nvidia-smi",
+                              run=lambda cmd, **kw: Fail(), exists=lambda p: False)
+    assert failed["available"] is False and failed["error"] == "exit 9"
+
+    def boom(cmd, **kw):
+        raise OSError("denied")
+
+    err = doctor.probe_gpu(which=lambda name: "/usr/bin/nvidia-smi", run=boom, exists=lambda p: False)
+    assert err["available"] is False and err["error"] == "OSError"
+
+    proc = doctor.probe_gpu(which=lambda name: None, run=None,
+                            exists=lambda p: p == doctor._NVIDIA_PROC,
+                            read_text=lambda p, **kw: "NVRM version: NVIDIA UNIX x86_64 Kernel Module 595.11\n")
+    assert proc["available"] is True and proc["tool"] == "proc"
+    assert "595.11" in proc["driver"]
+
+
+def test_gpu_row_statuses(tmp_path):
+    ok = doctor.run_doctor(config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"},
+                           env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    row = _rows(ok, "gpu.nvidia")[0]
+    assert row["status"] == "ok" and "Fake RTX" in row["detail"] and "8192 MiB" in row["detail"]
+
+    none = doctor.run_doctor(config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"},
+                             env_file=str(tmp_path / "missing"),
+                             gpu_probe=lambda: {"available": False, "tool": None,
+                                                "reason": "nvidia-smi not found; no NVIDIA driver"})
+    row = _rows(none, "gpu.nvidia")[0]
+    assert row["status"] == "info"
+    assert none["ok"] is True  # a GPU is optional for cloud-only routing
+
+    bad = doctor.run_doctor(config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"},
+                            env_file=str(tmp_path / "missing"),
+                            gpu_probe=lambda: {"available": False, "tool": "nvidia-smi",
+                                               "error": "exit 9"})
+    row = _rows(bad, "gpu.nvidia")[0]
+    assert row["status"] == "warn" and "exit 9" in row["detail"]
+
+
+def test_render_contains_sections_and_no_secret(tmp_path):
+    report = doctor.run_doctor(config_file=str(DEFAULT_TEMPLATE),
+                               env={"GROQ_API_KEY": SECRET},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    text = doctor.render(report)
+    assert "megacook doctor" in text
+    assert "Keys (present/absent only; values are never printed)" in text
+    assert "GROQ_API_KEY" in text and "present" in text
+    assert "Providers" in text and "GPU" in text
+    assert SECRET not in text
+    assert "OK:" in text
+
+
+def test_cli_text_and_json_redact_secret_values(tmp_path, monkeypatch, capsys):
+    env_file = tmp_path / "env"
+    env_file.write_text(f"GROQ_API_KEY={SECRET}\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(env_file))
+    for var in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_ACCOUNT_ID", "NVIDIA_API_KEY", "COHERE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    data = json.loads(out)
+    assert data["object"] == "megacook.doctor" and data["ok"] is True
+    assert SECRET not in out
+
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
+    text = capsys.readouterr().out
+    assert rc == 0
+    assert "GROQ_API_KEY" in text and "present" in text
+    assert SECRET not in text
+
+
+def test_cli_returns_1_on_failure(tmp_path, monkeypatch, capsys, no_keys):
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAILED:" in out
+
+
+def test_cli_failure_is_independent_of_ambient_provider_keys(
+        tmp_path, monkeypatch, capsys, no_keys):
+    """Host-exported keys make the default template routable (rc 0); the same
+    clearing the hermetic test does via no_keys restores rc 1."""
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-ambient-token-value")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-ambient-123")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-ambient-key-value")
+
+    # With the ambient keys in place cloudflare is routable, hence rc 0: this is
+    # exactly the host-env effect the hermetic test must not depend on.
+    assert cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)]) == 0
+    assert "OK:" in capsys.readouterr().out
+
+    # Clearing them (what no_keys does for test_cli_returns_1_on_failure) restores
+    # the zero-routable failure regardless of what the host exports.
+    _clear_key_vars(monkeypatch)
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(tmp_path / "missing"))
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAILED:" in out
+    assert "0 enabled providers are routable" in out
+
+
+def test_run_cli_redacts_known_secret_values_even_if_report_leaks(monkeypatch, capsys):
+    monkeypatch.setenv("MEGACOOK_HEARTBEAT_SECRET", SECRET)
+    fake = {"object": "megacook.doctor", "ok": True,
+            "counts": {"ok": 1, "info": 0, "warn": 0, "fail": 0},
+            "checks": [{"name": "leak", "status": "ok", "detail": f"oops {SECRET}"}],
+            "keys": [], "providers": [], "gpu": {"available": False, "tool": None},
+            "config": {"path": "x", "source": "x", "error": None}}
+    monkeypatch.setattr(doctor, "run_doctor", lambda config_file=None: fake)
+    assert doctor.run_cli(as_json=False) == 0
+    out = capsys.readouterr().out
+    assert "oops [redacted]" in out and SECRET not in out
+
+
+@pytest.mark.parametrize("canary", [
+    'sk-"quoted"-true-value',
+    "true",
+    'secret\\with-"both"-true',
+])
+def test_run_cli_json_redacts_structure_before_dumps(canary, monkeypatch, capsys, no_keys):
+    """JSON mode redacts the report dict before json.dumps, so canaries with
+    quotes/backslashes/JSON literals stay masked and the output still re-parses."""
+    monkeypatch.setenv("MEGACOOK_HEARTBEAT_SECRET", canary)
+    fake = {"object": "megacook.doctor", "ok": True,
+            "counts": {"ok": 1, "info": 0, "warn": 0, "fail": 0},
+            "checks": [{"name": "leak", "status": "ok",
+                        "detail": f"oops {canary} end"}],
+            "keys": [], "providers": [], "gpu": {"available": False, "tool": None},
+            "config": {"path": "x", "source": "x", "error": None}}
+    monkeypatch.setattr(doctor, "run_doctor", lambda config_file=None: fake)
+    assert doctor.run_cli(as_json=True) == 0
+    out = capsys.readouterr().out
+    data = json.loads(out)  # must be valid JSON despite the canary's quotes/"true"
+    assert data["ok"] is True and data["gpu"]["available"] is False
+    assert data["object"] == "megacook.doctor"
+    detail = data["checks"][0]["detail"]
+    assert detail == "oops [redacted] end"
+    if canary != "true":
+        assert canary not in out
+        assert canary.replace('"', '\\"') not in out
+
+    # Text mode keeps its existing behaviour for the same canary.
+    assert doctor.run_cli(as_json=False) == 0
+    text = capsys.readouterr().out
+    assert "oops [redacted] end" in text
+    if canary != "true":
+        assert canary not in text
+
+
+def test_run_cli_reports_internal_error_instead_of_traceback(monkeypatch, capsys):
+    def boom(config_file=None):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(doctor, "run_doctor", boom)
+    assert doctor.run_cli() == 1
+    err = capsys.readouterr().err
+    assert "internal error (RuntimeError: kaboom)" in err
+
+
+def test_run_cli_redacts_secret_in_internal_error_stderr(monkeypatch, capsys, no_keys):
+    """The catch-all stderr line must be redacted too, not just stdout."""
+    canary = 'sk-"quoted"-true-stderr-secret'
+    monkeypatch.setenv("MEGACOOK_HEARTBEAT_SECRET", canary)
+
+    def boom(config_file=None):
+        raise RuntimeError(f"kaboom while reading {canary}")
+
+    monkeypatch.setattr(doctor, "run_doctor", boom)
+    assert doctor.run_cli() == 1
+    err = capsys.readouterr().err
+    assert "internal error (RuntimeError: kaboom while reading [redacted])" in err
+    assert canary not in err
+    assert canary.replace('"', '\\"') not in err
+
+
+def test_doctor_help_is_listed():
+    with pytest.raises(SystemExit) as e:
+        cli_mod.main(["doctor", "--help"])
+    assert e.value.code == 0
+
+
+def test_doctor_reads_real_config_file_via_validate(tmp_path):
+    # A literal config file written from the template loads and is reported as valid.
+    path = _write_config(tmp_path, _template_text())
+    cfg = load(str(path))
+    assert cfg["server"]["port"] == 8787
+    report = doctor.run_doctor(config_file=str(path), env={"GROQ_API_KEY": "k-secret"},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    assert _rows(report, "env.config")[0]["status"] == "ok"
+    assert report["config"]["path"] == str(path)

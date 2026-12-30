@@ -39,10 +39,31 @@ class VettedMessage:
     owner: str
 
 
+def _lstat_switch(target: str) -> None:
+    """os.lstat seam for kill_switch_active; tests patch this to simulate errors."""
+    os.lstat(target)
+
+
 def kill_switch_active(path) -> bool:
+    """True when the kill switch is present, or when its state cannot be verified.
+
+    Fails closed: only FileNotFoundError / NotADirectoryError positively prove
+    there is no switch. A PermissionError (for example an unsearchable parent
+    directory) or any other OSError leaves the switch's state unknown and reads
+    as active, so a stop switch that cannot be checked stops traffic rather than
+    letting it through. lstat is used deliberately: the path entry itself counts,
+    so a symlink whose target is missing is still a switch someone put there.
+    """
     if not path:
         return False
-    return Path(path).expanduser().exists()
+    target = os.path.expanduser(str(path))
+    try:
+        _lstat_switch(target)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def normalize_address(raw, plus_addressing="exact") -> str:

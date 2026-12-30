@@ -172,6 +172,79 @@ def test_system_kill_switch_overrides_configured_user_path(cfg, router, upstream
     assert privacy.kill_switch_on(cfg) is False
 
 
+def test_kill_switch_unstatable_path_fails_closed(cfg, router, upstream, tmp_path, monkeypatch):
+    from megacook import privacy, sendguard
+
+    absent = tmp_path / "absent-switch"
+    cfg["security"]["kill_switch_path"] = str(absent)
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(tmp_path / "no-system-switch"))
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    assert privacy.kill_switch_on(cfg) is False
+
+    def deny(target, *a, **kw):
+        raise PermissionError(13, "Permission denied", os.fspath(target))
+
+    monkeypatch.setattr(sendguard, "_lstat_switch", deny)
+    assert sendguard.kill_switch_active(absent) is True
+    assert privacy.kill_switch_on(cfg) is True
+    with pytest.raises(RequestError) as e:
+        router.complete(request("groq/openai/gpt-oss-20b"))
+    assert e.value.code == "kill_switch"
+    assert upstream.calls == []
+
+    guard = SendGuard(OWNER, tmp_path / "keys.sqlite3", kill_switch_path=str(absent))
+    with pytest.raises(SendGuardError, match="kill switch"):
+        guard.vet({"to": OWNER, "subject": "s", "body": "b"}, "perm-1")
+
+
+def test_kill_switch_other_oserror_fails_closed(tmp_path, monkeypatch):
+    from megacook import sendguard
+
+    def boom(target, *a, **kw):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(sendguard, "_lstat_switch", boom)
+    assert sendguard.kill_switch_active(tmp_path / "switch") is True
+
+
+def test_kill_switch_path_shapes(tmp_path, monkeypatch):
+    from megacook.sendguard import kill_switch_active
+
+    absent = tmp_path / "no-such-switch"
+    assert kill_switch_active(absent) is False
+    assert kill_switch_active(str(absent)) is False
+    assert kill_switch_active("") is False
+    assert kill_switch_active(None) is False
+
+    # ENOTDIR: a path below a regular file cannot exist, so there is no switch.
+    regular_file = tmp_path / "regular-file"
+    regular_file.write_text("x")
+    assert kill_switch_active(regular_file / "kill-switch") is False
+
+    # A symlink whose target is missing is still a switch someone put there.
+    dangling = tmp_path / "dangling-kill-switch"
+    dangling.symlink_to(tmp_path / "gone")
+    assert dangling.is_symlink() and not dangling.exists()
+    assert kill_switch_active(dangling) is True
+    dangling.unlink()
+    assert kill_switch_active(dangling) is False
+
+    # A symlink to an existing file is active; removing the link clears it.
+    real = tmp_path / "real-switch"
+    real.write_text("stop\n")
+    link = tmp_path / "linked-kill-switch"
+    link.symlink_to(real)
+    assert kill_switch_active(link) is True
+    link.unlink()
+    assert kill_switch_active(link) is False
+
+    # ~ is expanded.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert kill_switch_active("~/home-kill-switch") is False
+    (tmp_path / "home-kill-switch").write_text("stop\n")
+    assert kill_switch_active(Path("~/home-kill-switch")) is True
+
+
 def test_sendguard_normalizes_and_enforces_owner(tmp_path):
     store = tmp_path / "keys.sqlite3"
     guard = SendGuard(OWNER, store, plus_addressing="exact")

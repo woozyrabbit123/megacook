@@ -40,9 +40,21 @@ class VettedMessage:
 
 
 def kill_switch_active(path) -> bool:
+    """True if the kill-switch file exists; fail closed when it cannot be checked.
+
+    Path.exists() swallows OSError and would read a switch that cannot be stat'ed
+    (permission denied on the directory, for example) as "no switch".  A stop
+    switch must fail closed: only a missing file or missing parent means off.
+    """
     if not path:
         return False
-    return Path(path).expanduser().exists()
+    try:
+        os.stat(os.path.expanduser(str(path)))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # cannot verify the switch: treat it as active
+    return True
 
 
 def normalize_address(raw, plus_addressing="exact") -> str:

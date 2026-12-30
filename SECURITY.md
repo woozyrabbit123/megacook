@@ -53,6 +53,9 @@ enforced by the router.
   user-layout path (`~/.config/megacook/kill-switch`).
   `megacook.sendguard` uses the same `privacy.kill_switch_on` check, including the
   environment flag and both paths (configured and `/etc/megacook/kill-switch`).
+  The switch check fails closed: a switch path that cannot be stat'ed (permission
+  denied, for example) counts as active. Only a missing file or missing parent
+  directory means "no switch".
 - **Config permissions.** Default config path `/etc/megacook/config.toml`. The loader
   refuses to start unless the config file, its directory, and the kill-switch directory
   are owned by root and have no write bits set. A missing kill-switch directory also

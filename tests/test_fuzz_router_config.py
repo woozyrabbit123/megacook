@@ -501,6 +501,10 @@ class _FakeStore:
         self.calls.append((provider, mid))
         return {"available": self.statuses.get((provider, mid), True)}
 
+    def provider_health(self, providers):
+        # No recorded 429s or slow calls: every provider is healthy.
+        return {}
+
 
 def test_order_for_task_fuzz_preserves_preference_availability_and_allowed_classes():
     rng = random.Random(SEED + 6)

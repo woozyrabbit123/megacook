@@ -55,9 +55,11 @@ jobs:
           # as root, and its --help/--dry-run tests must exercise the real
           # normal-user path.  The image puts Python in /usr/local/bin while
           # some tests invoke "#!/usr/bin/python3" fakes, so link it.  The suite
-          # also exercises the bubblewrap sandbox, which needs unprivileged user
-          # namespaces that Docker's default seccomp/AppArmor profiles deny.
+          # also exercises the bubblewrap sandbox, which needs user namespaces
+          # and mounting /proc: Docker's default seccomp/AppArmor profiles and
+          # capability set deny that, so add SYS_ADMIN and disable both.
           docker run --rm -i \
+            --cap-add SYS_ADMIN \
             --security-opt seccomp=unconfined \
             --security-opt apparmor=unconfined \
             -v "$PWD":/src:ro \

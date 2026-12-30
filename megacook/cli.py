@@ -170,6 +170,11 @@ def main(argv=None):
                         help="self-build service: build megacook from a plain request (run | serve | submit | status)")
     sb.add_argument("selfbuild_args", nargs=argparse.REMAINDER,
                     help="arguments for `megacook selfbuild` (try: megacook selfbuild --help)")
+    cs = sub.add_parser("consult",
+                        help="jarvis-consult: ask 2-3 browser chatbot seats on a question with "
+                             "full context (seats | run | hook | log | hitrate | limits | check)")
+    cs.add_argument("consult_args", nargs=argparse.REMAINDER,
+                    help="arguments for `jarvis-consult` (try: megacook consult --help)")
     vibe = sub.add_parser("vibe", help="vibe-coding plan stage: intake, spec.md, task DAG")
     vsub = vibe.add_subparsers(dest="vibe_command", required=True)
     vplan = vsub.add_parser("plan", help="turn a plain request into intake, spec.md and a task DAG")
@@ -221,6 +226,19 @@ def main(argv=None):
                 return 2
             try:
                 return selfbuild_main(args.selfbuild_args)
+            except SystemExit as e:  # argparse --help / usage errors
+                return e.code if isinstance(e.code, int) else 2
+        if args.command == "consult":
+            # Jarvis consult: needs no router config, only localhost CDP + logged-in surfaces.
+            from .consult.cli import main as consult_main
+            if not args.consult_args:
+                try:
+                    consult_main(["--help"])
+                except SystemExit:
+                    pass
+                return 2
+            try:
+                return consult_main(args.consult_args)
             except SystemExit as e:  # argparse --help / usage errors
                 return e.code if isinstance(e.code, int) else 2
         if args.command == "vibe":

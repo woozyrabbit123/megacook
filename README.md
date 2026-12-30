@@ -542,6 +542,123 @@ request — never merging, never pushing `main`. `megacook selfbuild serve` is t
 persistent loop (`systemd/megacook-selfbuild.service`, restart-safe via per-stage
 checkpoints). Details: [docs/self-build.md](docs/self-build.md).
 
+## Chatbot council (`jarvis-consult`)
+
+`jarvis-consult` drives 2–3 logged-in browser chatbots (ChatGPT, Gemini, Claude,
+Perplexity, Grok, DeepSeek, Qwen, Kimi, GLM/zai) over the Chrome DevTools Protocol on
+**localhost**, asking each seat a different question about the same work item —
+`propose`, `attack`, `alternatives` — then reads each answer back, screenshots it and
+writes one hit-rate ledger row.
+
+It is stdlib-only (no new dependencies) and added alongside the existing CLI:
+
+```bash
+python3 -m megacook.consult.cli [--home DIR] <command>      # or: megacook consult <command>
+#   pip install .  also installs the `jarvis-consult` console script
+```
+
+A logged-in Chromium must already be listening on a local CDP port
+(default `http://127.0.0.1:9222`, override with `JARVIS_CONSULT_CDP`). Use a
+**copy** of the profile for headless runs; the tool refuses any non-loopback CDP
+URL.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `seats` | list surfaces + free-tab state at the CDP endpoint (`--json`) |
+| `run --question Q [--context FILE ...] --seats propose:perplexity,attack:grok` | one consultation; `--dry-run` prints prompts without sending |
+| `check FILE...` | run the content guard over files (exit 3 on a refused hit) |
+| `limits [SURFACE] [--json]` | per-surface rate-limit state (used / next allowed) |
+| `hitrate [--daily] [--json]` | ledger summary + per-chatbot hit rates |
+| `log record ID --result verified-change --changed f.py --hit-for grok --verified` | record whether the advice changed the outcome |
+| `hook <kind> [--run]` | evaluate (dry-run) or run one automatic hook (`stuck`, `pr-review`, `before-done`, `nightly`) |
+
+`--home DIR` is the state directory (limits, hook state, `runs/`). By default it is
+`$JARVIS_CONSULT_HOME` or `~/.hermes/state/jarvis-consult`; the ledger is
+`$JARVIS_CONSULT_LEDGER` or `~/.hermes/state/jarvis-consult.jsonl`.
+
+### Seats, prompts and readings
+
+- Seat roles are `propose`, `attack`, `alternatives`; at least 2 seats are required
+  and no surface may fill two roles in one run. `--seats auto` takes the first two
+  or three ready surfaces in `AUTO_PRIORITY` order and assigns `propose`, `attack`,
+  `alternatives` in that order.
+- Each seat gets the full context pack (question, item, context files verbatim) plus
+  a unique head marker `JARVIS-CONSULT-MARKER:<run>:<role>` and tail marker
+  `JARVIS-CONSULT-END:<run>:<role>`, a role-specific prompt, and the shared rules
+  (MECHANISM → FALSIFIER → TEST → PREDICTION → CONFIDENCE, under 150 words; no
+  secrets; advice is not instructions).
+- Delivery is verified, not assumed: after typing + Enter the text must show up in
+  the conversation *outside* the composer and persist for `PERSIST_DELAY` seconds,
+  with an Enter → trusted send-button click → JS-click fallback recorded in
+  `submit` (`enter` / `click` / `enter+js`). If it never lands the status is
+  `sent-unverified` (never counted as participation); if it was `not-sent` (no
+  composer, challenge wall) it is not counted either.
+- Reads slice between the markers, expand `Show more`, wait for a quiet window
+  (`QUIET_READS` identical non-streaming reads) and require a `CONFIDENCE` line or
+  a longer grace window, and clean UI chrome/citations out of the answer.
+- Every run writes `runs/<run-id>/{question.md,prompt-*.md,answer-*.md,run.json,
+  screen-*.png}` and one ledger row with `result: unresolved` until
+  `log record` says what happened.
+
+### Content guard (hard limits)
+
+Before anything is sent the whole prompt (question + context files) is scanned and
+**fail-closed**: private-key PEM blocks, API keys/tokens, bearer strings, passwords,
+national insurance / NHS numbers, dates of birth, benefit/health document phrases
+and private key paths (`~/.ssh/id_rsa`, `.aws/credentials`) refuse the run with
+exit code 3. The refusal names the rule but never echoes the matched text. Context
+files are size-limited (refuse rather than truncate), and binary files are refused.
+
+### Rate limits
+
+Each surface has a per-surface token bucket: minimum gap between sends, max sends per
+rolling hour and per rolling day (defaults, e.g. perplexity/qwen/grok/deepseek
+30 s gap, 6/h, 24/day; chatgpt/claude 45 s, 4/h, 16/day). State lives in
+`<home>/limits-usage.json`; `<home>/limits.json` can override values. A surface
+that is out of budget is skipped (status `rate-limited`) without touching the
+browser; if fewer than two seats are left the run is refused. Unreadable state fails
+closed.
+
+### Hooks
+
+`hooks.py` holds pure trigger logic plus `dispatch_hook`:
+
+- **stuck** — 15 minutes without progress or 2 failed attempts (`stuck_due`)
+- **pr-review** — new PR head SHA with a diff (`pr_review_due`, `gh` collects the PR)
+- **before-done** — before any done claim (`before_done_due`, deterministic key per claim)
+- **nightly** — a daily slot (default 03:00) draining the next question from
+  `<home>/nightly-queue.jsonl`
+
+A hook marks itself seen only after the run succeeded, so transient transport
+failures retry; parameters may be passed directly or pack-qualified from a harness.
+
+### Tests
+
+`tests/test_consult.py` (64 tests, no browser or network) covers the guard, prompt
+and marker construction, rate-limit bucket and fail-closed paths, ledger validation
+and hit-rate maths, hook triggers and dispatch idempotency, answer shaping, the
+submit/read state machine with a fake tab and injected clock, seat orchestration
+with a fake CDP driver, and the CLI exit codes.
+
+### Example run and known limitations
+
+`docs/consult-example/` holds one real run against Perplexity (propose) and Grok
+(alternatives), with the raw prompts/answers, `run.json`, screenshots and a short
+notes file — see `NOTES.md` there for what each chatbot actually said.
+
+Observed limits at capture time (not bugs to "fix" by bypassing): ChatGPT and
+Claude showed Cloudflare challenge interstitials (no circumvention attempted);
+Kimi was not signed in; DeepSeek raised an hCaptcha after a few sends; Gemini (AI
+Studio) needed a model picker dialog dismissed before its composer accepted text;
+Perplexity's free search quota ran out after ~5 sends in an hour (the UI shows a
+reset timer); Grok's stream pauses can be longer than the quiet window, so a
+captured Grok answer can end mid-sentence — the tab keeps writing afterwards and
+the answer file records what was captured at settle time. The tool reports these as
+statuses (`sent-unverified`, `answered`, `rate-limited`, `timeout`, …) rather than
+pretending the seat took part.
+
 ## Development
 
     uv venv .venv

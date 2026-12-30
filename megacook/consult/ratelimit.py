@@ -1,0 +1,205 @@
+"""Per-chatbot rate limits at human pace (hard-limit side of JUDGEMENT.md s3).
+
+Every browser surface has its own token bucket expressed as three knobs:
+
+* ``min_gap_seconds`` -- minimum spacing between two sends on the same surface,
+* ``max_per_hour``    -- sends in any rolling 60 minutes,
+* ``max_per_day``     -- sends in any rolling 24 hours.
+
+Usage timestamps live in ``<state_home>/limits-usage.json`` and survive restarts; limits
+overrides live in ``<state_home>/limits.json``.  Both are read/modified under an advisory
+file lock so two concurrent consults cannot both slip past the same gap.  An unreadable
+state file fails closed: the tool refuses rather than silently resetting the counters.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable
+
+from . import SURFACES, resolve_surface, state_home
+from .errors import UsageError
+
+try:  # pragma: no cover - fcntl exists on Linux/macOS
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+HOUR = 3600.0
+DAY = 86400.0
+
+
+def _read_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return default
+        return json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise UsageError(
+            f"cannot parse {path}: {exc}. Fail closed: fix or delete the file before "
+            "sending again.") from None
+
+
+def _atomic_write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class RateLimiter:
+    def __init__(self, home: Path | str | None = None,
+                 clock: Callable[[], float] = time.time):
+        self.home = Path(home).expanduser() if home else state_home()
+        self.clock = clock
+        self.limits_path = self.home / "limits.json"
+        self.usage_path = self.home / "limits-usage.json"
+        self._lock_path = self.home / ".limits.lock"
+
+    # -- configuration ---------------------------------------------------------------
+    def limits_for(self, surface: str) -> dict[str, float]:
+        surface = resolve_surface(surface)
+        surf = SURFACES[surface]
+        base = {
+            "min_gap_seconds": float(surf.min_gap_seconds),
+            "max_per_hour": float(surf.max_per_hour),
+            "max_per_day": float(surf.max_per_day),
+        }
+        override = self._overrides().get(surface, {})
+        if isinstance(override, dict):
+            for key in ("min_gap_seconds", "max_per_hour", "max_per_day"):
+                if key in override:
+                    try:
+                        base[key] = float(override[key])
+                    except (TypeError, ValueError):
+                        raise UsageError(
+                            f"limits.json: {surface}.{key} must be a number") from None
+        return base
+
+    def _overrides(self) -> dict:
+        data = _read_json(self.limits_path, {})
+        if not isinstance(data, dict):
+            raise UsageError(f"{self.limits_path}: expected a JSON object")
+        surf = data.get("surfaces", {})
+        if not isinstance(surf, dict):
+            raise UsageError(f"{self.limits_path}: 'surfaces' must be a JSON object")
+        return surf
+
+    # -- state -----------------------------------------------------------------------
+    @contextmanager
+    def _locked(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:  # pragma: no cover
+            yield
+            return
+        with open(self._lock_path, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _load_usage(self) -> dict[str, list[float]]:
+        data = _read_json(self.usage_path, {})
+        if not isinstance(data, dict):
+            raise UsageError(f"{self.usage_path}: expected a JSON object")
+        out: dict[str, list[float]] = {}
+        for surface, stamps in data.items():
+            if not isinstance(stamps, list):
+                raise UsageError(f"{self.usage_path}: usage for {surface} is not a list")
+            cleaned: list[float] = []
+            for ts in stamps:
+                if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                    raise UsageError(f"{self.usage_path}: bad timestamp for {surface}")
+                cleaned.append(float(ts))
+            out[str(surface)] = cleaned
+        return out
+
+    @staticmethod
+    def _prune(stamps: list[float], now: float) -> list[float]:
+        return sorted(ts for ts in stamps if now - ts < DAY)
+
+    def _window(self, surface: str, now: float) -> list[float]:
+        return self._prune(self._load_usage().get(surface, []), now)
+
+    # -- public API ------------------------------------------------------------------
+    def check(self, surface: str, now: float | None = None) -> tuple[bool, str, float]:
+        """Return ``(allowed, reason, retry_after_seconds)`` for one send on ``surface``."""
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        lim = self.limits_for(surface)
+        stamps = self._window(surface, now)
+        hour = [ts for ts in stamps if now - ts < HOUR]
+        day = stamps
+        waits: list[tuple[float, str]] = []
+
+        if day and now - day[-1] < lim["min_gap_seconds"]:
+            gap_left = lim["min_gap_seconds"] - (now - day[-1])
+            waits.append((gap_left, f"min gap {lim['min_gap_seconds']:.0f}s on {surface}"))
+        if len(hour) >= lim["max_per_hour"]:
+            # The earliest send in the hour window drops out at ts + HOUR.
+            oldest = min(hour)
+            waits.append((oldest + HOUR - now,
+                          f"{len(hour):.0f}/{lim['max_per_hour']:.0f} in the last hour on "
+                          f"{surface}"))
+        if len(day) >= lim["max_per_day"]:
+            oldest = min(day)
+            waits.append((oldest + DAY - now,
+                          f"{len(day):.0f}/{lim['max_per_day']:.0f} in the last day on "
+                          f"{surface}"))
+        if not waits:
+            return True, "ok", 0.0
+        wait, reason = max(waits, key=lambda w: w[0])
+        return False, reason, max(0.0, float(wait))
+
+    def record(self, surface: str, now: float | None = None) -> float:
+        """Record one send on ``surface``.  Returns the timestamp recorded."""
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        with self._locked():
+            usage = self._load_usage()
+            usage[surface] = self._prune(usage.get(surface, []), now) + [now]
+            _atomic_write(self.usage_path, usage)
+        return now
+
+    def usage(self, surface: str, now: float | None = None) -> dict[str, int]:
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        stamps = self._window(surface, now)
+        return {
+            "hour": sum(1 for ts in stamps if now - ts < HOUR),
+            "day": len(stamps),
+            "total_recorded": len(stamps),
+        }
+
+    def describe(self, surface: str, now: float | None = None) -> dict:
+        now = self.clock() if now is None else float(now)
+        allowed, reason, wait = self.check(surface, now)
+        lim = self.limits_for(surface)
+        return {
+            "surface": surface,
+            "allowed": allowed,
+            "reason": reason,
+            "retry_after_seconds": round(wait, 1),
+            "limits": lim,
+            **self.usage(surface, now),
+        }
+

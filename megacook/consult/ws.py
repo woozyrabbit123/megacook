@@ -1,0 +1,337 @@
+"""Minimal WebSocket client + Chrome DevTools Protocol helper (stdlib only).
+
+megacook has no runtime dependencies, so this module carries a small RFC 6455 client
+(handshake, masked client frames, fragmentation, ping/pong, close) good enough to talk
+CDP to a localhost browser.  CDP endpoints are only ever loopback (see ``loopback_only``).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import time
+from urllib.error import URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
+
+from . import cdp_url
+from .errors import TransportError
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class WebSocketError(Exception):
+    pass
+
+
+def loopback_only(url: str) -> str:
+    """Refuse any CDP endpoint that is not loopback (hard limit: CDP on localhost only)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise TransportError(f"refused: CDP endpoint must be loopback, got {url!r}")
+    return url
+
+
+def _mask(payload: bytes, key: bytes) -> bytes:
+    return bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+
+
+class WebSocket:
+    def __init__(self, url: str, timeout: float = 30.0, *, _socket=None):
+        parts = urlsplit(url)
+        if parts.scheme != "ws":
+            raise WebSocketError(f"only ws:// is supported, got {url!r}")
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or 80
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        self._sock = _socket or socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(request.encode("latin-1"))
+        head = self._read_until(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        if not lines or not lines[0].startswith("HTTP/1.1 101"):
+            raise WebSocketError(f"websocket handshake failed: {lines[:1]!r}")
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        expect = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if headers.get("sec-websocket-accept") != expect:
+            raise WebSocketError("websocket handshake accept mismatch")
+        self.closed = False
+
+    # -- byte plumbing ---------------------------------------------------------------
+    def _read_until(self, marker: bytes) -> bytes:
+        while True:
+            idx = self._buf.find(marker)
+            if idx >= 0:
+                end = idx + len(marker)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if len(self._buf) > 65536:
+                raise WebSocketError("handshake header too large")
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("connection closed during handshake")
+            self._buf.extend(chunk)
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise WebSocketError("connection closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    # -- frames ----------------------------------------------------------------------
+    def _send_frame(self, payload: bytes, opcode: int) -> None:
+        if self.closed:
+            raise WebSocketError("socket is closed")
+        key = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack(">H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack(">Q", n))
+        header.extend(key)
+        self._sock.sendall(bytes(header) + _mask(payload, key))
+
+    def _read_frame(self) -> tuple[bool, int, bytes]:
+        b0, b1 = self._read_exact(2)
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack(">H", self._read_exact(2))
+        elif length == 127:
+            (length,) = struct.unpack(">Q", self._read_exact(8))
+        key = self._read_exact(4) if masked else None
+        payload = self._read_exact(length)
+        if key:
+            payload = _mask(payload, key)
+        return fin, opcode, payload
+
+    def recv_text(self, timeout: float | None = None) -> str:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        chunks: list[bytes] = []
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("websocket recv timed out")
+                self._sock.settimeout(remaining)
+            fin, opcode, payload = self._read_frame()
+            if opcode == 0x9:  # ping
+                self._send_frame(payload, 0xA)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                try:
+                    self._send_frame(payload, 0x8)
+                except OSError:
+                    pass
+                self.closed = True
+                raise WebSocketError("websocket closed by peer")
+            if opcode in (0x1, 0x2):
+                chunks.append(payload)
+                if fin:
+                    return b"".join(chunks).decode("utf-8", errors="replace")
+                continue
+            if opcode == 0x0:
+                chunks.append(payload)
+                if fin:
+                    return b"".join(chunks).decode("utf-8", errors="replace")
+                continue
+            raise WebSocketError(f"unexpected websocket opcode {opcode}")
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(text.encode("utf-8"), 0x1)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self._send_frame(b"", 0x8)
+        except Exception:  # noqa: BLE001
+            pass
+        self.closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class CDPError(Exception):
+    pass
+
+
+class CDP:
+    """Browser-level CDP over the localhost HTTP endpoint."""
+
+    def __init__(self, base_url: str | None = None, timeout: float = 10.0):
+        self.base = loopback_only(base_url or cdp_url()).rstrip("/")
+        self.timeout = timeout
+
+    def _http(self, method: str, path: str):
+        req = Request(self.base + path, method=method)
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except (URLError, OSError) as exc:
+            raise TransportError(
+                f"cannot reach browser CDP at {self.base}: {exc}") from None
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+
+    def version(self) -> dict:
+        out = self._http("GET", "/json/version")
+        if not isinstance(out, dict):
+            raise TransportError(f"unexpected CDP /json/version reply from {self.base}")
+        return out
+
+    def targets(self) -> list[dict]:
+        out = self._http("GET", "/json/list")
+        if not isinstance(out, list):
+            raise TransportError(f"unexpected CDP /json/list reply from {self.base}")
+        return [t for t in out if isinstance(t, dict) and t.get("type") == "page"]
+
+    def new_target(self, url: str = "about:blank") -> dict:
+        out = self._http("PUT", "/json/new?" + quote(url, safe=":/?=&%"))
+        if not isinstance(out, dict) or not out.get("id"):
+            raise TransportError("browser refused to open a tab (CDP /json/new)")
+        return out
+
+    def close_target(self, target_id: str) -> None:
+        try:
+            self._http("GET", "/json/close/" + quote(target_id, safe=""))
+        except TransportError:
+            pass
+
+
+def host_of(url: str) -> str:
+    return (urlsplit(url or "").hostname or "").lower()
+
+
+def surface_of(url: str, surfaces) -> str | None:
+    """Map a tab URL to a surface key (longest host suffix wins)."""
+    host = host_of(url)
+    if not host:
+        return None
+    best = None
+    best_len = -1
+    for key, surf in surfaces.items():
+        for h in surf.hosts:
+            h = h.lower()
+            if host == h or host.endswith("." + h):
+                if len(h) > best_len:
+                    best, best_len = key, len(h)
+    return best
+
+
+class Tab:
+    """One page target: JSON-RPC over the tab's websocket."""
+
+    def __init__(self, ws_url: str, timeout: float = 30.0):
+        self.ws = WebSocket(loopback_only(ws_url), timeout=timeout)
+        self._id = 0
+        self.timeout = timeout
+        self.target_id = ""
+
+    def call(self, method: str, params: dict | None = None,
+             timeout: float | None = None) -> dict:
+        self._id += 1
+        mid = self._id
+        self.ws.send_text(json.dumps({"id": mid, "method": method,
+                                      "params": params or {}}))
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP {method} timed out")
+            msg = json.loads(self.ws.recv_text(timeout=remaining))
+            if msg.get("id") != mid:
+                continue  # browser event
+            if "error" in msg:
+                err = msg["error"]
+                raise CDPError(f"{method}: {err.get('message', err)}")
+            return msg.get("result", {})
+
+    def eval(self, expression: str, timeout: float | None = None,
+             await_promise: bool = True):
+        res = self.call("Runtime.evaluate", {
+            "expression": expression,
+            "returnByValue": True,
+            "awaitPromise": await_promise,
+        }, timeout=timeout)
+        if "exceptionDetails" in res:
+            details = res["exceptionDetails"]
+            desc = (details.get("exception") or {}).get("description") or details.get("text", "JS exception")
+            raise CDPError(f"Runtime.evaluate failed: {desc}")
+        return res.get("result", {}).get("value")
+
+    def navigate(self, url: str, timeout: float | None = None) -> None:
+        self.call("Page.navigate", {"url": url}, timeout=timeout)
+
+    def insert_text(self, text: str) -> None:
+        self.call("Input.insertText", {"text": text})
+
+    def press_enter(self) -> None:
+        for typ in ("keyDown", "keyUp"):
+            params = {"type": typ, "key": "Enter", "code": "Enter",
+                      "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
+            if typ == "keyDown":
+                params["text"] = "\r"
+            self.call("Input.dispatchKeyEvent", params)
+
+    def click_xy(self, x: float, y: float) -> None:
+        for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+            params = {"type": typ, "x": x, "y": y}
+            if typ != "mouseMoved":
+                params.update({"button": "left", "clickCount": 1})
+            self.call("Input.dispatchMouseEvent", params)
+
+    def screenshot_png(self, timeout: float | None = None) -> bytes:
+        res = self.call("Page.captureScreenshot", {"format": "png"}, timeout=timeout)
+        data = res.get("data")
+        if not data:
+            raise CDPError("Page.captureScreenshot returned no data")
+        return base64.b64decode(data)
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:  # noqa: BLE001
+            pass

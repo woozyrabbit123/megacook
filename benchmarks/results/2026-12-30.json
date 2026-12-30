@@ -1,0 +1,231 @@
+{
+  "benchmark": "megacook-fixed",
+  "suite": "megacook-fixed",
+  "suite_version": "1.0.0",
+  "suite_sha256": "ff36446749a69bcbedb994939cc33c43116d3cdcd4a1722c7037cc83751bd072",
+  "started_at": "2026-12-30T08:18:49Z",
+  "finished_at": "2026-12-30T08:18:49Z",
+  "host": "zenith-mint",
+  "python": "3.14.7",
+  "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.39",
+  "runner": "offline",
+  "tasks": [
+    {
+      "id": "a01-habit-tracker",
+      "kind": "demo",
+      "title": "Demo 1: habit tracker",
+      "passed": true,
+      "wall_ms": 0.165,
+      "checks": [
+        {
+          "id": "a01-habit-tracker-html_page",
+          "ok": true,
+          "detail": "4507 bytes"
+        },
+        {
+          "id": "a01-habit-tracker-testids_present",
+          "ok": true,
+          "detail": "all 6 hooks present"
+        },
+        {
+          "id": "a01-habit-tracker-no_external_resources",
+          "ok": true,
+          "detail": "no external resources"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "a02-expense-splitter",
+      "kind": "demo",
+      "title": "Demo 2: expense splitter",
+      "passed": true,
+      "wall_ms": 0.123,
+      "checks": [
+        {
+          "id": "a02-expense-splitter-html_page",
+          "ok": true,
+          "detail": "6794 bytes"
+        },
+        {
+          "id": "a02-expense-splitter-testids_present",
+          "ok": true,
+          "detail": "all 11 hooks present"
+        },
+        {
+          "id": "a02-expense-splitter-no_external_resources",
+          "ok": true,
+          "detail": "no external resources"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "a03-markdown-notes",
+      "kind": "demo",
+      "title": "Demo 3: markdown notes",
+      "passed": true,
+      "wall_ms": 0.116,
+      "checks": [
+        {
+          "id": "a03-markdown-notes-html_page",
+          "ok": true,
+          "detail": "5844 bytes"
+        },
+        {
+          "id": "a03-markdown-notes-testids_present",
+          "ok": true,
+          "detail": "all 8 hooks present"
+        },
+        {
+          "id": "a03-markdown-notes-no_external_resources",
+          "ok": true,
+          "detail": "no external resources"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "s01-slugify-titles",
+      "kind": "standard",
+      "title": "Standard 1: string slugs",
+      "passed": true,
+      "wall_ms": 0.204,
+      "checks": [
+        {
+          "id": "s01-slugify-titles-json_equals",
+          "ok": true,
+          "detail": "matches expected JSON"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "s02-json-aggregate",
+      "kind": "standard",
+      "title": "Standard 2: JSON aggregation",
+      "passed": true,
+      "wall_ms": 0.091,
+      "checks": [
+        {
+          "id": "s02-json-aggregate-json_equals",
+          "ok": true,
+          "detail": "matches expected JSON"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "s03-csv-summary",
+      "kind": "standard",
+      "title": "Standard 3: CSV group summary",
+      "passed": true,
+      "wall_ms": 0.113,
+      "checks": [
+        {
+          "id": "s03-csv-summary-json_equals",
+          "ok": true,
+          "detail": "matches expected JSON"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "s04-file-transform",
+      "kind": "standard",
+      "title": "Standard 4: file transform + manifest",
+      "passed": true,
+      "wall_ms": 0.309,
+      "checks": [
+        {
+          "id": "s04-file-transform-json_equals",
+          "ok": true,
+          "detail": "matches expected JSON"
+        },
+        {
+          "id": "s04-file-transform-target-a",
+          "ok": true,
+          "detail": "matches expected content"
+        },
+        {
+          "id": "s04-file-transform-target-b",
+          "ok": true,
+          "detail": "matches expected content"
+        },
+        {
+          "id": "s04-file-transform-target-c",
+          "ok": true,
+          "detail": "16 bytes"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    },
+    {
+      "id": "s05-log-filter",
+      "kind": "standard",
+      "title": "Standard 5: log filter + sort",
+      "passed": true,
+      "wall_ms": 0.084,
+      "checks": [
+        {
+          "id": "s05-log-filter-text_equals",
+          "ok": true,
+          "detail": "matches expected text"
+        }
+      ],
+      "usage": {
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "total_tokens": 0,
+        "source": "dry-run"
+      }
+    }
+  ],
+  "summary": {
+    "tasks": 8,
+    "passed": 8,
+    "failed": 0,
+    "pass_rate": 1.0,
+    "min_pass_rate": 1.0,
+    "ok": true,
+    "wall_ms": 5.564,
+    "free_tokens": 0,
+    "paid_tokens": 0,
+    "total_tokens": 0
+  }
+}

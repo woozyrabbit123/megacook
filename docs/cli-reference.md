@@ -58,9 +58,11 @@ instead of starting over.
 
 `megacook opencode submit <prompt>` appends a job to the opencode queue and
 takes the optional flags `--id`, `--model`, `--workdir` and `--out`.
-`megacook opencode status` shows the state of the worker pool, and
-`megacook opencode requeue <job_id>` moves a parked (dead-letter) job from
-`megacook opencode status` back onto the queue.
+`megacook opencode status` shows the state of the worker pool (queue depth,
+dead-letter count and checkpoints). `megacook opencode requeue <job_id>` moves
+a parked (dead-letter) job back onto the queue; the parked job ids and their
+failure reasons are listed under `dead_letter` in the router's
+`GET /v1/status` response.
 
 ```bash
 megacook opencode submit "run the tests" --workdir /tmp/wt

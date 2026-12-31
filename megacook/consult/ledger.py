@@ -16,6 +16,7 @@ only agreement, or was never verified, is not a hit -- it is a consult and nothi
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
@@ -168,26 +169,38 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
                    path: Path | str | None = None) -> dict:
     """Update the ledger row for ``consult_id`` with the verified outcome."""
     target = _path(path)
-    rows = load_rows(target)
-    idx = None
-    for i in range(len(rows) - 1, -1, -1):
-        if rows[i].get("id") == consult_id:
-            idx = i
-            break
-    if idx is None:
-        raise UsageError(f"no consult with id {consult_id!r} in {target}")
-    row = dict(rows[idx])
-    row["result"] = result
-    if changed is not None:
-        row["changed"] = changed
-    if hit_for is not None:
-        row["hit_for"] = hit_for if isinstance(hit_for, list) else [hit_for]
-    row["verified"] = bool(verified)
-    if note is not None:
-        row["note"] = note
-    rows[idx] = validate_row(row)
-    _rewrite(rows, target)
-    return rows[idx]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Serialise read-modify-rewrite: flock the ledger's directory so concurrent
+    # record_outcome calls cannot drop each other's update.  A directory lock leaves
+    # no sidecar file beside the ledger (unlike a .lock file) and survives os.replace.
+    lock_fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        rows = load_rows(target)
+        idx = None
+        for i in range(len(rows) - 1, -1, -1):
+            if rows[i].get("id") == consult_id:
+                idx = i
+                break
+        if idx is None:
+            raise UsageError(f"no consult with id {consult_id!r} in {target}")
+        row = dict(rows[idx])
+        row["result"] = result
+        if changed is not None:
+            row["changed"] = changed
+        if hit_for is not None:
+            row["hit_for"] = hit_for if isinstance(hit_for, list) else [hit_for]
+        row["verified"] = bool(verified)
+        if note is not None:
+            row["note"] = note
+        rows[idx] = validate_row(row)
+        _rewrite(rows, target)
+        return rows[idx]
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _is_hit(row: dict) -> bool:

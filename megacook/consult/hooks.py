@@ -291,7 +291,18 @@ def _write_context(home: Path, name: str, text: str) -> Path:
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)[:80]
     path = home / "hook-context" / f"{safe}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 

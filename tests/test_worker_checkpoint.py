@@ -909,3 +909,88 @@ def test_recover_kills_orphaned_worker_child_before_resuming(tmp_path):
         if child.poll() is None:
             child.kill()
             child.wait(timeout=10)
+
+
+def _fsync_kind(fd: int) -> str:
+    import stat as _stat
+    return "dir" if _stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+
+
+def test_claim_job_queue_rewrite_fsyncs_file_and_parent_dir(tmp_path, monkeypatch):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-fsync", "prompt": "hello"})
+
+    events: list[tuple[str, str]] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def spy_fsync(fd):
+        events.append(("fsync", _fsync_kind(fd)))
+        return real_fsync(fd)
+
+    def spy_replace(src, dst):
+        events.append(("replace", str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-fsync"
+
+    queue = str(pool.queue_file)
+    index = [i for i, e in enumerate(events) if e == ("replace", queue)]
+    assert len(index) == 1  # the queue rewrite goes through atomic_write_private
+    assert ("fsync", "file") in events[:index[0]]  # temp file fsynced before replace
+    assert ("fsync", "dir") in events[index[0] + 1:]  # parent dir fsynced after
+
+
+def test_failed_queue_rewrite_restores_resumable_checkpoint(tmp_path, monkeypatch):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    job = {"id": "j-enospc", "prompt": "do it", "workdir": str(tmp_path / "w")}
+    cp = pool.checkpoints.claim(job, dead_owner())
+    pool.checkpoints.save({**cp, "status": "resumable", "session_id": "ses_ABC", "steps": 2})
+    pool.enqueue(dict(job))
+
+    real_replace = os.replace
+
+    def enospc(src, dst):
+        if str(dst) == str(pool.queue_file):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", enospc)
+    with pytest.raises(OSError):
+        pool.claim_job()
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    assert pool.queue_depth() == 1  # the job line survived the failed rewrite
+    restored = pool.checkpoints.load("j-enospc")
+    assert restored["status"] == "resumable" and restored["session_id"] == "ses_ABC"
+    assert restored["steps"] == 2
+
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-enospc" and claimed.get("_resume") is True
+
+
+def test_failed_queue_rewrite_removes_fresh_claim_checkpoint(tmp_path, monkeypatch):
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-fresh", "prompt": "hello"})
+
+    real_replace = os.replace
+
+    def enospc(src, dst):
+        if str(dst) == str(pool.queue_file):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", enospc)
+    with pytest.raises(OSError):
+        pool.claim_job()
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    assert pool.queue_depth() == 1
+    assert pool.checkpoints.load_or_none("j-fresh") is None
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-fresh"

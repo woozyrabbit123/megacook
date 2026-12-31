@@ -1077,6 +1077,9 @@ class WorkerPool:
         """
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         job: dict | None = None
+        before: dict | None = None
+        claim_id = ""
+        claimed_checkpoint = False
         with self._queue_lock():
             try:
                 lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -1110,6 +1113,7 @@ class WorkerPool:
                         # a recovered (_resume) job carries its old checkpoint.
                         retry_delivery = self._is_retry_delivery(parsed)
                         self.checkpoints.claim(parsed, self._owner(), fresh=retry_delivery)
+                        claim_id, claimed_checkpoint = str(parsed["id"]), True
                         if (before is not None and before.get("status") == "resumable"
                                 and not retry_delivery):
                             # Recovered job whose queue line predates recovery:
@@ -1126,16 +1130,42 @@ class WorkerPool:
                         log.warning("could not write claim checkpoint for %s",
                                     parsed.get("id"), exc_info=True)
             lines.pop(index)
-            tmp = self.queue_file.with_name(
-                f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.chmod(tmp, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("".join(lines))
-            os.replace(tmp, self.queue_file)
+            try:
+                # fsync the temp file before the replace and fsync the parent
+                # directory afterwards (private_fs): a hand-rolled write here
+                # could leave the whole pending queue truncated after a power
+                # cut while the claim checkpoint already said "claimed".
+                atomic_write_private(self.queue_file, "".join(lines))
+            except BaseException:
+                if claimed_checkpoint:
+                    # The job line is still queued; put the pre-claim
+                    # checkpoint back so the next claim still resumes it.
+                    self._restore_claim_checkpoint(claim_id, before)
+                raise
         if job is not None:
             return job
         return {"id": uuid.uuid4().hex[:12], "_invalid": raw[:200]}
+
+    def _restore_claim_checkpoint(self, job_id: str, before: dict | None) -> None:
+        """Undo a just-written claim checkpoint after the queue rewrite failed.
+
+        ``claim()`` flips a resumable checkpoint to ``claimed`` before
+        ``os.replace`` tries to rewrite the queue.  If that replace raises
+        (ENOSPC/EIO) the job line survives, so restoring the previous
+        checkpoint keeps its ``resumable`` status and session id for the next
+        claim instead of silently dropping ``_resume`` and restarting the
+        prompt from scratch.
+        """
+        try:
+            if before is not None:
+                self.checkpoints.save(before, touch=False)
+            else:
+                try:
+                    self.checkpoints.checkpoint_path(job_id).unlink()
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            log.warning("could not roll back claim checkpoint for %s", job_id, exc_info=True)
 
     # -- dead-letter -------------------------------------------------------
 

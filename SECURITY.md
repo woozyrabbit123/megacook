@@ -102,7 +102,10 @@ or gist for a vulnerability, and never post API keys, tokens, account IDs or oth
 in any public place.
 
 Preferred route: use GitHub's private vulnerability reporting on this repository —
-**Security → Report a vulnerability** (GitHub Security Advisories). Include:
+**Security → Report a vulnerability** (GitHub Security Advisories). If that option is not
+shown on the repository's Security tab, open a minimal issue containing no vulnerability
+details and ask the maintainer to enable private reporting or arrange another private
+channel first. Include:
 
 - the affected version, tag or commit;
 - the impact you believe it has;

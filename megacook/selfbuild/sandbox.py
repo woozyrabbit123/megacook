@@ -97,6 +97,12 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         bwrap,
         "--ro-bind", "/", "/",
         "--tmpfs", str(home_path),
+        # The run's own home is not the only home on the host: mask every
+        # users' home directory and root's too, so a credential file in a
+        # sibling home (or /root) is not readable merely because it is not
+        # the current $HOME.
+        "--tmpfs", "/home",
+        "--tmpfs", "/root",
         # A read-only / does not block connect() to a unix socket.  /run/user
         # holds the user D-Bus socket; reaching it lets a worker ask
         # systemd-run --user to start a transient unit *outside* bwrap with the
@@ -117,8 +123,17 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         # lives under /tmp (pytest's tmp_path, a dev run), the explicit bind
         # must win over the blanket tmpfs.
         "--tmpfs", "/tmp",
-        "--bind", str(work), str(work),
+        # Other system locations that hold machine or application credentials.
+        # Explicit worktree and ro_files binds below still win over these.
+        "--tmpfs", "/var/tmp",
     ]
+    # Mask megacook/system credential locations when present; bwrap cannot
+    # mount a tmpfs over a path that does not exist on the host.
+    for mask in ("/etc/megacook", "/var/lib/megacook", "/var/cache/megacook",
+                 "/var/lib/systemd"):
+        if Path(mask).exists():
+            argv += ["--tmpfs", mask]
+    argv += ["--bind", str(work), str(work)]
     # .git must stay read-only inside the sandbox: the host runner runs git
     # and gh against this worktree afterwards, and a writable .git lets
     # sandboxed code plant core.fsmonitor / hooks / clean filters that the

@@ -163,6 +163,42 @@ def test_selfbuild_sandbox_hides_real_home_env(tmp_path, monkeypatch):
     _assert_blocked(res.stdout, 1)
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
+def test_selfbuild_sandbox_masks_other_homes_and_system_dirs(tmp_path, monkeypatch):
+    """Canaries outside tmp_path and outside $HOME are hidden by the blanket masks."""
+    if not os.access("/var/tmp", os.W_OK):
+        pytest.skip("/var/tmp is not writable")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "canary-env-key")
+    home, tmp_creds = _fake_home(tmp_path)
+    other = Path(tempfile.mkdtemp(prefix="megacook-other-home-", dir="/var/tmp"))
+    try:
+        other_creds = [other / ".ssh" / "id_ed25519", other / ".config" / "megacook" / "env"]
+        for i, path in enumerate(other_creds):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"OTHER-CANARY-{i}\n", encoding="utf-8")
+            path.chmod(0o600)
+        work = tmp_path / "work"
+        work.mkdir()
+        probe, control = _install_probe(work)
+        probe_creds = [*map(str, tmp_creds), *map(str, other_creds)]
+        # Negative control: unsandboxed, every canary is readable.
+        proc = subprocess.run(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            cwd=str(work), capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert len([ln for ln in proc.stdout.splitlines() if ln.startswith("LEAK ")]) == len(probe_creds)
+
+        res = sandbox.run_sandboxed(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            workdir=work, home=home, timeout=60,
+        )
+        assert res.returncode == 0, res.stderr
+        _assert_blocked(res.stdout, len(probe_creds))
+    finally:
+        shutil.rmtree(other, ignore_errors=True)
+
+
 # --------------------------------------------------------------------------
 # council.verify (scoreboard answer children, #48/#50)
 

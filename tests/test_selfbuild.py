@@ -258,10 +258,15 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     assert argv[0] == "bwrap"
     assert ["--ro-bind", "/", "/"] == argv[1:4]
     assert _has_flag(argv, "--tmpfs", "/home/someone")
+    assert _has_flag(argv, "--tmpfs", "/home")
+    assert _has_flag(argv, "--tmpfs", "/root")
     # /run carries the user + system D-Bus sockets and systemd control paths:
     # a read-only / does not stop connect() to a unix socket, so it is masked.
     assert _has_flag(argv, "--tmpfs", "/run")
     assert _has_flag(argv, "--tmpfs", "/tmp")
+    assert _has_flag(argv, "--tmpfs", "/var/tmp")
+    if Path("/etc/megacook").exists():
+        assert _has_flag(argv, "--tmpfs", "/etc/megacook")
     assert _has_flag(argv, "--bind", str(work))
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv
     assert "--unshare-net" not in argv  # the model API needs the network

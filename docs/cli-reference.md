@@ -175,3 +175,33 @@ unit, so the detail survives after the journal rotates. `--unit` is required.
 ```bash
 megacook record-crash --unit megacook-router.service
 ```
+
+## megacook rank
+
+`megacook rank` shows the measured model rankings. `--json` prints the ranking
+as JSON instead of a table.
+
+```bash
+megacook rank --json
+```
+
+## megacook opencode run
+
+`megacook opencode run <prompt>` runs one prompt as an opencode worker.
+`--model opencode/<id>` picks the model (default: next Zen free model in
+rotation), `--workdir` sets the working directory, `--timeout` is the number of
+seconds before the worker is killed, and `--json` prints the JSON result record.
+
+```bash
+megacook opencode run "summarise this repo" --workdir ~/project --json
+```
+
+## megacook backup
+
+`megacook backup` writes a rotated backup of the quota database and config. It
+takes no arguments. Use `megacook verify` to restore the newest snapshot to a
+temporary directory and check it, and `megacook restore` for a real restore.
+
+```bash
+megacook backup
+```

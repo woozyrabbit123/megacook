@@ -180,3 +180,45 @@ def test_partial_raw_mask_fix_does_not_widen_plain_redaction():
     out = redact_patterns("key sk-" + "a" * 24 + " and mail me@example.com",
                           redaction_patterns(None))
     assert out == "key [REDACTED] and mail [REDACTED]"
+
+
+# Non-Cf characters can hide a token too: Variation Selector-17 (Mn, outside the
+# Cf category), Braille Pattern Blank (So, a visually empty non-whitespace) and
+# a combining mark (Mn).  They must not split a health phrase or a credential.
+NON_CF_SPLITTERS = ["\U000E0100", "\u2800", "\u0300"]
+
+
+@pytest.mark.parametrize("cp", NON_CF_SPLITTERS)
+def test_non_cf_splitter_cannot_hide_a_health_phrase(cp):
+    assert local_only_private(_body(f"my medi{cp}cation"), CFG) is True
+    assert local_only_private(_body(f"my{cp} health has been bad"), CFG) is True
+
+
+@pytest.mark.parametrize("cp", NON_CF_SPLITTERS)
+def test_non_cf_splitter_cannot_hide_a_credential(cp):
+    key = "sk-" + cp + "ABCDEFGHIJKLMNOPQRST"
+    assert redact_patterns("my key is " + key, redaction_patterns(None)) == "[REDACTED]"
+    assert training_data_ok(_body(key), CODE, CFG, "public") is False
+
+
+@pytest.mark.parametrize("cp", NON_CF_SPLITTERS)
+def test_non_cf_splitter_between_words_cannot_hide_a_blocked_phrase(cp):
+    # A splitter between two words must read as a gap, not only as a joiner:
+    # removing it would give "fitnote", which no phrase pattern matches.
+    assert training_data_ok(_body(f"please send the fit{cp}note"), CODE, CFG, "public") is False
+    assert training_data_ok(_body(f"my nhs{cp}letter is attached"), CODE, CFG, "public") is False
+
+
+def test_hiding_characters_between_words_do_not_hide_private_markers():
+    # Same rule on the local-only gate: a marker phrase split by a Cf character
+    # is still found (this path already existed) and so is one split by a mark.
+    assert local_only_private(_body("my\u200bhealth has been bad"), CFG) is True
+    assert local_only_private(_body("my\u0300health has been bad"), CFG) is True
+
+
+def test_accented_letters_do_not_become_word_breaks():
+    # A composed accented letter decomposes into base + combining mark.  That
+    # mark belongs to its letter: it is removed, never turned into a space, so
+    # ordinary accented prose is not read as a split phrase or a hidden token.
+    assert local_only_private(_body("café note"), CFG) is False
+    assert training_data_ok(_body("café note about the deploy"), CODE, CFG, "public") is True

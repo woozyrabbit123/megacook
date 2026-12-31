@@ -148,43 +148,107 @@ INVISIBLE_MATCH_CHARS_RE = re.compile(
     "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]"
 )
 MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
+# Braille Pattern Blank is rendered as empty space but is category So, not
+# whitespace.  Removing it joins tokens split inside a word ("medi<U+2800>cation",
+# "sk-<U+2800>ABC...") while treating it as a space keeps a gap between words
+# ("my<U+2800>health").  Callers that match phrases scan both variants.
+BRAILLE_BLANK = "\u2800"
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
-def _strip_invisible(text: str) -> str:
-    """Remove invisible/format characters that could split a token for matching.
+def _strip_invisible(text: str, *, as_space: bool = False) -> str:
+    """Remove invisible characters that could split a token for matching.
 
     The regex class covers the common invisible characters; on top of it any
-    remaining Unicode format character (category Cf) is removed, so a format
-    control nobody thought of yet cannot reopen the gap that the enumerated
-    list leaves.  ASCII text short-circuits: it can contain neither.
+    remaining Unicode format character (Cf) and any combining mark (Mn/Me,
+    including U+0300 and the Variation Selectors Supplement U+E0100-U+E01EF)
+    is removed, so a control nobody thought of yet cannot reopen the gap that
+    the enumerated list leaves.  U+2800 is removed too.
+
+    With as_space set every hiding character is replaced by a space instead,
+    so a phrase split by one ("fit<U+0300>note", "my<U+2800>health") is still
+    read as two words.  That replacement happens BEFORE decomposition: a
+    combining mark already present in the input is a hiding character, while a
+    mark produced by decomposing an accented letter belongs to that letter and
+    is only ever removed.  ASCII text short-circuits: it can contain neither.
     """
+    if as_space and not text.isascii():
+        spaced = []
+        changed = False
+        for ch in text:
+            if (
+                ch == BRAILLE_BLANK
+                or INVISIBLE_MATCH_CHARS_RE.match(ch)
+                or unicodedata.category(ch) in ("Cf", "Mn", "Me")
+            ):
+                spaced.append(" ")
+                changed = True
+            else:
+                spaced.append(ch)
+        if changed:
+            text = "".join(spaced)
     text = INVISIBLE_MATCH_CHARS_RE.sub("", text)
     if text.isascii():
         return text
-    if any(unicodedata.category(ch) == "Cf" for ch in text):
-        text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    return text
+    # Decompose first: NFKC has already composed "i\u0300" into the single
+    # accented letter "ì", so only NFD exposes the combining mark to remove.
+    decomposed = unicodedata.normalize("NFD", text)
+    out = []
+    changed = False
+    for ch in decomposed:
+        if ch == BRAILLE_BLANK or unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            changed = True
+            continue
+        out.append(ch)
+    return "".join(out) if changed else text
 
 
-def fold_for_match(text):
+def _space_hiding(text: str) -> str:
+    """Replace every character that can hide a gap with a space, before NFKC.
+
+    Done on the raw text because NFKC composes a base letter and a following
+    combining mark into one accented letter ("y" + U+0300 -> U+1EF3), after
+    which the mark can no longer be seen as a separator.
+    """
+    if text.isascii():
+        return text
+    out = []
+    changed = False
+    for ch in text:
+        if (
+            ch == BRAILLE_BLANK
+            or INVISIBLE_MATCH_CHARS_RE.match(ch)
+            or unicodedata.category(ch) in ("Cf", "Mn", "Me")
+        ):
+            out.append(" ")
+            changed = True
+        else:
+            out.append(ch)
+    return "".join(out) if changed else text
+
+
+def fold_for_match(text, *, as_space: bool = False):
     """NFKC + invisible-character strip + casefold, without altering word gaps."""
     if not isinstance(text, str):
         text = _outbound_value_text(text)
+    if as_space:
+        text = _space_hiding(text)
     text = unicodedata.normalize("NFKC", text)
-    text = _strip_invisible(text)
+    text = _strip_invisible(text, as_space=as_space)
     return text.casefold()
 
 
-def strip_invisible_nfkc(text):
+def strip_invisible_nfkc(text, *, as_space: bool = False):
     """NFKC + invisible-character strip keeping case, for case-sensitive patterns."""
     if not isinstance(text, str):
         text = _outbound_value_text(text)
+    if as_space:
+        text = _space_hiding(text)
     text = unicodedata.normalize("NFKC", text)
-    return _strip_invisible(text)
+    return _strip_invisible(text, as_space=as_space)
 
 
-def normalise_for_match(text):
+def normalise_for_match(text, *, as_space: bool = False):
     """Canonical text for local-only matching.
 
     NFKC folds fullwidth forms, invisible characters are removed, casefold
@@ -192,9 +256,26 @@ def normalise_for_match(text):
     space so "my  health", "my - health" and "my health" match alike.
     Both spellings of judgment/judgement are treated as the same word.
     """
-    text = fold_for_match(text)
+    text = fold_for_match(text, as_space=as_space)
     text = text.replace("judgement", "judgment")
     return MATCH_SEPARATOR_RE.sub(" ", text).strip()
+
+
+def _normalised_variants(text: str) -> tuple[str, ...]:
+    """normalise_for_match with hiding characters read as joiners AND separators.
+
+    Removing them joins a token split inside a word ("medi<U+2800>cation",
+    "sk-<U+0300>ABC"); spacing them keeps the gap between words ("my<U+2800>health",
+    "fit<U+0300>note").  One reading alone hides the other's match, so both
+    are scanned.  ASCII text has no hiding characters and needs only one.
+    """
+    joined = normalise_for_match(text)
+    if isinstance(text, str) and text.isascii():
+        return (joined,)
+    separated = normalise_for_match(text, as_space=True)
+    if separated == joined:
+        return (joined,)
+    return (joined, separated)
 
 
 def _is_text_content_part(part) -> bool:
@@ -409,7 +490,7 @@ def content_private(body, cfg) -> bool:
     else:
         texts = message_texts(body)
     blob = "\n".join(texts)
-    normalised = normalise_for_match(blob)
+    normalised_variants = _normalised_variants(blob)
     lowered = blob.lower()
     try:
         terms = load_denylist(cfg)
@@ -417,16 +498,23 @@ def content_private(body, cfg) -> bool:
         return True
     for term in terms:
         folded = normalise_for_match(term)
-        if term.lower() in lowered or (folded and folded in normalised):
+        if term.lower() in lowered or (
+            folded and any(folded in variant for variant in normalised_variants)
+        ):
             return True
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded = normalise_for_match(marker)
-            if marker.lower() in lowered or (folded and folded in normalised):
+            if marker.lower() in lowered or (
+                folded and any(folded in variant for variant in normalised_variants)
+            ):
                 return True
     patterns = effective_private_patterns(sec.get("private_patterns"))
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
-    scans = (scan, fold_for_match(scan))
+    scans = [scan, fold_for_match(scan)]
+    spaced = normalise_for_match(scan, as_space=True)
+    if spaced not in scans:
+        scans.append(spaced)
     for pattern in patterns:
         if any(re.search(pattern, s, re.I) for s in scans):
             return True
@@ -446,17 +534,19 @@ def local_only_private(body, cfg) -> bool:
     if non_text_content_private(body):
         return True
     blob = "\n".join(outbound_texts(body))
-    normalised = normalise_for_match(blob)
+    normalised_variants = _normalised_variants(blob)
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded_marker = normalise_for_match(marker)
-            if folded_marker and folded_marker in normalised:
+            if folded_marker and any(
+                folded_marker in variant for variant in normalised_variants
+            ):
                 return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
-    scan = normalise_for_match(scan)
-    for pattern in LOCAL_ONLY_PATTERNS:
-        if re.search(pattern, scan, re.I):
-            return True
+    for normalised in _normalised_variants(scan):
+        for pattern in LOCAL_ONLY_PATTERNS:
+            if re.search(pattern, normalised, re.I):
+                return True
     return False
 
 
@@ -627,9 +717,17 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
     # so the capitalised-address rule keeps its capital-letter requirement.
     # Scan the visible text too: NFKC + invisible-character strip (keeping case) so a
     # zero-width character or fullwidth form cannot split a credential past the check.
+    # Read hiding characters both as joiners and as spaces: a credential split
+    # inside a token joins ("sk-<U+0300>ABC") and a phrase split between words
+    # keeps its gap ("fit<U+0300>note").
     visible = strip_invisible_nfkc(scan)
+    spaced = re.sub(r"\s+", " ", strip_invisible_nfkc(scan, as_space=True))
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if re.search(pattern, scan) or re.search(pattern, visible):
+        if (
+            re.search(pattern, scan)
+            or re.search(pattern, visible)
+            or re.search(pattern, spaced)
+        ):
             return False
     return True
 
@@ -693,8 +791,12 @@ def redact_patterns(text: str, patterns) -> str:
         # if the folded text matches anything, drop the whole string rather
         # than let an obfuscated credential through unmasked.
         visible = strip_invisible_nfkc(text)
-        if visible != text and any(
-            isinstance(pattern, str) and pattern and re.search(pattern, visible, flags=re.I)
+        spaced = strip_invisible_nfkc(text, as_space=True)
+        if (visible != text or spaced != text) and any(
+            isinstance(pattern, str) and pattern and (
+                re.search(pattern, visible, flags=re.I)
+                or re.search(pattern, spaced, flags=re.I)
+            )
             for pattern in patterns
         ):
             return "[REDACTED]"

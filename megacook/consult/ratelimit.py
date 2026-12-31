@@ -141,12 +141,9 @@ class RateLimiter:
         return self._prune(self._load_usage().get(surface, []), now)
 
     # -- public API ------------------------------------------------------------------
-    def check(self, surface: str, now: float | None = None) -> tuple[bool, str, float]:
-        """Return ``(allowed, reason, retry_after_seconds)`` for one send on ``surface``."""
-        now = self.clock() if now is None else float(now)
-        surface = resolve_surface(surface)
-        lim = self.limits_for(surface)
-        stamps = self._window(surface, now)
+    @staticmethod
+    def _decide(surface: str, now: float, stamps: list[float],
+                lim: dict[str, float]) -> tuple[bool, str, float]:
         hour = [ts for ts in stamps if now - ts < HOUR]
         day = stamps
         waits: list[tuple[float, str]] = []
@@ -169,6 +166,40 @@ class RateLimiter:
             return True, "ok", 0.0
         wait, reason = max(waits, key=lambda w: w[0])
         return False, reason, max(0.0, float(wait))
+
+    def check(self, surface: str, now: float | None = None) -> tuple[bool, str, float]:
+        """Return ``(allowed, reason, retry_after_seconds)`` for one send on ``surface``.
+
+        Read-only: never records a send.  Use :meth:`reserve` for the atomic
+        check-and-record needed before actually sending.
+        """
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        lim = self.limits_for(surface)
+        stamps = self._window(surface, now)
+        return self._decide(surface, now, stamps, lim)
+
+    def reserve(self, surface: str, now: float | None = None
+                ) -> tuple[bool, str, float, float | None]:
+        """Atomically check limits and record one send on ``surface``.
+
+        The usage read, limit check and timestamp write happen under one lock
+        acquisition, so two concurrent callers cannot both pass the check.
+        Returns ``(allowed, reason, retry_after_seconds, recorded_at)``;
+        ``recorded_at`` is ``None`` and nothing is written when refused.
+        """
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        with self._locked():
+            lim = self.limits_for(surface)
+            usage = self._load_usage()
+            stamps = self._prune(usage.get(surface, []), now)
+            allowed, reason, wait = self._decide(surface, now, stamps, lim)
+            if not allowed:
+                return False, reason, wait, None
+            usage[surface] = stamps + [now]
+            _atomic_write(self.usage_path, usage)
+        return True, reason, wait, now
 
     def record(self, surface: str, now: float | None = None) -> float:
         """Record one send on ``surface``.  Returns the timestamp recorded."""

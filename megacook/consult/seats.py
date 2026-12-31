@@ -240,22 +240,16 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
 
     limiter = limiter or RateLimiter(home=home_path)
     rate_checks: dict[str, dict] = {}
-    allowed_plan: list[dict] = []
-    for entry in plan:
-        surface = entry["seat"].surface
-        ok, reason, wait = limiter.check(surface)
-        rate_checks[surface] = {"allowed": ok, "reason": reason,
-                                "retry_after_seconds": round(wait, 1)}
-        if ok:
-            allowed_plan.append(entry)
-    if not dry_run and len(allowed_plan) < 2:
-        detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
-                           for s, c in rate_checks.items() if not c["allowed"])
-        raise PolicyRefusal(
-            f"refused by per-chatbot rate limits, nothing was sent: "
-            f"only {len(allowed_plan)} of {len(plan)} seats allowed ({detail})")
 
     if dry_run:
+        allowed_plan: list[dict] = []
+        for entry in plan:
+            surface = entry["seat"].surface
+            ok, reason, wait = limiter.check(surface)
+            rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                    "retry_after_seconds": round(wait, 1)}
+            if ok:
+                allowed_plan.append(entry)
         return {
             "dry_run": True, "id": cid, "item": item or "", "question": question,
             "pack_chars": len(pack), "context_files": [p for p, _ in ctx],
@@ -273,6 +267,40 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
     # Hold the run lock before touching run_dir: a second concurrent consult
     # must be refused before it can overwrite an in-flight run's files.
     with _RunLock(home_path):
+        # Check and reserve seats under the run lock so two concurrent
+        # consults cannot both plan the same sends as allowed.
+        candidates: list[dict] = []
+        for entry in plan:
+            surface = entry["seat"].surface
+            ok, reason, wait = limiter.check(surface)
+            rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                    "retry_after_seconds": round(wait, 1)}
+            if ok:
+                candidates.append(entry)
+        if len(candidates) < 2:
+            detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
+                               for s, c in rate_checks.items() if not c["allowed"])
+            raise PolicyRefusal(
+                f"refused by per-chatbot rate limits, nothing was sent: "
+                f"only {len(candidates)} of {len(plan)} seats allowed ({detail})")
+
+        allowed_plan = []
+        sent_times: dict[str, float] = {}
+        for entry in candidates:
+            surface = entry["seat"].surface
+            ok, reason, wait, sent_at = limiter.reserve(surface)
+            rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                    "retry_after_seconds": round(wait, 1)}
+            if ok and sent_at is not None:
+                sent_times[surface] = sent_at
+                allowed_plan.append(entry)
+        if len(allowed_plan) < 2:
+            detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
+                               for s, c in rate_checks.items() if not c["allowed"])
+            raise PolicyRefusal(
+                f"refused by per-chatbot rate limits, nothing was sent: "
+                f"only {len(allowed_plan)} of {len(plan)} seats allowed ({detail})")
+
         run_dir = home_path / "runs" / cid
         run_dir.mkdir(parents=True, exist_ok=True)
         scr_dir = Path(screens_dir).expanduser() if screens_dir else run_dir
@@ -292,7 +320,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             tab = None
             try:
                 tab = drv.ensure_tab(surface)
-                sent_at = limiter.record(surface)
+                sent_at = sent_times[surface]
                 out["sent_at"] = ledger.utc_now(sent_at)
                 answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
                                                  entry["end_marker"],

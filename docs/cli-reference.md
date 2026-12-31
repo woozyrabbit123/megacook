@@ -83,8 +83,11 @@ megacook heartbeat --once
 
 ## megacook verify
 
-`megacook verify` restores the newest backup snapshot into a temporary
+`megacook verify` restores the newest valid backup snapshot into a temporary
 directory and checks it, leaving the live quota database and config untouched.
+Snapshots are filtered for integrity first (directory layout, SQLite integrity
+check, config and manifest), so an invalid newer snapshot is skipped rather than
+restored.
 `megacook backup` writes the rotated backups it checks. Restoring for real is
 explicit: `megacook restore --latest --i-am-owner`.
 
@@ -94,10 +97,12 @@ megacook verify
 
 ## megacook secgate
 
-`megacook secgate` runs the gpt-oss security gate over an artifact before merge
-or install. `--kind` defaults to `checkpoint` and also accepts `merge`, `code`,
-`config`, `secrets`, `install` and `command`. Artifact text goes in with
-`--text`; `--file PATH` (repeatable) reads artifact files.
+`megacook secgate` runs the free-tier security gate over an artifact before merge
+or install: gpt-oss-120b/20b on Groq or Cloudflare Workers AI, with NVIDIA
+Nemotron and Qwen fallbacks. `--kind` defaults to `checkpoint` and also accepts
+`merge`, `code`, `config`, `secrets`, `install` and `command`. Artifact text goes
+in with `--text`; `--file PATH` (repeatable) reads artifact files. If neither is
+given, artifact text is read from stdin.
 
 ```bash
 megacook secgate --kind merge --file artifact.txt

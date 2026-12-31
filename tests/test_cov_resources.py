@@ -137,19 +137,16 @@ def test_probe_apple_handles_subprocess_error_and_nonzero_exit():
     assert resources.probe_apple("arm64", run=failed) == []
 
 
-def test_probe_gpu_uses_known_vram_from_another_device(monkeypatch):
-    gpus = [
-        {"vendor": "nvidia", "name": "First", "vram_mb": None, "vram_source": "dedicated"},
-        {"vendor": "nvidia", "name": "Second", "vram_mb": 8192, "vram_source": "dedicated"},
-    ]
-    monkeypatch.setattr(resources, "probe_nvidia", lambda **kwargs: gpus)
-    gpu = resources.probe_gpu("Linux", "x86_64")
+def test_probe_gpu_uses_known_vram_from_another_device():
+    which = lambda name: "/usr/bin/nvidia-smi"
+    query = "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits"
+    run = fake_run({query: "First, N/A\nSecond, 8192\n"})
+    gpu = resources.probe_gpu("Linux", "x86_64", which=which, run=run)
     assert gpu["vendor"] == "nvidia" and gpu["name"] == "First"
     assert gpu["count"] == 2 and gpu["vram_mb"] == 8192
 
-    unknown = [dict(g, vram_mb=None) for g in gpus]
-    monkeypatch.setattr(resources, "probe_nvidia", lambda **kwargs: unknown)
-    gpu = resources.probe_gpu("Linux", "x86_64")
+    unknown = fake_run({query: "First, N/A\nSecond, N/A\n"})
+    gpu = resources.probe_gpu("Linux", "x86_64", which=which, run=unknown)
     assert gpu["vram_mb"] is None
 
 
@@ -190,15 +187,17 @@ def test_detect_logical_cpu_falls_back_when_affinity_unavailable(monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError("affinity not supported")
 
-    monkeypatch.setattr(resources.os, "sched_getaffinity", unavailable)
+    def gone(*args, **kwargs):
+        raise AttributeError("gone")
+
+    monkeypatch.setattr(resources.os, "sched_getaffinity", unavailable, raising=False)
     monkeypatch.setattr(resources.os, "cpu_count", lambda: 7)
     facts = resources.detect(env={}, system="Linux", machine="x86_64", logical=None,
                              which=lambda name: None, run=fake_run({}), read=fake_read(mapping),
                              exists=lambda p: False, env_file="/nonexistent/megacook-env")
     assert facts["cpu"]["logical"] == 7
 
-    monkeypatch.setattr(resources.os, "sched_getaffinity",
-                        lambda *a, **k: (_ for _ in ()).throw(AttributeError("gone")))
+    monkeypatch.setattr(resources.os, "sched_getaffinity", gone, raising=False)
     monkeypatch.setattr(resources.os, "cpu_count", lambda: None)
     facts = resources.detect(env={}, system="Linux", machine="x86_64", logical=None,
                              which=lambda name: None, run=fake_run({}), read=fake_read(mapping),

@@ -143,9 +143,9 @@ megacook stats
 
 ## megacook health
 
-`megacook health` checks the local router, the autoscaler and the quota state,
-and prints three status lines. It takes no arguments, only reads local state,
-and is safe to run at any time.
+`megacook health` checks the quota state, the local router and the autoscaler,
+and prints one JSON report with a section per check plus an overall `ok`, exiting
+non-zero when a check fails. It takes no arguments and only reads local state.
 
 ```bash
 megacook health
@@ -154,9 +154,9 @@ megacook health
 ## megacook restore
 
 `megacook restore` restores the quota database and config from a backup
-snapshot. Choose the snapshot with `--from <dir>` or `--latest` for the newest
-one. `--i-am-owner` is required — it confirms the owner is restoring
-interactively, and the command refuses without it.
+snapshot. Choose the snapshot with `--from <dir>`; with `--latest` or no
+snapshot it takes the newest valid backup. `--i-am-owner` is required and
+must be run from an interactive terminal — the command refuses otherwise.
 
 ```bash
 megacook restore --latest --i-am-owner
@@ -164,9 +164,10 @@ megacook restore --latest --i-am-owner
 
 ## megacook record-crash
 
-`megacook record-crash --unit <unit>` appends the last crash reason of a
-systemd unit to the persistent log, so the reason survives after the journal
-rotates. `--unit` is required.
+`megacook record-crash --unit <unit>` appends a crash record for a systemd unit
+to the persistent crash log: the `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS`
+from the service environment plus the last 30 journal lines for the unit, so
+the detail survives after the journal rotates. `--unit` is required.
 
 ```bash
 megacook record-crash --unit megacook-router.service

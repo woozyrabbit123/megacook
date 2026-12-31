@@ -107,3 +107,36 @@ given, artifact text is read from stdin.
 ```bash
 megacook secgate --kind merge --file artifact.txt
 ```
+
+## megacook enable-provider
+
+`megacook enable-provider <provider>` clears a hard-disable on a provider after
+the owner has checked the account. A disabled provider is skipped by the router
+until it is re-enabled this way; the provider name is the only argument.
+
+```bash
+megacook enable-provider deepseek
+```
+
+## megacook alert
+
+`megacook alert` raises or clears a deduplicated local alert for a systemd
+unit. `--unit` is required, `--reason` defaults to `failed`, and `--clear`
+removes the alert instead of raising it. While an alert for a unit is open,
+further raises for that unit are suppressed until it is cleared.
+
+```bash
+megacook alert --unit my.service --reason "disk full"
+megacook alert --unit my.service --clear
+```
+
+## megacook stats
+
+`megacook stats` shows the current model ranking, the quota state and the last
+autoscaler decision in one view. Related commands: `megacook rank --json`
+(measured model rankings), `megacook usage --json` (token usage per model) and
+`megacook health` (local router, autoscaler and quota health).
+
+```bash
+megacook stats
+```

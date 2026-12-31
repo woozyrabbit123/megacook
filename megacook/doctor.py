@@ -375,9 +375,11 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
         status = "ok"
     else:
         if gpu.get("available"):
-            reason = f"GPU present but fits no local model tier ({local['note']}); no free key yet - megacook starts and queues"
+            reason = (f"GPU present but fits no local model tier ({local['note']}); no free key yet - "
+                      "megacook starts, but requests are refused until a free key or local model exists")
         else:
-            reason = "no free key yet — megacook starts and queues"
+            reason = ("no free key yet — megacook starts, but requests are refused "
+                      "until a free key or local model exists")
         verdict = "WARN"
         status = "warn"
 

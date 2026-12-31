@@ -464,7 +464,7 @@ def test_zero_cost_warn_when_no_free_key(tmp_path):
     assert z["ok"] is True  # verdict itself is not a FAIL
     assert z["requires_paid"] is False
     assert "no free key yet" in z["reason"]
-    assert "megacook starts and queues" in z["reason"]
+    assert "megacook starts, but requests are refused" in z["reason"]
     row = _rows(report, "zero_cost.mode")[0]
     assert row["status"] == "warn"
     # the shipped default template is still £0-valid even with no keys configured

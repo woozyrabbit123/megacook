@@ -162,7 +162,7 @@ def test_check_manifest_missing_empty_corrupt_and_valid(tmp_path):
         _check_manifest(snap)
 
 
-def test_is_good_snapshot_rejects_bad_shapes_and_corruption(tmp_path):
+def test_is_good_snapshot_rejects_bad_shapes_and_corruption(tmp_path, monkeypatch):
     root = tmp_path / "snaps"
     root.mkdir()
     good = make_snap(root, "good")
@@ -188,13 +188,9 @@ def test_is_good_snapshot_rejects_bad_shapes_and_corruption(tmp_path):
     assert _is_good_snapshot(corrupt) is False
 
     bad_integrity = make_snap(root, "bad-integrity")
-    monkeypatch_conn = FakeConn(("not ok",))
-    real_connect = sqlite3.connect
-    sqlite3.connect = lambda *a, **k: monkeypatch_conn
-    try:
-        assert _is_good_snapshot(bad_integrity) is False
-    finally:
-        sqlite3.connect = real_connect
+    monkeypatch.setattr(backup_mod.sqlite3, "connect",
+                        lambda *a, **k: FakeConn(("not ok",)))
+    assert _is_good_snapshot(bad_integrity) is False
 
 
 def test_list_backups_missing_root_and_filters(tmp_path, cfg):

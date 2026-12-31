@@ -70,7 +70,22 @@ LOCAL_ONLY_PATTERNS = (
     MEDICAL_CONTEXT_PATTERN,
     r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
     r"disability living allowance|attendance allowance|personal independence payment|"
-    r"universal credit|housing benefit|patient record|nhs letter)\b",
+    r"universal credit|housing benefit|patient record|nhs letter|"
+    # Category, not just named schemes: other benefits/health paperwork.
+    r"work capability assessment|benefit claim|benefits claim|benefits decision|"
+    r"dwp letter|jobseeker'?s? allowance|medical report|medical evidence|"
+    r"sick pay|statutory sick pay)\b",
+    # Possessive personal health statements ("my health", "her medication",
+    # "his condition") stay local-only; bare "health check" (software) does not.
+    r"(?i)\b(?:my|his|her|their|our|your)\s+(?:[a-z'-]+\s+){0,2}"
+    r"(?:health|medical|mental health|illness|disability|condition|"
+    r"medication|meds|symptoms?|treatment|diagnosis|prescription|"
+    r"hospital|gp|doctor|surgery)\b",
+    # Legal matters: representation, proceedings and records.
+    r"(?i)\b(?:solicitor|barrister|tribunal|court\s+(?:date|hearing|order|"
+    r"summons|judg(?:e)?ment|bail)|legal aid|legal advice|small claims|"
+    r"criminal record|dbs check|police caution|restraining order|"
+    r"custody dispute|child arrangement)\b",
 )
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
 # A deployed config still lists them under security.private_patterns, so they are

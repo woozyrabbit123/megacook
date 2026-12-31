@@ -136,3 +136,42 @@ def test_plain_request_is_untouched(cfg, router, upstream):
     assert selected.startswith("groq/")
     sent = json.dumps(upstream.calls[-1]["body"])
     assert "[REDACTED]" not in sent
+
+
+def test_legal_wording_stays_local_only(cfg, router, upstream):
+    groq_only(cfg)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ,
+                         "messages": [{"role": "user", "content": "my solicitor says the tribunal is next month"}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+def test_generic_health_and_benefits_stay_local_only(cfg, router, upstream):
+    groq_only(cfg)
+    for text in ("my health has been bad all week", "my benefits claim was refused"):
+        with pytest.raises(RequestError) as e:
+            router.complete({"model": GROQ, "messages": [{"role": "user", "content": text}]})
+        assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+def test_software_health_check_is_not_private(cfg, router, upstream):
+    groq_only(cfg)
+    selected, _ = router.complete({"model": GROQ,
+                                   "messages": [{"role": "user", "content": "add a health check endpoint"}]})
+    assert selected.startswith("groq/")
+
+
+def test_classifier_failure_refuses_cleanly(cfg, router, upstream, monkeypatch):
+    groq_only(cfg)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("classifier exploded")
+
+    monkeypatch.setattr(router_mod, "classify_trust", boom)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ, "messages": [{"role": "user", "content": "hi"}]})
+    assert e.value.status == 500
+    assert e.value.code == "masker_failed"
+    assert upstream.calls == []

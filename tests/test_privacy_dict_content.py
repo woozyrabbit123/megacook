@@ -109,6 +109,24 @@ def test_structured_redaction_preserves_key_order(cfg):
     assert args["z_first"] == "email [REDACTED]"
 
 
+def test_structured_redaction_preserves_non_json_key_types(cfg):
+    payload = {1: f"email {EMAIL}", "nested": (f"email {EMAIL}",)}
+    body = _dict_args_body(payload)
+    out = redact_messages(body["messages"], [], privacy.DEFAULT_PRIVATE_PATTERNS)
+    args = out[1]["tool_calls"][0]["function"]["arguments"]
+    assert 1 in args and args[1] == "email [REDACTED]"
+    assert isinstance(args["nested"], tuple)
+
+
+def test_private_tool_call_name_is_redacted(cfg):
+    cfg["security"]["redact_denylist"] = [DENY]
+    body = _dict_args_body({"body": "plain"})
+    body["messages"][1]["tool_calls"][0]["function"]["name"] = DENY
+    assert content_private(body, cfg) is True
+    out = redact_messages(body["messages"], [DENY], None)
+    assert out[1]["tool_calls"][0]["function"]["name"] == "[REDACTED]"
+
+
 def test_public_dict_content_stays_public_and_unchanged(cfg):
     content = {"text": "what is the weather in Leeds today?"}
     body = _content_body(content)

@@ -103,7 +103,9 @@ def message_texts(messages) -> list[str]:
                             if text:
                                 texts.append(text)
                 else:
-                    texts.append(_outbound_value_text(value))
+                    text = _outbound_value_text(value)
+                    if text:
+                        texts.append(text)
             elif key == "tool_calls":
                 if isinstance(value, list):
                     for call in value:
@@ -111,7 +113,9 @@ def message_texts(messages) -> list[str]:
                         if text:
                             texts.append(text)
                 else:
-                    texts.append(_outbound_value_text(value))
+                    text = _outbound_value_text(value)
+                    if text:
+                        texts.append(text)
             elif key == "function_call":
                 if isinstance(value, dict):
                     texts.extend(_function_call_texts(value))
@@ -454,8 +458,11 @@ def _redact_structured(value, clean):
     cleaned text no longer parses.
     """
     try:
-        raw = json.dumps(value, ensure_ascii=False)
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        round_tripped = json.loads(raw)
     except (TypeError, ValueError):
+        return _redact_walk(value, clean)
+    if round_tripped != value:
         return _redact_walk(value, clean)
     cleaned = clean(raw)
     try:
@@ -506,7 +513,7 @@ def redact_messages(messages, terms, patterns=None):
                     if isinstance(fn, dict):
                         f = dict(fn)
                         for key, value in fn.items():
-                            if key == "name" or value is None:
+                            if value is None:
                                 continue
                             if key == "arguments":
                                 if isinstance(value, str):
@@ -539,7 +546,7 @@ def redact_messages(messages, terms, patterns=None):
         if isinstance(fn, dict):
             f = dict(fn)
             for key, value in fn.items():
-                if key == "name" or value is None:
+                if value is None:
                     continue
                 if key == "arguments":
                     if isinstance(value, str):

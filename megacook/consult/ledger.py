@@ -16,14 +16,19 @@ only agreement, or was never verified, is not a hit -- it is a consult and nothi
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX: process-local fallback only
+    fcntl = None
 
 from . import ledger_path
 from .errors import UsageError
@@ -112,9 +117,21 @@ def validate_row(row: dict) -> dict:
     return clean
 
 
+_fallback_lock = threading.Lock()
+
+
 def _lock(target: Path) -> int:
-    """Exclusive flock on the ledger's directory; leaves no sidecar file behind."""
+    """Exclusive lock serialising ledger writers; leaves no sidecar file behind.
+
+    POSIX: ``flock(LOCK_EX)`` on the ledger's directory inode -- an flock belongs to
+    the open file description, so separate ``os.open`` calls (threads or processes)
+    do block each other, and replacing the ledger file does not invalidate the lock.
+    Non-POSIX fallback: a process-local ``threading.Lock`` (single-process only).
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        _fallback_lock.acquire()
+        return -1
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fd = os.open(target.parent, flags)
     try:
@@ -126,6 +143,9 @@ def _lock(target: Path) -> int:
 
 
 def _unlock(fd: int) -> None:
+    if fd < 0:  # pragma: no cover - non-POSIX
+        _fallback_lock.release()
+        return
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:

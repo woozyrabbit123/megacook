@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -135,12 +136,32 @@ def _is_good_snapshot(path: Path) -> bool:
         return False
 
 
+_SNAPSHOT_NAME = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
+
+
+def _snapshot_sort_key(path: Path):
+    """Chronological order: directory mtime, then numeric stamp and suffix.
+
+    A plain stamp is the oldest name for its second (suffix -1), and parsing
+    the suffix numerically keeps -1000 after -999 instead of before it.
+    """
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    match = _SNAPSHOT_NAME.match(path.name)
+    if not match:
+        return (mtime, path.name, -1)
+    suffix = int(match.group(2)) if match.group(2) is not None else -1
+    return (mtime, match.group(1), suffix)
+
+
 def list_backups(cfg) -> list[Path]:
     root = backup_dir(cfg)
     if not root.exists():
         return []
     snaps = [p for p in root.iterdir() if _is_good_snapshot(p)]
-    return sorted(snaps, key=lambda p: p.name)
+    return sorted(snaps, key=_snapshot_sort_key)
 
 
 def _chmod_file(path: Path) -> None:
@@ -168,15 +189,30 @@ def _stamp(clock) -> str:
     return datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def prune(cfg) -> None:
-    keep = cfg["backup"]["keep"]
+def prune(cfg, protect=None) -> None:
+    keep = max(cfg["backup"]["keep"], 1)
     snaps = list_backups(cfg)
     if len(snaps) <= 1:
         return
-    for old in snaps[:-max(keep, 1)]:
+    protected = Path(protect) if protect is not None else None
+    for old in snaps[:-keep]:
+        if protected is not None and old == protected:
+            continue
         if len(list_backups(cfg)) <= 1:
             break
         shutil.rmtree(old)
+
+
+def _same_stamp_suffixes(root: Path, stamp: str) -> list[int]:
+    prefix = f"{stamp}-"
+    suffixes = []
+    for entry in root.iterdir():
+        if not entry.name.startswith(prefix):
+            continue
+        tail = entry.name[len(prefix):]
+        if tail.isdigit():
+            suffixes.append(int(tail))
+    return suffixes
 
 
 def backup(cfg, config_file=None, clock=time.time) -> Path:
@@ -188,11 +224,18 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(root, 0o700)
     stamp = _stamp(clock)
-    snap = root / stamp
-    try:
-        snap.mkdir(mode=0o700)
-    except FileExistsError:
-        suffix = int(clock() * 1000) % 1000
+    snap = None
+    plain = root / stamp
+    suffixes = _same_stamp_suffixes(root, stamp)
+    if not plain.exists() and not suffixes:
+        try:
+            plain.mkdir(mode=0o700)
+            snap = plain
+        except FileExistsError:
+            pass
+    if snap is None:
+        seed = int(clock() * 1000) % 1000
+        suffix = max([seed] + [s + 1 for s in suffixes])
         while True:
             snap = root / f"{stamp}-{suffix:03d}"
             try:
@@ -218,7 +261,9 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
         shutil.copy2(src_cfg, dest_cfg, follow_symlinks=False)
         _chmod_file(dest_cfg)
     _write_manifest(snap)
-    prune(cfg)
+    prune(cfg, protect=snap)
+    if not snap.is_dir():
+        raise BackupError(f"backup snapshot {snap} disappeared during prune")
     return snap
 
 

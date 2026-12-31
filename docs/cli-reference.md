@@ -14,6 +14,17 @@ A valid config prints `configuration OK` and exits 0; a config file that is not
 owned by root is refused with exit code 2. If `heartbeat.takeover_command` is
 set, the split-brain warning is printed as well.
 
+## megacook doctor
+
+`megacook doctor` diagnoses the local setup: the environment, which API keys
+are present or absent (the values themselves are never printed), the configured
+providers and the GPU. `--json` prints the report as redacted JSON, and the
+command exits non-zero when a check fails.
+
+```bash
+megacook doctor --json
+```
+
 ## megacook autoscaler
 
 `megacook autoscaler` runs the worker autoscaler loop. Each cycle reads the job
@@ -42,3 +53,17 @@ concurrency for this run, `--queue PATH` uses another queue file, and
 backs the whole pool off when the free tier rate-limits, and checkpoints each
 job so a killed worker resumes its `opencode run --session` conversation
 instead of starting over.
+
+## megacook opencode submit, status and requeue
+
+`megacook opencode submit <prompt>` appends a job to the opencode queue and
+takes the optional flags `--id`, `--model`, `--workdir` and `--out`.
+`megacook opencode status` shows the state of the worker pool, and
+`megacook opencode requeue <job_id>` moves a parked (dead-letter) job from
+`megacook opencode status` back onto the queue.
+
+```bash
+megacook opencode submit "run the tests" --workdir /tmp/wt
+megacook opencode status
+megacook opencode requeue w-example
+```

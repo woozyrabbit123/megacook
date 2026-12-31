@@ -70,13 +70,17 @@ CREDENTIAL_PATTERNS = (
 # ("tribunal award dataset"); a personal sentence ("my health has been bad")
 # does not follow this shape and stays local-only.
 TECHNICAL_FOLLOWER = (
+    # Deliberately NOT here: status, test(s), request(s), response(s). "my health
+    # status got worse", "my health test results", "my medical tests" are
+    # personal disclosures and must stay local-only; a service phrase is already
+    # covered by endpoint/check/probe/monitor/metric.
     r"(?!\s*(?:[a-z'-]+\s+){0,1}(?:check|checks|endpoint|endpoints|probe|"
-    r"monitor|status|metric|metrics|api|field|fields|column|columns|schema|"
-    r"object|objects|model|models|class|dataset|datasets|test|tests|example|"
+    r"monitor|metric|metrics|api|field|fields|column|columns|schema|"
+    r"object|objects|model|models|class|dataset|datasets|example|"
     r"examples|fixture|mock|parser|validator|variable|statement|flag|lookup|"
     r"table|query|index|handler|config|json|yaml|csv|calculator|code|script|"
     r"scripts|repo|commit|commits|branch|patch|patches|diff|diffs|build|"
-    r"builds|request|requests|response|responses|errors?|exceptions?|bugs?|"
+    r"builds|errors?|exceptions?|bugs?|"
     r"regressions?|tokens?|regex|regexes)\b)"
 )
 # Signals that keep a request on security.private_providers even after masking.

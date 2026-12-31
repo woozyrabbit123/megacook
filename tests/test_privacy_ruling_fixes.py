@@ -316,3 +316,21 @@ def test_private_provider_failure_never_falls_through_to_public(cfg, router, ups
                          "messages": [{"role": "user", "content": "my health has been bad"}]})
     assert upstream.calls
     assert {call["provider"] for call in upstream.calls} == {"groq"}
+
+
+@pytest.mark.parametrize("text", [
+    "my health status has got worse since the tablets changed",
+    "my health test results arrived this morning",
+    "my medical tests came back clear",
+    "my condition status is worse",
+    "my health request was refused",
+    "my treatment response was good",
+])
+def test_personal_status_and_test_phrasing_stays_local_only(cfg, router, upstream, text):
+    # Regression guard: status / test(s) / request(s) / response(s) are personal
+    # here, so they are deliberately not in TECHNICAL_FOLLOWER.
+    groq_only(cfg)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ, "messages": [{"role": "user", "content": text}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []

@@ -264,7 +264,7 @@ def test_run_gates_all_pass_stages_gated_and_caps_patch(repo, tmp_path):
     gitleaks = write_exec(tmp_path / "gitleaks", f"#!/bin/sh\necho \"$@\" > {gitleaks_log}\nexit 0\n")
     cfg = make_cfg(repo, tmp_path, gates=("tests", "gitleaks", "secgate"),
                    gitleaks_bin=gitleaks, secgate_cmd=(secgate, "{patch}"),
-                   max_artifact_chars=20)
+                   max_artifact_chars=10000)
 
     assert run_gates(job, store, cfg) is True
 
@@ -274,12 +274,48 @@ def test_run_gates_all_pass_stages_gated_and_caps_patch(repo, tmp_path):
     assert job["gates"]["secgate"]["ok"] is True
     assert job["gates"]["secgate"]["verdict"] == "pass"
     patch = store.jobs_dir / f"{job['id']}.diff"
-    assert len(patch.read_text(encoding="utf-8")) == 20  # capped at max_artifact_chars
+    full = subprocess.check_output(["git", "-C", str(repo), "diff", "--cached"], text=True)
+    assert patch.read_text(encoding="utf-8") == full
+    assert len(full) > 20
     assert str(patch) in secgate_log.read_text()
     assert f"--source {repo}" in gitleaks_log.read_text()
     assert [e["kind"] for e in job["events"]][-1] == "gated"
     assert job["events"][-1]["gates"] == {"tests": True, "gitleaks": True, "secgate": True}
     assert store.require(job["id"])["stage"] == "gated"
+
+
+def test_run_gates_oversized_diff_parks_instead_of_truncating(repo, tmp_path):
+    (repo / "calc.py").write_text("x" * 100, encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="built")
+    ran = repo / "secgate.ran"
+    secgate = write_exec(tmp_path / "secgate", f"#!/bin/sh\ntouch {ran}\nexit 0\n")
+    cfg = make_cfg(repo, tmp_path, gates=("secgate",),
+                   secgate_cmd=(secgate, "{patch}"), max_artifact_chars=20)
+
+    assert run_gates(job, store, cfg) is False
+
+    patch = store.jobs_dir / f"{job['id']}.diff"
+    assert not patch.exists()
+    assert not ran.exists()
+    assert job["stage"] == "built" and job["status"] == "parked"
+    assert "secgate:oversize" in job["parked_reason"]
+    row = job["gates"]["secgate"]
+    assert row["ok"] is False and row["verdict"] == "oversize"
+    assert "over the 20-char security-gate limit" in row["error"]
+
+
+def test_run_gates_diff_exactly_at_limit_is_scanned(repo, tmp_path):
+    (repo / "calc.py").write_text("y" * 100, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    full = subprocess.check_output(["git", "-C", str(repo), "diff", "--cached"], text=True)
+    store, job = prep_job(tmp_path, repo, stage="built")
+    secgate = write_exec(tmp_path / "secgate", "#!/bin/sh\nexit 0\n")
+    cfg = make_cfg(repo, tmp_path, gates=("secgate",),
+                   secgate_cmd=(secgate, "{patch}"), max_artifact_chars=len(full))
+
+    assert run_gates(job, store, cfg) is True
+    patch = store.jobs_dir / f"{job['id']}.diff"
+    assert patch.read_text(encoding="utf-8") == full
 
 
 @pytest.mark.parametrize("code,verdict,ok", [(10, "warn", True), (20, "block", False),

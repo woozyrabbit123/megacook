@@ -11,7 +11,7 @@ import threading
 import pytest
 
 from megacook.consult import seats
-from megacook.consult.errors import TransportError
+from megacook.consult.errors import PolicyRefusal, TransportError
 from megacook.consult.ratelimit import RateLimiter
 from megacook.consult.seats import Seat, _RunLock
 
@@ -91,3 +91,109 @@ def test_run_consult_checks_limits_only_after_acquiring_run_lock(tmp_path):
                 consult_id="lockorder", home=tmp_path, driver=Driver(), limiter=spy)
 
     assert spy.checks == []
+
+
+class _Tab:
+    def navigate(self, url, timeout=None):
+        pass
+
+    def close(self):
+        pass
+
+
+def _write_limits(tmp_path, surfaces):
+    (tmp_path / "limits.json").write_text(
+        json.dumps({"surfaces": surfaces}), encoding="utf-8")
+
+
+def test_run_consult_refusal_records_nothing(tmp_path):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+    lim.record("perplexity", now=1000.0)
+    lim.record("grok", now=1000.0)
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            raise AssertionError("no tab should be opened on a rate refusal")
+
+    with pytest.raises(PolicyRefusal, match="refused by per-chatbot rate limits"):
+        seats.run_consult(
+            question="q",
+            seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+            consult_id="refuse-nothing", home=tmp_path, driver=Driver(), limiter=lim)
+
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("grok", now=1000.0)["hour"] == 1
+    assert not (tmp_path / "runs").exists()
+
+
+def test_run_consult_failed_tab_does_not_consume_quota(tmp_path, monkeypatch):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            if surface == "grok":
+                raise TransportError("grok: no tab")
+            return _Tab()
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read",
+                        lambda *a, **k: {"status": "answered", "text": "ok",
+                                         "delivered": True})
+    monkeypatch.setattr(seats.screens, "save_png",
+                        lambda tab, path: str(path))
+
+    out = seats.run_consult(
+        question="q",
+        seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+        consult_id="quota-fail", home=tmp_path, driver=Driver(), limiter=lim,
+        ledger_path=tmp_path / "ledger.jsonl")
+
+    by_surface = {r["surface"]: r for r in out["results"]}
+    assert by_surface["perplexity"]["status"] == "answered"
+    assert by_surface["grok"]["status"] == "error"
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("grok", now=1000.0)["hour"] == 0
+
+
+def test_run_consult_reserve_refusal_skips_send(tmp_path, monkeypatch):
+    class RefusingLimiter:
+        def check(self, surface, now=None):
+            return True, "ok", 0.0
+
+        def reserve(self, surface, now=None):
+            return False, "blocked on " + surface, 30.0, None
+
+    delivered = []
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            return _Tab()
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read",
+                        lambda *a, **k: delivered.append(a) or {
+                            "status": "answered", "text": "x", "delivered": True})
+
+    with pytest.raises(TransportError, match="no seat delivered"):
+        seats.run_consult(
+            question="q",
+            seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+            consult_id="reserve-refuse", home=tmp_path, driver=Driver(),
+            limiter=RefusingLimiter(), ledger_path=tmp_path / "ledger.jsonl")
+
+    assert delivered == []

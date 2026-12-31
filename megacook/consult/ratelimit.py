@@ -202,7 +202,11 @@ class RateLimiter:
         return True, reason, wait, now
 
     def record(self, surface: str, now: float | None = None) -> float:
-        """Record one send on ``surface``.  Returns the timestamp recorded."""
+        """Record one send on ``surface``.  Returns the timestamp recorded.
+
+        Unconditional (no limit check).  Callers that are about to send must
+        use :meth:`reserve` so the check and record cannot race.
+        """
         now = self.clock() if now is None else float(now)
         surface = resolve_surface(surface)
         with self._locked():

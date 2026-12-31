@@ -263,12 +263,12 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
 
     drv = driver or CDPDriver()
     drv.health()
-
     # Hold the run lock before touching run_dir: a second concurrent consult
     # must be refused before it can overwrite an in-flight run's files.
     with _RunLock(home_path):
-        # Check and reserve seats under the run lock so two concurrent
-        # consults cannot both plan the same sends as allowed.
+        # Check seats under the run lock so two concurrent consults cannot
+        # both plan the same sends as allowed.  This pass is read-only: a
+        # refusal records nothing.
         candidates: list[dict] = []
         for entry in plan:
             surface = entry["seat"].surface
@@ -283,23 +283,6 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             raise PolicyRefusal(
                 f"refused by per-chatbot rate limits, nothing was sent: "
                 f"only {len(candidates)} of {len(plan)} seats allowed ({detail})")
-
-        allowed_plan = []
-        sent_times: dict[str, float] = {}
-        for entry in candidates:
-            surface = entry["seat"].surface
-            ok, reason, wait, sent_at = limiter.reserve(surface)
-            rate_checks[surface] = {"allowed": ok, "reason": reason,
-                                    "retry_after_seconds": round(wait, 1)}
-            if ok and sent_at is not None:
-                sent_times[surface] = sent_at
-                allowed_plan.append(entry)
-        if len(allowed_plan) < 2:
-            detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
-                               for s, c in rate_checks.items() if not c["allowed"])
-            raise PolicyRefusal(
-                f"refused by per-chatbot rate limits, nothing was sent: "
-                f"only {len(allowed_plan)} of {len(plan)} seats allowed ({detail})")
 
         run_dir = home_path / "runs" / cid
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -320,7 +303,16 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             tab = None
             try:
                 tab = drv.ensure_tab(surface)
-                sent_at = sent_times[surface]
+                # Reserve atomically immediately before sending: a failed tab
+                # setup never consumes rate-limit quota, and two callers
+                # cannot both pass the check.
+                ok, reason, wait, sent_at = limiter.reserve(surface)
+                if not ok or sent_at is None:
+                    out = {"surface": surface, "role": seat.role,
+                           "status": "rate-limited", "text": "",
+                           "detail": reason,
+                           "retry_after_seconds": round(wait, 1)}
+                    return
                 out["sent_at"] = ledger.utc_now(sent_at)
                 answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
                                                  entry["end_marker"],
@@ -349,8 +341,8 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 with result_lock:
                     results[surface] = out
 
-        with ThreadPoolExecutor(max_workers=len(allowed_plan)) as pool:
-            list(pool.map(work, allowed_plan))
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            list(pool.map(work, candidates))
 
         # rate-limited seats never touched a browser
         for entry in plan:

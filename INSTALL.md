@@ -238,7 +238,7 @@ store or replay client completions.
 MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml health
 MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml backup
 MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml verify
-sudo MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config "$HOME/.config/megacook/config.toml" restore --latest --i-am-owner
+sudo env MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config "$HOME/.config/megacook/config.toml" restore --latest --i-am-owner
 ```
 
 These use the default user layout, whose config is not root-owned and therefore needs

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import signal
+import tempfile
 import threading
 import time
 import urllib.error
@@ -140,6 +141,9 @@ class Heartbeat:
         self.server_thread = None
         self.peer_url = self.h.get("peer_url", "")
         self._lock = threading.Lock()
+        # Serialises state snapshots and writes.  Never held across _lock, so
+        # callers that already hold _lock (_accept_peer) cannot deadlock.
+        self._save_lock = threading.Lock()
         if self.h.get("enabled"):
             secret = (self.env.get(self.h["secret_env"]) or "").strip()
             if not secret:
@@ -188,31 +192,47 @@ class Heartbeat:
             return
 
     def _save_state(self):
-        path = self._state_path()
-        payload = {
-            "seq": self.seq,
-            "peer_seq": self.last_peer_seq,
-            "peer_ts": self.last_peer_ts,
-            "takeover_disabled": self.takeover_disabled,
-            "peer_role_verified": self.peer_role_verified,
-            "takeover_done": self.takeover_done,
-            "peer_role": self.last_peer_status,
-        }
-        tmp = path.with_name(path.name + ".tmp")
-        data = (json.dumps(payload, sort_keys=True) + "\n").encode()
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        # Snapshot and replace under one lock so a slower saver can never
+        # overwrite a newer snapshot (which would regress seq / peer_seq).
+        with self._save_lock:
+            path = self._state_path()
+            payload = {
+                "seq": self.seq,
+                "peer_seq": self.last_peer_seq,
+                "peer_ts": self.last_peer_ts,
+                "takeover_disabled": self.takeover_disabled,
+                "peer_role_verified": self.peer_role_verified,
+                "takeover_done": self.takeover_done,
+                "peer_role": self.last_peer_status,
+            }
+            data = (json.dumps(payload, sort_keys=True) + "\n").encode()
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                try:
+                    os.write(fd, data)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                    fd = -1
+                os.replace(tmp, path)
+                os.chmod(path, 0o600)
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except BaseException:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def _probe_health(self):
         if self.health is not None:

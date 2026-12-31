@@ -41,6 +41,12 @@ FREE_IDS = {
     }),
     "cohere": frozenset({"command-a-03-2025", "command-r7b-12-2024", "north-mini-code-1.0"}),
     "zai": frozenset({"glm-4.7-flash", "glm-4.6v-flash"}),
+    # Anonymous extra lanes verified live 2026-12-31 (no credential). They are
+    # configured through [extra_providers] + [providers.<name>] and pinned here
+    # so a typo or a paid-looking id cannot slip into one of these lanes.
+    "ovh": frozenset({"Mistral-Small-3.2-24B-Instruct-2506"}),
+    "pollinations": frozenset({"openai", "openai-fast"}),
+    "kilo": frozenset({"kilo-auto/free"}),
     # OpenCode Go Plus is a flat subscription (no per-token billing on this endpoint).
     # Only ids verified against the Go catalogue are allowed; a paid Zen-only id is refused.
     "opencode-go": frozenset({
@@ -49,12 +55,14 @@ FREE_IDS = {
     }),
 }
 
-# Models verified to train on request data (OpenCode Go "contributor" models).
+# Models verified to train on request data (OpenCode Go "contributor" models
+# and Kilo's kilo-auto/free, which advertises mayTrainOnYourPrompts = true).
 # A model in this set MUST be declared training = true; no other model may claim it.
 # The router refuses any request to a training = true model unless it passes the
 # public, credential-free hard filter in privacy.training_data_ok.
 TRAINING_MODELS = {
     "opencode-go": frozenset({"beam-contributor", "iceman-contributor-free"}),
+    "kilo": frozenset({"kilo-auto/free"}),
 }
 
 EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -439,12 +447,30 @@ def validate(cfg: dict) -> dict:
             if base != allowed[name]:
                 raise ConfigError(f"{name}: base_url must be the verified endpoint {allowed[name]}")
             p["base_url"] = base
-            for k in ("api_key_env", "account_id_env"):
-                if k == "account_id_env" and name != "cloudflare":
-                    continue
-                v = p.get(k)
+            if "anonymous" in p and not isinstance(p["anonymous"], bool):
+                raise ConfigError(f"{name}.anonymous must be boolean")
+            anonymous = p.get("anonymous") is True
+            if anonymous:
+                # A keyless provider must not also name a key variable: that
+                # would be silently ignored while looking configured.
+                if "api_key_env" in p:
+                    raise ConfigError(f"{name}: anonymous provider must not set api_key_env")
+                p.pop("api_key_env", None)
+            else:
+                v = p.get("api_key_env")
                 if not isinstance(v, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", v):
-                    raise ConfigError(f"{name}.{k} must name one environment variable")
+                    raise ConfigError(f"{name}.api_key_env must name one environment variable")
+            if name == "cloudflare":
+                v = p.get("account_id_env")
+                if not isinstance(v, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", v):
+                    raise ConfigError(f"{name}.account_id_env must name one environment variable")
+            if "chat_path" in p:
+                # Most endpoints append /chat/completions to the base URL; a few
+                # publish the chat endpoint directly under another path.
+                cp = p["chat_path"]
+                if (not isinstance(cp, str) or not re.fullmatch(r"/[A-Za-z0-9._/-]+", cp)
+                        or ".." in cp or "//" in cp):
+                    raise ConfigError(f"{name}.chat_path must be a relative URL path starting with /")
             p.setdefault("reset_timezone", "UTC")
             p.setdefault("reset_time", "00:00")
             ZoneInfo(p["reset_timezone"])

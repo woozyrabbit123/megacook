@@ -9,9 +9,33 @@
 # https base URL in an optional [extra_providers] table, then configure it under
 # [providers.<name>] with the same base_url and an api_key_env. Extra providers cannot
 # reuse a built-in name, and every model still requires free = true.
+# A keyless (no-auth) lane may set anonymous = true instead of api_key_env; the
+# router lists and routes it without a key and sends no Authorization header.
+# chat_path overrides the default /chat/completions suffix (e.g. Pollinations
+# publishes its OpenAI-compatible chat endpoint directly at /openai).
 # Example:
 #   [extra_providers]
-#   zai = "https://api.z.ai/api/paas/v4"
+#   ovh = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+#   pollinations = "https://text.pollinations.ai"
+#   [providers.ovh]
+#   enabled = true
+#   anonymous = true
+#   base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+#   [[providers.ovh.models]]
+#   id = "Mistral-Small-3.2-24B-Instruct-2506"
+#   free = true
+#   rpm = 2
+#   daily = 200
+#   [providers.pollinations]
+#   enabled = true
+#   anonymous = true
+#   base_url = "https://text.pollinations.ai"
+#   chat_path = "/openai"
+#   [[providers.pollinations.models]]
+#   id = "openai"
+#   free = true
+#   rpm = 1
+#   daily = 30
 
 [server]
 host = "127.0.0.1"

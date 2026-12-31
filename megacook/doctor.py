@@ -104,7 +104,8 @@ def _inspect_providers(cfg: dict, base_env: dict, envfile: dict) -> tuple[list, 
                 if st["state"] == "present" and not _valid_account(st, base_env, envfile):
                     st["state"] = "invalid"
                     st["note"] = "unexpected characters"
-        key_present = bool(var_states) and all(st["state"] == "present" for st in var_states)
+        is_anonymous = p.get("anonymous") is True and not p.get("api_key_env")
+        key_present = is_anonymous or (bool(var_states) and all(st["state"] == "present" for st in var_states))
         raw_models = p.get("models")
         models = raw_models if isinstance(raw_models, list) else []
         models_enabled = [m for m in models if isinstance(m, dict) and m.get("enabled", True) is not False]
@@ -134,6 +135,8 @@ def _inspect_providers(cfg: dict, base_env: dict, envfile: dict) -> tuple[list, 
                       else "enabled but no api_key_env is configured")
         elif not usable:
             status, detail = "warn", "key present but no enabled free model is usable"
+        elif is_anonymous:
+            status, detail = "ok", f"routable (anonymous, {usable} enabled free model(s))"
         else:
             status, detail = "ok", f"routable ({usable} enabled free model(s))"
         provider_rows.append({

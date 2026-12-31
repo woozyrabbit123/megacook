@@ -66,6 +66,11 @@ class UpstreamError(Exception):
 # never retried or failed over on behalf of an explicitly requested model.
 RETRYABLE_STATUSES = frozenset({429, 503})
 
+# credentials() sentinel for a provider declared anonymous = true. It is a
+# truthy string so every "is this provider configured?" gate keeps working,
+# and it is never sent upstream: the request builder omits Authorization.
+ANONYMOUS_KEY = "anonymous"
+
 
 def retryable_error(error) -> bool:
     """True when an upstream failure is transient: HTTP 429 or 503."""
@@ -1045,16 +1050,18 @@ class Router:
             resp = None
             try:
                 req_headers = {
-                    "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream" if streaming else "application/json",
                     "User-Agent": self.user_agent(provider),
                 }
+                if not spec.get("anonymous") and key != ANONYMOUS_KEY:
+                    req_headers["Authorization"] = f"Bearer {key}"
                 if provider == "opencode-go":
                     # OpenCode monitors traffic for abuse: identify the client and keep one
                     # stable session id per conversation (a missing header is HTTP 400).
                     req_headers["x-opencode-session"] = opencode_session_id(work, session, task_id)
-                resp = self.transport(provider, base + "/chat/completions", payload, req_headers,
+                chat_path = spec.get("chat_path") or "/chat/completions"
+                resp = self.transport(provider, base + chat_path, payload, req_headers,
                                       self.cfg["server"]["timeout_seconds"])
                 status = getattr(resp, "status", 200)
                 if status != 200:
@@ -1440,13 +1447,17 @@ def model_not_found(error) -> bool:
 def credentials(cfg, provider, env=None):
     env = os.environ if env is None else env
     p = cfg["providers"][provider]
-    key = env.get(p["api_key_env"], "").strip()
     base = p["base_url"]
     if provider == "cloudflare":
         account = env.get(p["account_id_env"], "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]+", account):
             return "", base
         base = base.replace("{account_id}", account)
+    if p.get("anonymous") is True:
+        # No credential on this lane: return the sentinel so the provider is
+        # considered configured, and send no Authorization header upstream.
+        return ANONYMOUS_KEY, base
+    key = env.get(p["api_key_env"], "").strip()
     if not key or chr(13) in key or chr(10) in key:
         return "", base
     return key, base

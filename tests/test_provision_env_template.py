@@ -28,6 +28,7 @@ def _env_lines(text):
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
         name = stripped.split("=", 1)[0].strip()
+        assert name not in lines, f"duplicate env var {name} in env block"
         lines[name] = line
     return lines
 
@@ -36,12 +37,16 @@ def _template_lines():
     return _env_lines(provision.ENV_TEMPLATE)
 
 
-def _install_md_block_lines():
-    """Map env var name -> full line from the ```ini block in INSTALL.md."""
+def _install_md_raw_lines():
     text = INSTALL_MD.read_text(encoding="utf-8")
     match = re.search(r"```ini\n(.*?)```", text, re.S)
     assert match, "INSTALL.md has no ```ini env block"
-    return _env_lines(match.group(1))
+    return [line.strip() for line in match.group(1).splitlines()]
+
+
+def _install_md_block_lines():
+    """Map env var name -> full line from the ```ini block in INSTALL.md."""
+    return _env_lines("\n".join(_install_md_raw_lines()))
 
 
 def _expected_vars(cfg):
@@ -99,10 +104,30 @@ def test_parsed_env_template_yields_empty_values(tmp_path):
 
 
 def test_install_md_env_block_matches_env_template():
-    template_vars = set(_template_lines())
-    install_vars = set(_install_md_block_lines())
-    assert install_vars == template_vars, (
+    template_lines = _template_lines()
+    install_lines = _install_md_block_lines()
+    assert set(install_lines) == set(template_lines), (
         f"INSTALL.md env block drift: "
-        f"only in template={sorted(template_vars - install_vars)}, "
-        f"only in INSTALL.md={sorted(install_vars - template_vars)}"
+        f"only in template={sorted(set(template_lines) - set(install_lines))}, "
+        f"only in INSTALL.md={sorted(set(install_lines) - set(template_lines))}"
     )
+    for name, line in install_lines.items():
+        value = line.split("=", 1)[1].strip()
+        assert value == "", f"INSTALL.md {name} must be an empty placeholder"
+
+
+def test_install_md_disabled_providers_marked_ships_disabled():
+    cfg = _load_config()
+    raw_lines = _install_md_raw_lines()
+    for name, provider in cfg.get("providers", {}).items():
+        if provider.get("enabled", True):
+            continue
+        var = provider.get("api_key_env")
+        assert var, f"disabled provider {name} has no api_key_env"
+        idx = next((i for i, line in enumerate(raw_lines)
+                    if line.startswith(f"{var}=")), None)
+        assert idx is not None, f"INSTALL.md block missing {var} ({name})"
+        assert idx > 0 and raw_lines[idx - 1] == "# ships disabled", (
+            f"INSTALL.md should mark {var} ({name}) with a "
+            "'# ships disabled' comment line above it"
+        )

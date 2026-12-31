@@ -801,9 +801,7 @@ class Router:
             self.store.record_task_request(task_id, req_hash)
 
         work = dict(body)
-        trust = classify_trust(work, headers, self.cfg)
         agent = agent_identity(work, headers)
-        self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
         retry_enabled = self._retry_policy()[0]
         primary = 0
         if requested == "auto":
@@ -820,14 +818,24 @@ class Router:
             raise RequestError(403, "no free model is allowed for this task class", "task_class_refused")
         try:
             terms = load_denylist(self.cfg)
+            denylist_unreadable = False
         except (FileNotFoundError, OSError):
             terms = []
-            trust = "private"
+            denylist_unreadable = True
         from .privacy import effective_private_patterns
         patterns = effective_private_patterns((self.cfg.get("security") or {}).get("private_patterns"))
         work["messages"] = redact_messages(work["messages"], terms, patterns)
         if work.get("tools"):
             work["tools"] = redact_tools(work["tools"], terms, patterns)
+        # Mask before classification: the provider only ever receives the masked
+        # payload, so classify what would actually be sent. Explicit private tags
+        # and private markers are not redacted and keep a request private; any
+        # private pattern that survived masking keeps it private too, and a
+        # denylist that could not be read fails closed.
+        trust = classify_trust(work, headers, self.cfg)
+        if denylist_unreadable:
+            trust = "private"
+        self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
         allowed_private = None
         if trust == "private":
             allowed_private = set(self.cfg.get("security", {}).get("private_providers") or [])

@@ -125,18 +125,23 @@ def test_phone_pattern_is_part_of_default_patterns():
 
 @pytest.mark.parametrize("phone", ["555-123-4567", "+61 412 345 678", "(02) 1234 5678",
                                   "+49 30 12345678"])
-def test_router_refuses_non_uk_phone_without_private_provider(cfg, router, upstream, phone):
+def test_router_redacts_non_uk_phone_before_classifying(cfg, router, upstream, phone):
+    # Mask before classification: the phone is redacted in the payload that is
+    # sent, so the request is no longer private and routes to a free provider;
+    # the raw number never leaves the router.
     for name, provider in cfg["providers"].items():
         provider["enabled"] = name == "groq"
     cfg["security"]["private_providers"] = []
     cfg["security"]["redact_denylist"] = []
-    with pytest.raises(RequestError) as e:
-        router.complete({
-            "model": "groq/openai/gpt-oss-20b",
-            "messages": [{"role": "user", "content": f"call {phone} now"}],
-        })
-    assert e.value.code == "private_provider_required"
-    assert upstream.calls == []
+    selected, _ = router.complete({
+        "model": "groq/openai/gpt-oss-20b",
+        "messages": [{"role": "user", "content": f"call {phone} now"}],
+    })
+    assert selected.startswith("groq/")
+    assert len(upstream.calls) == 1
+    sent = upstream.calls[0]["body"]["messages"][0]["content"]
+    assert phone not in sent
+    assert sent == "call [REDACTED] now"
 
 
 def test_router_routes_prompt_with_false_positive_digit_runs(cfg, router, upstream):

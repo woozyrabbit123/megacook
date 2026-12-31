@@ -65,16 +65,17 @@ def test_missing_kill_switch_directory_can_be_overridden_for_dev(tmp_path, monke
         os.chmod(path, 0o644)
 
 
-def test_generic_private_pattern_refuses_outside_provider(cfg, router, upstream):
+def test_generic_phone_pattern_redacted_before_classification(cfg, router, upstream):
     cfg["providers"]["groq"]["enabled"] = True
     for name, provider in cfg["providers"].items():
         provider["enabled"] = name == "groq"
     cfg["security"]["private_patterns"] = []
     cfg["security"]["redact_denylist"] = []
-    with pytest.raises(RequestError) as exc:
-        router.complete({"model": GROQ, "messages": [{"role": "user", "content": "ring 07700900000"}]})
-    assert exc.value.code == "private_provider_required"
-    assert upstream.calls == []
+    selected, _ = router.complete({"model": GROQ, "messages": [{"role": "user", "content": "ring 07700900000"}]})
+    assert selected.startswith("groq/")
+    sent = upstream.calls[-1]["body"]["messages"][0]["content"]
+    assert "07700900000" not in sent
+    assert sent == "ring [REDACTED]"
 
 
 def test_unknown_trust_tag_is_private(cfg):

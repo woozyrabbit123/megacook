@@ -126,12 +126,15 @@ def test_private_request_refused_without_allowlist(cfg, router, upstream):
     assert upstream.calls == []
 
 
-def test_denylist_marks_request_private(cfg, router, upstream):
+def test_denylist_terms_are_masked_before_classification(cfg, router, upstream):
     cfg["security"]["redact_denylist"] = ["PRIVATE_MARKER_ZZ"]
     cfg["security"]["private_providers"] = ["groq"]
-    selected, _ = router.complete(request(content="contains PRIVATE_MARKER_ZZ"))
-    assert selected.startswith("groq/")
-    assert classify_trust(request(content="contains PRIVATE_MARKER_ZZ"), None, cfg) == "private"
+    raw = request(content="contains PRIVATE_MARKER_ZZ")
+    assert classify_trust(raw, None, cfg) == "private"
+    router.complete(raw)
+    sent = upstream.calls[-1]["body"]["messages"][0]["content"]
+    assert "PRIVATE_MARKER_ZZ" not in sent
+    assert "[REDACTED]" in sent
 
 
 def test_kill_switch_refuses_model_calls_and_sends(cfg, router, upstream, tmp_path):
@@ -484,15 +487,25 @@ def test_kill_switch_blocks_send_tool_path(cfg, router, upstream, tmp_path):
     assert upstream.calls == []
 
 
-def test_default_private_patterns_fail_closed(cfg, router, upstream):
+def test_default_private_patterns_are_masked_before_classification(cfg, router, upstream):
+    # Mask before classification: the email and the benefits wording are
+    # redacted in the payload that is sent, so the request is no longer private
+    # and routes to a free provider with no raw personal text in it.
+    router.complete(request(content="contact desk@example.invalid about universal credit"))
+    sent = upstream.calls[-1]["body"]["messages"][0]["content"]
+    assert "desk@example.invalid" not in sent
+    assert "universal credit" not in sent.lower()
+    assert "[REDACTED]" in sent
+
+
+def test_private_markers_fail_closed(cfg, router, upstream):
+    # A private marker is not maskable, so it still forces the private path and
+    # is refused when no allowlisted private provider is configured.
+    cfg["security"]["private_markers"] = ["PROJECT TITAN"]
     with pytest.raises(RequestError) as e:
-        router.complete(request(content="contact desk@example.invalid about universal credit"))
+        router.complete(request(content="notes on PROJECT TITAN"))
     assert e.value.code == "private_provider_required"
     assert upstream.calls == []
-
-    cfg["security"]["private_providers"] = ["groq"]
-    selected, _ = router.complete(request(content="SW1A 1AA appointment"))
-    assert selected.startswith("groq/")
 
 
 def test_sendguard_rejects_header_injection_and_requires_task_key(tmp_path):

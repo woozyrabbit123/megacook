@@ -26,26 +26,40 @@ enforced by the router.
   refusing external model calls. `security.send_tool_strict` (default off) also refuses a
   request whose tool definitions include a send tool.
 - **No-personal-context gate.** Cohere, Z.ai and OpenCode Go have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
-- **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
-  `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
-  `private_markers`) is sent only to `security.private_providers`. If that list is empty
-  or none of those providers can serve the request, the router refuses. It does not fall
-  back to a provider outside the list.
+- **Private request routing.** The router masks the outbound payload first (denylist
+  terms and `security.private_patterns` are replaced with `[REDACTED]`) and then
+  classifies **what will actually be sent**. A request tagged private
+  (`X-Megacook-Trust: private`, `X-Megacook-Private`, metadata), carrying a
+  `private_markers` hit, still matching a private pattern after masking, or whose
+  denylist could not be read, is sent only to `security.private_providers`. If that
+  list is empty or none of those providers can serve the request, the router refuses.
+  It does not fall back to a provider outside the list. A raw pattern hit that the
+  masking removed no longer makes the request private: the provider only ever receives
+  the masked text, so a single email in old history no longer refuses every later
+  request that carries it.
 - **Private-pattern denylist.** The default `security.private_patterns` list matches UK
   National Insurance number shapes, UK postcodes, phone numbers (UK national `0…` /
   `+44`, US `555-123-4567` / `(555) 123-4567` / `+1 555 123 4567`, Australian
   `(02) 1234 5678` / `+61 412 345 678`, and other E.164 `+49 …` forms), email
   addresses, and generic health and benefits terms. It contains no
-  personal data. A hit on an untagged request marks that request private: it goes only
-  to `security.private_providers`, or it is refused. Integrations must tag
-  memory-derived context as private. Known accepted overlap: an 11-digit identifier
-  beginning with `01` (for example an order id `01234567890`) has the same shape as a
-  UK national `01xxx` number (for example `01234 567890`), so it matches and is
-  classified private/redacted. The shapes cannot be distinguished without rejecting
-  real UK numbers; callers that need such IDs to remain public must not rely on the
-  pattern.
-- **Optional redaction.** Denylist terms and private patterns are replaced with
-  `[REDACTED]` in outbound prompts. Do not put real personal data in the repository.
+  personal data. A hit is replaced with `[REDACTED]` in the outbound payload before
+  classification (see above): when no allowlisted provider is needed the masked
+  request can use any free model. Integrations must tag memory-derived context as
+  private. Known accepted overlap: an 11-digit identifier beginning with `01` (for
+  example an order id `01234567890`) has the same shape as a UK national `01xxx`
+  number (for example `01234 567890`), so it matches and is redacted. The shapes
+  cannot be distinguished without rejecting real UK numbers; callers that need such
+  IDs to remain public must not rely on the pattern.
+- **Redaction scope.** Denylist terms and private patterns are replaced with
+  `[REDACTED]` in `messages` (content, tool calls, tool results, other string fields)
+  and in client tool schemas, in the payload that is forwarded upstream and in the
+  response-cache key. Tool `name`/`type`/`format`/`pattern` fields are never rewritten
+  because they are dispatch keys; a private pattern that survives in a tool name keeps
+  the request private. Masking is lossy: the model on the free lane sees `[REDACTED]`
+  where the match was, including for ordinary words that the default patterns match
+  (for example `diagnosis` with personal context, or `universal credit`). Raw request
+  text is not written to logs or state; the prefix guard stores only fingerprints
+  (hashes and tool names). Do not put real personal data in the repository.
 - **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, the
   configured `security.kill_switch_path` file exists, or `MEGACOOK_KILL_SWITCH` is set,
   the router refuses every external model call. `/etc/megacook/kill-switch` is always

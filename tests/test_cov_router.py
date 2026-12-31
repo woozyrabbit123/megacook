@@ -336,15 +336,20 @@ def test_private_patterns_filter(router, cfg, upstream):
     assert obj["choices"]
     assert upstream.calls[-1]["provider"] == "openrouter"
 
-    # A message matching the custom pattern is private: refused with no allowlisted provider.
+    # A message matching the custom pattern is masked before classification, so
+    # it is no longer private: it routes free and the pattern never leaves.
     private_body = {"messages": [{"role": "user", "content": "status of project-omega"}]}
-    with pytest.raises(RequestError) as err:
-        router.complete(private_body)
-    assert err.value.code == "private_provider_required"
-
-    # With an allowlisted provider it routes there and the matching text is redacted.
-    router.cfg["security"]["private_providers"] = ["groq"]
     model, obj = router.complete(private_body)
+    assert obj["choices"]
+    assert model.startswith("openrouter/")
+    sent = json.dumps(upstream.calls[-1]["body"]["messages"])
+    assert "project-omega" not in sent
+    assert "[REDACTED]" in sent
+
+    # An explicit private tag is not maskable: it still forces the allowlisted provider.
+    router.cfg["security"]["private_providers"] = ["groq"]
+    tagged = {"messages": private_body["messages"], "metadata": {"trust": "private"}}
+    model, obj = router.complete(tagged)
     assert obj["choices"]
     assert model.startswith("groq/")
     assert upstream.calls[-1]["provider"] == "groq"

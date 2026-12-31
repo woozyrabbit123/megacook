@@ -936,6 +936,31 @@ class WorkerPool:
         return os.fdopen(fd, "a", encoding="utf-8")
 
     @staticmethod
+    def _atomic_write_private(path: Path, text: str) -> None:
+        """Atomically replace ``path`` with ``text`` at mode 0600.
+
+        Queue lines carry prompts, so the temp file must never be created with
+        the process umask (0644 under the usual umask 022) and an existing
+        0600 queue must not be downgraded by the rename.
+        """
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)  # tighten a pre-existing temp file too
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
     def _append_jsonl(path: Path, obj: dict) -> None:
         """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1299,10 +1324,7 @@ class WorkerPool:
                     if isinstance(obj, dict) and str(obj.get("id")) == str(job.get("id")):
                         return False
                 lines.insert(0, json.dumps(job) + "\n")
-                tmp = self.queue_file.with_name(
-                    f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text("".join(lines), encoding="utf-8")
-                os.replace(tmp, self.queue_file)
+                self._atomic_write_private(self.queue_file, "".join(lines))
                 return True
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1330,10 +1352,7 @@ class WorkerPool:
                         break
                 if not found:
                     return False
-                tmp = self.queue_file.with_name(
-                    f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text("".join(lines), encoding="utf-8")
-                os.replace(tmp, self.queue_file)
+                self._atomic_write_private(self.queue_file, "".join(lines))
                 return True
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)

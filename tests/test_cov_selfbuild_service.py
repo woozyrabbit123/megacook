@@ -2,6 +2,7 @@
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,10 @@ def make_svc(tmp_path, cfg, **over):
 
 # --------------------------------------------------------------------- sd_notify
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="abstract namespace unix sockets are Linux-only",
+)
 def test_sd_notify_supports_abstract_namespace_socket():
     name = f"megacook-cov-{os.getpid()}-notify"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)

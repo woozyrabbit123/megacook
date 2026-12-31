@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -24,6 +25,10 @@ ROLE_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # Hermes runs at most 8 workers; excess local connections get 503 instead of
 # growing threads and memory without limit on a swap-full rig.
 MAX_CONNECTIONS = 32
+
+# Config files are small; the reload watcher refuses to read anything larger
+# (or any non-regular file such as a FIFO, which would block the poll loop).
+MAX_WATCH_BYTES = 1024 * 1024
 
 # Static status deck served at GET /dashboard: one self-contained HTML file that
 # polls /v1/status same-origin (no external assets, no framework).
@@ -100,14 +105,35 @@ class ConfigWatcher(threading.Thread):
         self.signature = self._stat()
 
     def _stat(self):
+        """Fingerprint the config file, or None when it cannot be trusted.
+
+        Regular files up to MAX_WATCH_BYTES only (a FIFO or device at this path
+        must never block the poll loop, and an unbounded read would). Metadata is
+        taken with fstat on the same descriptor as the bytes so a poll can never
+        pair one file's stat with another file's content.
+        """
+        fd = -1
         try:
             st = os.stat(self.path)
-            with open(self.path, "rb") as fh:
-                digest = hashlib.sha256(fh.read()).hexdigest()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_WATCH_BYTES:
+                return None
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_WATCH_BYTES:
+                return None
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(MAX_WATCH_BYTES + 1)
+            if len(data) > MAX_WATCH_BYTES:
+                return None
+            digest = hashlib.sha256(data).hexdigest()
             return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
                     st.st_mode, digest)
         except OSError:
             return None
+        finally:
+            if fd != -1:
+                os.close(fd)
 
     def check_once(self):
         sig = self._stat()

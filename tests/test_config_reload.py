@@ -9,6 +9,7 @@ import pytest
 
 from megacook.config import DEFAULT_TEMPLATE, ConfigError
 from megacook.router import RequestError
+from megacook import server as server_mod
 from megacook.server import ConfigWatcher, make_server
 
 
@@ -132,7 +133,34 @@ def test_watcher_fingerprint_covers_content_and_mode(tmp_path, router, cfg):
     # Mode is part of the fingerprint too, even when the bytes are unchanged.
     sig = watcher._stat()
     os.chmod(p, 0o440)
-    assert watcher._stat() != sig
+    after_mode = watcher._stat()
+    assert after_mode != sig
+    assert after_mode[4] != sig[4]  # st_mode itself is in the tuple
+
+
+def test_watcher_stat_refuses_fifo_without_blocking(tmp_path, router, cfg):
+    fifo = tmp_path / "fifo.toml"
+    os.mkfifo(fifo)
+    watcher = ConfigWatcher(router, str(fifo), interval=0.5)
+    assert watcher._stat() is None
+
+
+def test_watcher_stat_refuses_oversized_file(tmp_path, router, cfg, monkeypatch):
+    p = tmp_path / "config.toml"
+    write_config(p, cfg["server"]["state_dir"])
+    watcher = ConfigWatcher(router, str(p), interval=0.5)
+    monkeypatch.setattr(server_mod, "MAX_WATCH_BYTES", 10)
+    assert watcher._stat() is None
+
+
+def test_watcher_stat_returns_none_when_read_fails(tmp_path, router, cfg):
+    p = tmp_path / "config.toml"
+    write_config(p, cfg["server"]["state_dir"])
+    watcher = ConfigWatcher(router, str(p), interval=0.5)
+    assert watcher._stat() is not None
+    unlock(p)
+    p.unlink()
+    assert watcher._stat() is None
 
 
 def test_watcher_retries_after_transient_unwritable_config(tmp_path, router, cfg):

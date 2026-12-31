@@ -143,7 +143,9 @@ ISO_TIMESTAMP_RE = re.compile(
 # Zero-width and soft-hyphen characters are invisible to a reader but would split
 # a privacy pattern ("my\u200b health", "my\u00ad health"). Strip them before any
 # privacy match, and fold fullwidth/compatibility forms with NFKC.
-INVISIBLE_MATCH_CHARS_RE = re.compile("[\u00ad\u200b-\u200d\ufeff]")
+INVISIBLE_MATCH_CHARS_RE = re.compile(
+    "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]"
+)
 MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
@@ -155,6 +157,14 @@ def fold_for_match(text):
     text = unicodedata.normalize("NFKC", text)
     text = INVISIBLE_MATCH_CHARS_RE.sub("", text)
     return text.casefold()
+
+
+def strip_invisible_nfkc(text):
+    """NFKC + invisible-character strip keeping case, for case-sensitive patterns."""
+    if not isinstance(text, str):
+        text = _outbound_value_text(text)
+    text = unicodedata.normalize("NFKC", text)
+    return INVISIBLE_MATCH_CHARS_RE.sub("", text)
 
 
 def normalise_for_match(text):
@@ -598,8 +608,11 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
         return True
     # Per-pattern flags: patterns that must be case-insensitive carry their own (?i),
     # so the capitalised-address rule keeps its capital-letter requirement.
+    # Scan the visible text too: NFKC + invisible-character strip (keeping case) so a
+    # zero-width character or fullwidth form cannot split a credential past the check.
+    visible = strip_invisible_nfkc(scan)
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if re.search(pattern, scan):
+        if re.search(pattern, scan) or re.search(pattern, visible):
             return False
     return True
 
@@ -655,6 +668,16 @@ def redact_patterns(text: str, patterns) -> str:
     for pattern in patterns or []:
         if isinstance(pattern, str) and pattern:
             out = re.sub(pattern, "[REDACTED]", out, flags=re.I)
+    if out == text and patterns:
+        # Invisible or compatibility characters can split a secret so the raw
+        # scan misses it. If the normalised text matches, drop the whole string
+        # rather than let an obfuscated credential through unmasked.
+        visible = strip_invisible_nfkc(text)
+        if visible != text and any(
+            isinstance(pattern, str) and pattern and re.search(pattern, visible, flags=re.I)
+            for pattern in patterns
+        ):
+            return "[REDACTED]"
     return out
 
 

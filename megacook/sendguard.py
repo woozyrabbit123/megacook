@@ -231,7 +231,12 @@ def _decoded_header_text(value: str) -> str:
         return value
     for chunk, charset in decoded:
         if isinstance(chunk, bytes):
-            parts.append(chunk.decode(charset or "utf-8", "replace"))
+            try:
+                parts.append(chunk.decode(charset or "utf-8", "replace"))
+            except LookupError:
+                # Unknown RFC 2047 charset: decode 1:1 so CR/LF/control bytes
+                # stay visible to the header check instead of raising.
+                parts.append(chunk.decode("latin-1"))
         else:
             parts.append(chunk)
     return "".join(parts)

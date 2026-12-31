@@ -39,6 +39,25 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
+## Worker node join (registry slice)
+
+Register this machine with a running router (one command). This is registry/heartbeat only; it does **not** dispatch jobs to remote nodes.
+
+```bash
+# on the router: set a join token in config
+# [nodes] join_token = "..."   (keep config read-only; restart/reload as usual)
+
+# on the worker machine (same LAN / reachable router URL)
+export MEGACOOK_NODE_JOIN_TOKEN="..."
+megacook node join http://127.0.0.1:8787 --name "$(hostname)" --once   # register + one heartbeat (test/script)
+megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # register + heartbeat loop
+
+# leave
+megacook node leave http://127.0.0.1:8787 <node_id> --node-token <node_token>
+```
+
+`GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused.
+
 ## Quickstart
 
 Requires Python 3.11+ and `git`. There are no runtime dependencies. On Debian/Ubuntu

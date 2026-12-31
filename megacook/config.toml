@@ -535,6 +535,13 @@ watchdog_interval_seconds = 10
 hook = ""
 timeout_seconds = 15
 
+# Worker-node join (additive scaling). A joining node must present join_token.
+# Leave join_token empty to disable remote node registration (local router only).
+# A node is stale when its last heartbeat is older than stale_after_seconds.
+[nodes]
+join_token = ""
+stale_after_seconds = 90
+
 [opencode_workers]
 # Zen free models (`opencode/*`) run as `opencode run` CLI worker processes —
 # the raw Zen API refuses them with 403 FreeTierError, the CLI is the free route.

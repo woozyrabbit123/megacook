@@ -5,6 +5,7 @@ import sqlite3
 import fcntl
 import json
 import logging
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -44,6 +45,104 @@ def _service_health(cfg, store):
         "autoscaler": report["autoscaler"]["status"],
         "quota": report["quota"]["status"],
     }
+
+
+def _node_caps():
+    from .resources import detect
+    facts = detect()
+    cpu = facts.get("cpu") or {}
+    mem = facts.get("memory") or {}
+    gpu = facts.get("gpu") or {}
+    caps = {
+        "cpu_logical": cpu.get("logical"),
+        "cpu_physical": cpu.get("physical"),
+        "ram_mb": mem.get("effective_total_mb") or mem.get("total_mb"),
+        "platform": facts.get("platform"),
+        "arch": facts.get("arch"),
+        "flavor": facts.get("flavor"),
+    }
+    if gpu.get("vendor"):
+        caps["gpu"] = {"vendor": gpu.get("vendor"), "name": gpu.get("name"),
+                       "count": gpu.get("count"), "vram_mb": gpu.get("vram_mb"),
+                       "vram_source": gpu.get("vram_source")}
+    return caps
+
+
+def _node_join_token_arg(args, cfg=None):
+    token = getattr(args, "token", None)
+    if token:
+        return token
+    token = os.environ.get("MEGACOOK_NODE_JOIN_TOKEN")
+    if token:
+        return token
+    if cfg:
+        t = (cfg.get("nodes") or {}).get("join_token")
+        if isinstance(t, str) and t:
+            return t
+    return None
+
+
+def _node_http_json(method, url, token, body=None, timeout=10):
+    import urllib.error
+    import urllib.request
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            obj = json.loads(raw.decode() or "{}")
+        except Exception:
+            obj = {"error": raw.decode(errors="replace")}
+        raise RuntimeError(f"HTTP {e.code}: {obj}") from None
+    return json.loads(raw.decode() or "{}")
+
+
+def _node_command(args):
+    import socket
+    import time as _time
+    router_url = args.router_url.rstrip("/")
+    token = _node_join_token_arg(args, None)
+    if args.node_command == "leave":
+        node_token = getattr(args, "node_token", None) or os.environ.get("MEGACOOK_NODE_TOKEN")
+        if not node_token:
+            print("megacook: --node-token (or MEGACOOK_NODE_TOKEN) is required for leave", file=sys.stderr)
+            return 2
+        body = {"node_token": node_token}
+        out = _node_http_json("DELETE", f"{router_url}/v1/nodes/{args.node_id}", token, body)
+        print(json.dumps(out, indent=2))
+        return 0
+    # join
+    name = getattr(args, "name", None) or socket.gethostname()
+    caps = _node_caps()
+    payload = {"name": name, "capabilities": caps}
+    reg = _node_http_json("POST", f"{router_url}/v1/nodes/register", token, payload)
+    node = reg.get("node") or {}
+    node_id = node.get("node_id")
+    node_token = node.get("token")
+    print(json.dumps({"ok": True, "node_id": node_id, "name": name, "router": router_url,
+                      "capabilities": caps, "node_token": node_token}, indent=2))
+    if args.once:
+        hb = _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
+                             {"node_token": node_token})
+        print(json.dumps({"heartbeat": hb}, indent=2))
+        return 0
+    interval = max(1.0, float(getattr(args, "interval", 30.0) or 30.0))
+    print(f"megacook: node {node_id} heartbeating every {interval:.0f}s (Ctrl-C to stop)", file=sys.stderr)
+    try:
+        while True:
+            _time.sleep(interval)
+            _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
+                            {"node_token": node_token})
+    except KeyboardInterrupt:
+        return 0
 
 
 def _opencode(cfg, args):
@@ -127,6 +226,19 @@ def main(argv=None):
     restore.add_argument("--i-am-owner", action="store_true",
                          help="required: confirm the owner is restoring interactively")
     sub.add_parser("verify", help="restore the latest backup to a temp directory and check it")
+    node = sub.add_parser("node", help="register this machine as a worker node with a router")
+    nsub = node.add_subparsers(dest="node_command", required=True)
+    nj = nsub.add_parser("join", help="register with a router and heartbeat (one command)")
+    nj.add_argument("router_url", help="router base URL, e.g. http://127.0.0.1:8787")
+    nj.add_argument("--name", help="node name (default: hostname)")
+    nj.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
+    nj.add_argument("--interval", type=float, default=30.0, help="heartbeat interval seconds")
+    nj.add_argument("--once", action="store_true", help="register and send one heartbeat, then exit")
+    nl = nsub.add_parser("leave", help="remove a node registration from the router")
+    nl.add_argument("router_url")
+    nl.add_argument("node_id")
+    nl.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN)")
+    nl.add_argument("--node-token", help="node token returned by join")
     crash = sub.add_parser("record-crash", help="append the last unit crash reason to the persistent log")
     crash.add_argument("--unit", required=True)
     alert = sub.add_parser("alert", help="raise or clear a deduplicated local alert")
@@ -281,6 +393,9 @@ def main(argv=None):
             # Read-only diagnosis: reports a broken config instead of failing on it.
             from .doctor import run_cli
             return run_cli(args.config, as_json=args.json)
+        if args.command == "node":
+            # Node join/leave talks to a router over HTTP; no local config required.
+            return _node_command(args)
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):

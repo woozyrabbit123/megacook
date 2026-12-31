@@ -120,6 +120,27 @@ def _job_id(value):
     return value
 
 
+def _open_dir_anchored(path):
+    """Open an absolute directory path by walking from / with O_NOFOLLOW.
+
+    Refuses if any component was swapped for a symlink after realpath(), so
+    the returned directory fd is the trusted directory writes are anchored to.
+    """
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.split(os.sep):
+            if not part:
+                continue
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class QueueStore:
     """File-backed queue state, safe across threads and processes on one host."""
 
@@ -800,7 +821,7 @@ class RemoteQueueWorker:
         # operations are anchored to an open directory fd so swapping a path
         # component cannot redirect the write.
         tmp_name = ".%s.json.tmp.%d.%s" % (job_id, os.getpid(), uuid.uuid4().hex[:8])
-        dir_fd = os.open(out_root, os.O_RDONLY | os.O_DIRECTORY)
+        dir_fd = _open_dir_anchored(out_root)
         try:
             fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
                          dir_fd=dir_fd)

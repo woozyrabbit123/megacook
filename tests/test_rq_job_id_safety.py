@@ -154,3 +154,18 @@ def test_record_write_failure_does_not_kill_worker(tmp_path):
     assert rec["claimed"] is True
     assert rec["outcome"] == "done"
     assert any("record_failed" in line for line in events)
+
+
+def test_symlinked_out_dir_still_works(tmp_path):
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    link = tmp_path / "out_link"
+    link.symlink_to(real_dir)
+    store = QueueStore(tmp_path / "queue.json")
+    store.enqueue("hello", job_id="j-linkdir")
+    worker = make_worker(store, link)
+    rec = worker.run_once()
+    assert rec["outcome"] == "done"
+    path = real_dir / "j-linkdir.json"
+    assert path.exists()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

@@ -63,7 +63,7 @@ GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
-NVIDIA_API_KEY=
+NVIDIA_API_KEY=          # ships disabled
 MEGACOOK_HEARTBEAT_SECRET=
 COHERE_API_KEY=          # ships disabled
 ZAI_API_KEY=             # ships disabled
@@ -125,7 +125,7 @@ In Hermes, choose its custom/OpenAI-compatible provider setting:
 - Model: `auto`
 - Client API key: if Hermes requires a non-empty value, use any dummy value such as `local`. The loopback server does not use that client key.
 
-`auto` chooses the highest-ranked available free model and fails over on errors. An explicit model such as `groq/openai/gpt-oss-20b` uses only that model. Streaming SSE is supported; failover is possible only before streaming begins.
+`auto` chooses the highest-ranked available free model and fails over on errors. An explicit model such as `groq/openai/gpt-oss-20b` is tried first and fails over to the next free model on 429/503 (see README). Streaming SSE is supported; failover is possible only before streaming begins.
 
 Groq has token-per-minute limits. megacook skips Groq and Cloudflare for requests larger than the configured `max_request_bytes`; Hermes' large contexts may therefore use other providers. Adjust those limits only after checking your free quotas. Don't send private data to free providers whose data terms you don't accept.
 

@@ -347,21 +347,21 @@ can host the queue without opening another port once the operator approves it.
 
 ## Adding another free provider
 
-The five built-in providers are validated against fixed endpoints. To add another
+The eight built-in providers are validated against fixed endpoints. To add another
 OpenAI-compatible free tier without changing code, declare its base URL in the optional
 `[extra_providers]` table and configure it under `[providers.<name>]`:
 
 ```toml
 [extra_providers]
-zai = "https://api.z.ai/api/paas/v4"
+together = "https://api.together.xyz/v1"
 
-[providers.zai]
+[providers.together]
 enabled = true
-base_url = "https://api.z.ai/api/paas/v4"
-api_key_env = "ZAI_API_KEY"
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
 
-[[providers.zai.models]]
-id = "glm-4.7-flash"
+[[providers.together.models]]
+id = "Qwen/Qwen2.5-7B-Instruct-Turbo"
 free = true
 rpm = 5
 daily = 20
@@ -373,7 +373,7 @@ ignored), and the URL must be `https` with no credentials, query or fragment (pl
 providers cannot reuse a built-in name. The hard paid deny applies here too: a paid
 provider (Nous today) is refused whether it is declared as a built-in or under
 `[extra_providers]`. Every model still needs `free = true`; the `:free` model-id suffix
-rule remains specific to OpenRouter and Nous. Only declare endpoints you trust with the
+rule remains specific to OpenRouter. Only declare endpoints you trust with the
 key in `api_key_env` — megacook sends that key with every request to the URL you name.
 
 ## Retry or fail over on 429/503 (per call)

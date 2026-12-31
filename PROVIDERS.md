@@ -2,7 +2,7 @@
 
 Documentation checked on 29 December 2026 (Europe/London). No completion request was sent to any real provider. Each base URL receives `POST {base_url}/chat/completions`.
 
-Limits that live in `megacook/config.toml` can be corrected without code changes. SambaNova, Cohere and Z.ai adapters ship **disabled** until an owner independently confirms free-tier limits and terms.
+Limits that live in `megacook/config.toml` can be corrected without code changes. The NVIDIA NIM, Cohere, Z.ai and OpenCode Go Plus adapters ship **disabled** until an owner independently confirms free-tier limits and terms. SambaNova ships no adapter (see below).
 
 | Provider | Base URL | Endpoint source | Limits and reset |
 |---|---|---|---|
@@ -18,12 +18,12 @@ Limits that live in `megacook/config.toml` can be corrected without code changes
 
 Limits count megacook requests only. If other applications use the same free accounts, lower the configured limits accordingly.
 
-OpenRouter and Nous model IDs must end in `:free`. Every model must be explicitly listed with `free = true`. Cohere, Z.ai, OpenCode Go and NVIDIA also have an exact free-id allowlist in code: paid or unlisted ids are refused even if marked `free = true`. GLM-5.3-Flash and FlashX ids are paid and refused. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
+OpenRouter model IDs must end in `:free` (Nous is refused outright, below). Every model must be explicitly listed with `free = true`. Cohere, Z.ai, OpenCode Go and NVIDIA also have an exact free-id allowlist in code: paid or unlisted ids are refused even if marked `free = true`. GLM-5.3-Flash and FlashX ids are paid and refused. For Groq, Cloudflare and Gemini, confirm that any newly added model is available on the free plan. New Cloudflare models also need Neuron pricing in their configuration.
 
 Paid providers are refused outright: enabling one (e.g. Nous, whose `:free` model IDs bill the account's paid balance) is a hard config error, and the router never lists or routes a provider that is not on the built-in free allowlist. A disabled `[providers.nous]` stanza is tolerated in an existing file.
 
 Per-provider reset settings: `reset_timezone` and `reset_time` (HH:MM). Default when omitted: UTC 00:00. Cohere's monthly window always resets at 00:00 UTC on the first of the calendar month.
-Other OpenAI-compatible free tiers can be added in configuration with an optional `[extra_providers]` table mapping a provider name to its `https` base URL (plain `http` is allowed only for loopback), plus a matching `[providers.<name>]` block. The provider's `base_url` must equal the declared URL (trailing slash ignored); extra providers cannot redefine a built-in name, and every model still requires `free = true`. The `:free` suffix rule applies only to OpenRouter and Nous. See the README for an example.
+Other OpenAI-compatible free tiers can be added in configuration with an optional `[extra_providers]` table mapping a provider name to its `https` base URL (plain `http` is allowed only for loopback), plus a matching `[providers.<name>]` block. The provider's `base_url` must equal the declared URL (trailing slash ignored); extra providers cannot redefine a built-in name, and every model still requires `free = true`. The `:free` suffix rule applies only to OpenRouter. See the README for an example.
 Minute limits use persistent token buckets plus a rolling 60-second count, so bursts cannot exceed the configured requests per minute. Daily buckets reset at the configured daily boundary. Monthly buckets reset at the UTC month boundary. Every upstream attempt consumes quota, including failed attempts.
 
 ## Cohere trial terms

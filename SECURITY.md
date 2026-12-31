@@ -7,8 +7,8 @@ enforced by the router.
 
 - **Loopback only.** The HTTP server binds `127.0.0.1` and rejects unexpected Host and
   Origin headers.
-- **Free-only models.** Every model must be listed with `free = true`. OpenRouter and Nous
-  IDs must end in `:free`. Request fields that could select another provider or model are
+- **Free-only models.** Every model must be listed with `free = true`. OpenRouter
+  model IDs must end in `:free`. Request fields that could select another provider or model are
   refused.
 - **Untrusted content wrapping.** Tool-role message content is wrapped as delimited data
   before it is forwarded. Delimiter sequences in that content are stripped so the wrapper
@@ -25,7 +25,7 @@ enforced by the router.
   one deduplicated log alert. The kill switch blocks these send-type tool calls as part of
   refusing external model calls. `security.send_tool_strict` (default off) also refuses a
   request whose tool definitions include a send tool.
-- **No-personal-context gate.** Cohere and Z.ai have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
+- **No-personal-context gate.** Cohere, Z.ai and OpenCode Go have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
 - **Private request routing.** A request tagged private (`X-Megacook-Trust: private`,
   `X-Megacook-Private`, metadata, or a content match against the redaction denylist or
   `private_markers`) is sent only to `security.private_providers`. If that list is empty

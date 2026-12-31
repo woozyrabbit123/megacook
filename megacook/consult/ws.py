@@ -52,32 +52,43 @@ class WebSocket:
         if parts.query:
             path += "?" + parts.query
         self._sock = _socket or socket.create_connection((host, port), timeout=timeout)
-        self._sock.settimeout(timeout)
-        self._buf = bytearray()
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(request.encode("latin-1"))
-        head = self._read_until(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        if not lines or not lines[0].startswith("HTTP/1.1 101"):
-            raise WebSocketError(f"websocket handshake failed: {lines[:1]!r}")
-        headers = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-        expect = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
-        if headers.get("sec-websocket-accept") != expect:
-            raise WebSocketError("websocket handshake accept mismatch")
         self.closed = False
+        try:
+            self._sock.settimeout(timeout)
+            self._buf = bytearray()
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            request = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self._sock.sendall(request.encode("latin-1"))
+            head = self._read_until(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            if not lines or not lines[0].startswith("HTTP/1.1 101"):
+                raise WebSocketError(f"websocket handshake failed: {lines[:1]!r}")
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            expect = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+            if headers.get("sec-websocket-accept") != expect:
+                raise WebSocketError("websocket handshake accept mismatch")
+        except BaseException:
+            # The caller never receives this object when the handshake fails, so
+            # nobody could close the socket for us: close it here before raising.
+            self.closed = True
+            sock, self._sock = self._sock, None
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
     # -- byte plumbing ---------------------------------------------------------------
     def _read_until(self, marker: bytes) -> bytes:

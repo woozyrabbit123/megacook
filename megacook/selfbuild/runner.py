@@ -75,13 +75,50 @@ def default_secgate_cmd() -> tuple:
 
 # --------------------------------------------------------------------------- git
 
-def git(repo, *args, check: bool = True, timeout: float = 300.0) -> subprocess.CompletedProcess:
+def git(repo, *args, check: bool = True, timeout: float = 300.0,
+        env: dict | None = None) -> subprocess.CompletedProcess:
+    # errors="replace": a staged non-UTF-8 byte (e.g. 0xe9 in a latin-1 file)
+    # must not raise UnicodeDecodeError out of the gates.  The replacement
+    # character still carries the surrounding text into the scanned diff.
     proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
-                          timeout=timeout, stdin=subprocess.DEVNULL)
+                          errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+                          env={**os.environ, **env} if env else None)
     if check and proc.returncode != 0:
         detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-400:]
         raise GitError(f"git {' '.join(args[:3])} failed ({proc.returncode}): {detail}")
     return proc
+
+
+GITATTRIBUTES_NAME = ".gitattributes"
+
+
+def staged_gitattributes(worktree) -> list[str]:
+    """Reasons a staged tree could hide file content from the security-gate diff.
+
+    A worker-written `.gitattributes` (`*.py -diff`, `*.py binary`) or a
+    `.git/info/attributes` entry makes git omit a file's content from
+    `git diff --cached`, so the gate would scan nothing for it.  Fail closed:
+    any staged .gitattributes file, or an attributes file inside the git dir,
+    is refused before the diff is read.
+    """
+    reasons = []
+    proc = git(worktree, "diff", "--cached", "--name-only", "-z", check=False)
+    if proc.returncode != 0:
+        reasons.append("could not list the staged files")
+    else:
+        names = [n for n in (proc.stdout or "").split("\0") if n]
+        reasons.extend(n for n in names if Path(n).name == GITATTRIBUTES_NAME)
+    info = git(worktree, "rev-parse", "--git-path", "info/attributes", check=False)
+    if info.returncode == 0:
+        attr = Path((info.stdout or "").strip())
+        if not attr.is_absolute():
+            attr = Path(worktree) / attr
+        try:
+            if attr.exists() and attr.stat().st_size > 0:
+                reasons.append(str(attr))
+        except OSError:
+            reasons.append(str(attr))
+    return reasons
 
 
 def changed_files(worktree) -> list[str]:
@@ -580,8 +617,32 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
             # `git add -A`, and commit_job runs `git add -A` again — anything
             # not staged here would be committed without ever being scanned.
             git(wt, "add", "-A")
+            hidden = staged_gitattributes(wt)
+            if hidden:
+                # Never scan a diff the worker can make incomplete: fail closed.
+                try:
+                    patch.unlink()
+                except FileNotFoundError:
+                    pass
+                results["secgate"] = {
+                    "ok": False, "rc": None, "missing": False, "verdict": "block",
+                    "error": ("staged tree can hide file content from the security-gate diff: "
+                              + ", ".join(hidden[:10])),
+                }
+                store.event(job, "gate_blocked", gate="secgate", reason="gitattributes",
+                            paths=hidden[:10])
+                continue
             try:
-                diff = git(wt, "diff", "--cached", check=True).stdout or ""
+                # --text: ignore `-diff`/binary attributes; --no-ext-diff and
+                # --no-textconv: no configured external filter can rewrite the
+                # patch; core.attributesFile=/dev/null + GIT_ATTR_NOSYSTEM: no
+                # user/system attributes file outside the worktree applies.
+                diff = git(wt, "-c", "core.attributesFile=/dev/null", "diff", "--cached",
+                           "--text", "--no-ext-diff", "--no-textconv",
+                           check=True, env={"GIT_ATTR_NOSYSTEM": "1"}).stdout or ""
+                # The exact tree the gate is about to scan: commit_job refuses
+                # if the index no longer matches it.
+                scanned_tree = git(wt, "write-tree", check=True).stdout.strip()
             except GitError as e:
                 # Never fail open: an unreadable diff must not read as an
                 # empty (passing) patch.
@@ -625,6 +686,7 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
                                   "rc": res["rc"], "missing": missing,
                                   "verdict": "pass" if res["rc"] == 0 else
                                              ("warn" if res["rc"] == 10 else "block"),
+                                  "tree": scanned_tree,
                                   "output": res.get("output", "")[:600]}
         else:
             results[gate] = {"ok": False, "error": f"unknown gate {gate!r}"}
@@ -646,6 +708,23 @@ def commit_job(job: dict, store: JobStore, cfg: BuildConfig) -> str:
     git(wt, "add", "-A")
     if not changed_files(wt) and git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0:
         raise GitError("nothing to commit")
+    # The commit must be the tree the security gate scanned.  commit_job
+    # stages again, and cfg.gates can be reordered, so compare the staged tree
+    # with the one recorded when the diff was read: a file that changed after
+    # the scan would otherwise be committed unseen.
+    secgate = (job.get("gates") or {}).get("secgate") or {}
+    if secgate:
+        scanned = secgate.get("tree")
+        if not scanned:
+            raise GitError("the security gate recorded no scanned tree; refusing to commit")
+        staged = git(wt, "write-tree", check=False)
+        if staged.returncode != 0 or not staged.stdout.strip():
+            raise GitError("could not read the staged tree before commit: "
+                           + (staged.stderr or "").strip()[:200])
+        if staged.stdout.strip() != scanned:
+            raise GitError(
+                "the staged tree changed after the security gate scanned it "
+                f"(scanned {scanned[:12]}, now {staged.stdout.strip()[:12]}); refusing to commit")
     msg = (f"selfbuild({job['id']}): {job_title(job['request'], 72)}\n\n"
            f"{job['request']}\n\n"
            "Built by the megacook self-build service from a plain request.\n")
@@ -804,6 +883,6 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
         # workdir) must park the job with its reason: letting it escape crashes
         # the service, which systemd then restarts in a loop forever.
         park(job, store, f"worker error: {str(e)[:300]}")
-    except (GitError, CheckpointError, OSError, subprocess.SubprocessError) as e:
+    except (GitError, CheckpointError, OSError, subprocess.SubprocessError, ValueError) as e:
         park(job, store, f"error: {str(e)[:300]}")
     return job

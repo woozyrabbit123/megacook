@@ -29,6 +29,7 @@ from megacook.selfbuild.runner import (
     BuildConfig,
     GitError,
     build_prompt,
+    commit_job,
     failure_signature,
     prepare_worktree,
     run_job,
@@ -1051,3 +1052,84 @@ def test_megacook_cli_dispatches_selfbuild(capsys):
     out = capsys.readouterr().out
     assert "usage: megacook selfbuild" in out
     assert "(try: megacook selfbuild --help)" not in out
+
+
+# --------------------------------------------------------------------------- secgate bypasses
+
+def test_staged_gitattributes_parks_before_the_secgate_diff_runs(repo, fake_bin, tmp_path):
+    """A worker-written .gitattributes can hide a file from `git diff --cached`."""
+    def step(worktree, prompt):
+        (worktree / "calc.py").write_text(CALC_GOOD, encoding="utf-8")
+        (worktree / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+        (worktree / "notes.py").write_text("value = 'looks private'\n", encoding="utf-8")
+
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([step]))
+
+    assert job["status"] == "parked"
+    assert "gate failed: secgate" in job["parked_reason"]
+    assert job["gates"]["secgate"]["ok"] is False
+    assert job["gates"]["secgate"]["verdict"] == "block"
+    assert "gitattributes" in job["gates"]["secgate"]["error"]
+    # the gate binary was never handed a diff the worker could make incomplete
+    wt = tmp_path / "worktrees" / job["id"]
+    assert not (wt / "gate-secgate.log").exists()
+    assert job["commit"] is None
+
+
+def test_staged_non_utf8_file_does_not_crash_the_gates(repo, fake_bin, tmp_path):
+    """A latin-1 byte in a staged file must fail closed, not raise UnicodeDecodeError."""
+    def step(worktree, prompt):
+        (worktree / "calc.py").write_text(CALC_GOOD, encoding="utf-8")
+        (worktree / "notes.txt").write_bytes(b"caf\xe9 token=placeholder\n")
+
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([step]))
+
+    assert job["status"] == "done", job.get("parked_reason")
+    assert job["gates"]["secgate"]["ok"] is True
+    # the undecodable byte was replaced, and the rest of the file reached the scan
+    patch = (store.jobs_dir / f"{job['id']}.diff").read_text(encoding="utf-8", errors="replace")
+    assert "notes.txt" in patch and "caf" in patch and "placeholder" in patch
+
+
+def test_commit_refuses_when_the_tree_changed_after_the_secgate_scan(repo, fake_bin, tmp_path):
+    """The commit must be the tree the gate scanned, not whatever is staged later."""
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([edit_calc(CALC_GOOD)]), dry_run=True)
+    assert job["stage"] == "gated"
+    assert job["gates"]["secgate"]["tree"]
+
+    wt = tmp_path / "worktrees" / job["id"]
+    (wt / "calc.py").write_text(CALC_GOOD + "\n# added after the scan\n", encoding="utf-8")
+    with pytest.raises(GitError, match="changed after the security gate"):
+        commit_job(job, store, cfg)
+    assert job["commit"] is None and job["stage"] == "gated"
+
+    # unchanged tree still commits
+    (wt / "calc.py").write_text(CALC_GOOD, encoding="utf-8")
+    sha = commit_job(job, store, cfg)
+    assert len(sha) == 40 and job["commit"] == sha
+
+
+def test_secgate_diff_ignores_existing_diff_attributes(repo, fake_bin, tmp_path):
+    """A .gitattributes already on main cannot hide a staged file from the gate."""
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-qm", "attributes"], check=True)
+
+    store = new_store(tmp_path)
+    cfg = make_cfg(repo, fake_bin, tmp_path)
+    job = run_job(store.create(REQUEST, repo=repo, base="main", base_branch="main"),
+                  store, cfg, ScriptedWorker([edit_calc(CALC_GOOD)]))
+
+    assert job["status"] == "done", job.get("parked_reason")
+    patch = (store.jobs_dir / f"{job['id']}.diff").read_text(encoding="utf-8", errors="replace")
+    assert "def mul" in patch  # the .py content is in the scanned diff despite `-diff`

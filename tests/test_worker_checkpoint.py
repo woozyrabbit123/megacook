@@ -1258,3 +1258,108 @@ def test_claim_job_failed_requeue_after_replace_restores_checkpoint(
     assert claimed["id"] == "j-requeue"
     if pre_status == "resumable":
         assert claimed.get("_resume") is True
+
+
+def test_claim_job_requeue_probe_failure_does_not_leave_queued_and_claimed(
+        tmp_path, monkeypatch):
+    """A queue probe raising inside cleanup must not leave queued + claimed."""
+    import megacook.opencode_workers as ow
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-probe", "prompt": "do it", "workdir": str(tmp_path / "w")})
+
+    real_write = ow.atomic_write_private
+
+    def write_lands_then_raises(path, text):
+        real_write(path, text)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(ow, "atomic_write_private", write_lands_then_raises)
+    real_ids = pool._queued_job_ids
+    calls = {"n": 0}
+
+    def probe_raises_after_requeue():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("queue probe failed")
+        return real_ids()
+
+    monkeypatch.setattr(pool, "_queued_job_ids", probe_raises_after_requeue)
+    with pytest.raises((OSError, RuntimeError)):
+        pool.claim_job()
+
+    queued = any(
+        isinstance(json.loads(line), dict) and json.loads(line).get("id") == "j-probe"
+        for line in pool.queue_file.read_text().splitlines() if line.strip()
+    )
+    cp = pool.checkpoints.load_or_none("j-probe")
+    assert queued, "the re-queue write landed, so the line must stay queued"
+    assert not (queued and cp is not None and cp.get("status") == "claimed"), (queued, cp)
+
+
+def test_claim_job_restore_failure_does_not_leave_queued_and_claimed(
+        tmp_path, monkeypatch):
+    """A restore raising inside cleanup must not leave queued + claimed."""
+    import megacook.opencode_workers as ow
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-restore", "prompt": "do it", "workdir": str(tmp_path / "w")})
+
+    real_write = ow.atomic_write_private
+
+    def write_lands_then_raises(path, text):
+        real_write(path, text)
+        raise OSError(5, "Input/output error")
+
+    def restore_raises(job_id, before):
+        raise RuntimeError("restore failed")
+
+    monkeypatch.setattr(ow, "atomic_write_private", write_lands_then_raises)
+    monkeypatch.setattr(pool, "_restore_claim_checkpoint", restore_raises)
+    with pytest.raises((OSError, RuntimeError)):
+        pool.claim_job()
+
+    queued = any(
+        isinstance(json.loads(line), dict) and json.loads(line).get("id") == "j-restore"
+        for line in pool.queue_file.read_text().splitlines() if line.strip()
+    )
+    cp = pool.checkpoints.load_or_none("j-restore")
+    assert queued, "the re-queue write landed, so the line must stay queued"
+    assert not (queued and cp is not None and cp.get("status") == "claimed"), (queued, cp)
+
+
+def test_claim_job_keeps_claim_until_requeued_line_is_fsync_durable(tmp_path, monkeypatch):
+    """Un-fsynced requeue presence must not roll back the only checkpoint."""
+    import megacook.opencode_workers as ow
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-durable", "prompt": "do it", "workdir": str(tmp_path / "w")})
+
+    real_write = ow.atomic_write_private
+    real_fsync = pool._fsync_dir
+
+    def write_lands_then_raises(path, text):
+        real_write(path, text)
+        raise KeyboardInterrupt("after replace, before dir fsync")
+
+    def fsync_raises(path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(ow, "atomic_write_private", write_lands_then_raises)
+    monkeypatch.setattr(pool, "_fsync_dir", fsync_raises)
+    with pytest.raises(KeyboardInterrupt):
+        pool.claim_job()
+
+    cp = pool.checkpoints.load_or_none("j-durable")
+    assert cp is not None and cp.get("status") == "claimed", cp
+
+    # Once the filesystem is healthy again, the stale queued+claimed residue
+    # is reconciled by the next claim instead of blocking or double-running it.
+    monkeypatch.setattr(ow, "atomic_write_private", real_write)
+    monkeypatch.setattr(pool, "_fsync_dir", real_fsync)
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-durable"
+    assert "j-durable" not in pool._queued_job_ids()

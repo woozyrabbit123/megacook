@@ -1109,6 +1109,9 @@ class WorkerPool:
                 if parsed.get("id") is not None and not parsed.get("_checkpoint_error"):
                     try:
                         before = self.checkpoints.load_or_none(str(parsed["id"]))
+                        if before is not None:
+                            before = self._reconcile_queued_claim(
+                                str(parsed["id"]), before)
                         # A retry delivery always starts a fresh generation; only
                         # a recovered (_resume) job carries its old checkpoint.
                         retry_delivery = self._is_retry_delivery(parsed)
@@ -1139,37 +1142,7 @@ class WorkerPool:
                 atomic_write_private(self.queue_file, "".join(lines))
             except BaseException:
                 if claimed_checkpoint:
-                    if claim_id in self._queued_job_ids():
-                        # The replace did not land: the job line is still
-                        # queued. Put the pre-claim checkpoint back so the
-                        # next claim still resumes it.
-                        self._restore_claim_checkpoint(claim_id, before)
-                    else:
-                        # The replace landed and then raised (e.g. a
-                        # KeyboardInterrupt after os.replace): the job line is
-                        # gone from disk. Put the original queue lines back
-                        # before restoring the checkpoint; if that rewrite also
-                        # fails, keep the claimed checkpoint -- the only
-                        # record left of the job -- for recover() to re-queue.
-                        try:
-                            atomic_write_private(self.queue_file, original_text)
-                        except BaseException:  # noqa: BLE001 - never mask the original error
-                            if claim_id in self._queued_job_ids():
-                                # The re-queue write landed before it raised:
-                                # the job line is queued again under a lock
-                                # that excluded every other writer, so the
-                                # claim checkpoint is no longer the only record
-                                # of the job.  Restore the pre-claim checkpoint;
-                                # keeping `claimed` would leave it both queued
-                                # and claimed.
-                                self._restore_claim_checkpoint(claim_id, before)
-                            else:
-                                log.warning(
-                                    "queue write raised after replace and re-queue "
-                                    "failed for %s; keeping claimed checkpoint",
-                                    claim_id, exc_info=True)
-                        else:
-                            self._restore_claim_checkpoint(claim_id, before)
+                    self._rollback_failed_claim(claim_id, before, original_text)
                 raise
         if job is not None:
             return job
@@ -1186,23 +1159,164 @@ class WorkerPool:
         prompt from scratch.
         """
         try:
-            if before is not None:
-                # The restore must be as durable as the claim it undoes: a
-                # resumable checkpoint is not terminal, so save()'s default
-                # would skip fsync and a power cut could keep the claimed copy.
-                self.checkpoints.save(before, touch=False, durable=True)
-            else:
-                path = self.checkpoints.checkpoint_path(job_id)
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                else:
-                    # Unlink is a directory change too; without the dir fsync a
-                    # power cut could bring the fresh claim checkpoint back.
-                    self._fsync_dir(path.parent)
+            self._write_restored_checkpoint(job_id, before)
         except Exception:  # noqa: BLE001 - a failed rollback must not mask the queue error
             log.warning("could not roll back claim checkpoint for %s", job_id, exc_info=True)
+
+    def _write_restored_checkpoint(self, job_id: str, before: dict | None) -> None:
+        """Durably restore ``before`` (or remove the fresh claim checkpoint)."""
+        if before is not None:
+            # The restore must be as durable as the claim it undoes: a
+            # resumable checkpoint is not terminal, so save()'s default
+            # would skip fsync and a power cut could keep the claimed copy.
+            self.checkpoints.save(before, touch=False, durable=True)
+        else:
+            self._delete_claim_checkpoint(job_id)
+
+    def _delete_claim_checkpoint(self, job_id: str) -> None:
+        path = self.checkpoints.checkpoint_path(job_id)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        # Unlink is a directory change too; without the dir fsync a
+        # power cut could bring the fresh claim checkpoint back.
+        self._fsync_dir(path.parent)
+
+    @staticmethod
+    def _checkpoint_has_history(cp: dict) -> bool:
+        return bool(cp.get("session_id") or cp.get("steps") or cp.get("attempts")
+                    or cp.get("resumed"))
+
+    def _reconcile_queued_claim(self, job_id: str, cp: dict) -> dict | None:
+        """Drop a stale ``claimed`` checkpoint whose job is still queued.
+
+        ``checkpoints.claim()`` writes ``claimed`` before the queue line is
+        removed.  If a failure or crash prevented the rollback, the job would
+        be both queued and claimed; that state is never valid while the line
+        is still queued (a live claim owns a popped line).  Demote it to
+        ``resumable`` when it has session history, or delete a fresh claim
+        that never ran, so the queued job runs once and resumes cleanly.
+        Called with the queue lock held on the selected job before claiming.
+        """
+        if cp.get("status") != "claimed":
+            return cp
+        if self._checkpoint_has_history(cp):
+            return self.checkpoints.save(
+                {**cp, "status": "resumable", "owner": None,
+                 "heartbeat_at": time.time()}, durable=True)
+        self._delete_claim_checkpoint(job_id)
+        return None
+
+    def _job_is_queued(self, job_id: str) -> bool | None:
+        """Best-effort queued check for cleanup; None if the queue is unreadable."""
+        try:
+            return job_id in self._queued_job_ids()
+        except BaseException:
+            log.warning("could not probe queue for %s; reading it directly",
+                        job_id, exc_info=True)
+        try:
+            text = self.queue_file.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return False
+        except BaseException:
+            return None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and str(obj.get("id")) == job_id:
+                return True
+        return False
+
+    def _queue_presence_durable(self, job_id: str) -> bool | None:
+        """True only if the job line is queued and its rename is fsynced."""
+        present = self._job_is_queued(job_id)
+        if present is not True:
+            return present
+        try:
+            self._fsync_dir(self.queue_file.parent)
+        except BaseException:
+            log.warning("could not fsync queue directory before trusting %s; "
+                        "keeping claimed checkpoint", job_id, exc_info=True)
+            return None
+        return True
+
+    def _rollback_failed_claim(self, claim_id: str, before: dict | None,
+                               original_text: str) -> None:
+        """Restore queue/checkpoint without letting cleanup errors escape.
+
+        Never raises: the original queue error must surface, and one failing
+        probe or restore inside cleanup must not leave the job both queued and
+        claimed.  A queue line is only trusted after its directory is fsynced,
+        so a crash cannot lose a line whose checkpoint was rolled back.
+        """
+        state = self._queue_presence_durable(claim_id)
+        if state is True:
+            self._restore_checkpoint_guarded(claim_id, before)
+            return
+        if state is None:
+            log.warning("queue state for %s unknown after failed claim write; "
+                        "keeping claimed checkpoint", claim_id)
+            return
+        try:
+            atomic_write_private(self.queue_file, original_text)
+        except BaseException:
+            if self._queue_presence_durable(claim_id) is True:
+                self._restore_checkpoint_guarded(claim_id, before)
+            else:
+                log.warning(
+                    "queue write raised after replace and re-queue failed for %s; "
+                    "keeping claimed checkpoint", claim_id, exc_info=True)
+            return
+        # The re-queue returned; still verify its presence is durable before
+        # rolling back the claimed checkpoint.
+        if self._queue_presence_durable(claim_id) is True:
+            self._restore_checkpoint_guarded(claim_id, before)
+
+    def _restore_checkpoint_guarded(self, job_id: str, before: dict | None) -> None:
+        try:
+            self._restore_claim_checkpoint(job_id, before)
+            return
+        except BaseException:
+            log.warning("claim checkpoint restore raised for %s; retrying",
+                        job_id, exc_info=True)
+        try:
+            self._write_restored_checkpoint(job_id, before)
+        except BaseException:
+            log.warning("claim checkpoint restore failed for %s; dropping queued "
+                        "line instead to avoid queued+claimed", job_id, exc_info=True)
+            self._drop_queued_job(job_id)
+
+    def _drop_queued_job(self, job_id: str) -> None:
+        """Remove one queued line under the held queue lock (last-resort cleanup)."""
+        try:
+            lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
+        except BaseException:
+            return
+        kept: list[str] = []
+        removed = False
+        for line in lines:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                kept.append(line)
+                continue
+            if (isinstance(obj, dict) and str(obj.get("id")) == job_id
+                    and not removed):
+                removed = True
+                continue
+            kept.append(line)
+        if not removed:
+            return
+        try:
+            atomic_write_private(self.queue_file, "".join(kept))
+        except BaseException:
+            log.warning("could not drop queued line %s after failed rollback",
+                        job_id, exc_info=True)
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:
@@ -1577,6 +1691,11 @@ class WorkerPool:
                 if owner_alive(owner):
                     continue  # a live pool claimed it after the snapshot
                 if job_id in self._queued_job_ids():
+                    if cp.get("status") == "claimed" and not self._checkpoint_has_history(cp):
+                        # Fresh claim whose queue line is still present: drop
+                        # the stale claim, leave the job queued.
+                        self._delete_claim_checkpoint(job_id)
+                        continue
                     recovered.append(self.checkpoints.save(
                         {**cp, "status": "resumable", "heartbeat_at": time.time()}))
                     continue

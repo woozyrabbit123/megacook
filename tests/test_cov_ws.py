@@ -248,10 +248,10 @@ def test_send_text_uses_16_and_64_bit_lengths():
     assert lengths == [(True, 1, 200, True), (True, 1, 70000, True)]
 
 
-def test_recv_skips_pong_and_accepts_masked_extended_frames_and_fragments():
+def test_recv_skips_pong_and_accepts_extended_frames_and_fragments():
     def handler(conn):
         conn.sendall(make_frame(b"", opcode=0xA))
-        conn.sendall(make_frame(b"A" * 130, mask=True))          # masked, 16-bit len
+        conn.sendall(make_frame(b"A" * 130))                      # unmasked, 16-bit len
         conn.sendall(make_frame(b"hel", fin=False))
         conn.sendall(make_frame(b"lo ", opcode=0, fin=False))
         conn.sendall(make_frame(b"world", opcode=0, fin=True))
@@ -264,6 +264,18 @@ def test_recv_skips_pong_and_accepts_masked_extended_frames_and_fragments():
         assert ws.recv_text(timeout=5) == "hello world"
         assert ws.recv_text(timeout=5) == "\ufffd\ufffd"
         assert ws.recv_text(timeout=5) == "z" * 66000
+        ws.close()
+
+
+def test_masked_server_frame_is_rejected():
+    # RFC 6455 §5.1: a client MUST fail the connection on a masked server frame
+    def handler(conn):
+        conn.sendall(make_frame(b"nope", mask=True))
+
+    with WsServer(handler) as srv:
+        ws = WebSocket(f"ws://127.0.0.1:{srv.port}/")
+        with pytest.raises(WebSocketError, match="masked"):
+            ws.recv_text(timeout=5)
         ws.close()
 
 

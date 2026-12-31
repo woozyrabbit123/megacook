@@ -128,6 +128,10 @@ class WebSocket:
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
+        if masked:
+            # RFC 6455 §5.1: a client MUST fail the connection if it receives
+            # a masked frame from the server.
+            raise WebSocketError("server sent a masked frame")
         length = b1 & 0x7F
         if length == 126:
             (length,) = struct.unpack(">H", self._read_exact(2))

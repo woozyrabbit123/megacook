@@ -72,35 +72,59 @@ def load_denylist(cfg) -> list[str]:
 
 
 def message_texts(messages) -> list[str]:
+    """Every scannable text part of a message list, including non-string shapes.
+
+    Uses the same _outbound_value_text() serialisation as outbound_texts() so
+    dict-shaped content and dict-shaped tool-call arguments are scanned rather
+    than skipped.
+    """
     texts = []
     if not isinstance(messages, list):
-        return texts
+        text = _outbound_value_text(messages)
+        return [text] if text else texts
     for msg in messages:
         if not isinstance(msg, dict):
+            text = _outbound_value_text(msg)
+            if text:
+                texts.append(text)
             continue
         content = msg.get("content")
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
             for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    texts.append(part["text"])
-                elif isinstance(part, str):
+                if isinstance(part, str):
                     texts.append(part)
+                elif part is not None:
+                    text = _outbound_value_text(part)
+                    if text:
+                        texts.append(text)
+        elif content is not None:
+            texts.append(_outbound_value_text(content))
         calls = msg.get("tool_calls")
         if isinstance(calls, list):
             for call in calls:
                 fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
                 if isinstance(fn.get("name"), str):
                     texts.append(fn["name"])
-                if isinstance(fn.get("arguments"), str):
-                    texts.append(fn["arguments"])
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    texts.append(args)
+                elif args is not None:
+                    text = _outbound_value_text(args)
+                    if text:
+                        texts.append(text)
         fn = msg.get("function_call")
         if isinstance(fn, dict):
             if isinstance(fn.get("name"), str):
                 texts.append(fn["name"])
-            if isinstance(fn.get("arguments"), str):
-                texts.append(fn["arguments"])
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                texts.append(args)
+            elif args is not None:
+                text = _outbound_value_text(args)
+                if text:
+                    texts.append(text)
     return texts
 
 
@@ -401,6 +425,38 @@ def redact_patterns(text: str, patterns) -> str:
     return out
 
 
+def _redact_structured(value, clean):
+    """Redact every string in a structured value, preserving its shape.
+
+    Uses a JSON round-trip (the same serialisation outbound_texts() scans) so
+    dict keys, nested values and non-string leaves are cleaned together. Falls
+    back to a recursive walk when the value is not JSON-serialisable or the
+    cleaned text no longer parses.
+    """
+    try:
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return _redact_walk(value, clean)
+    cleaned = clean(raw)
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        return _redact_walk(value, clean)
+
+
+def _redact_walk(value, clean):
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, list):
+        return [_redact_walk(v, clean) for v in value]
+    if isinstance(value, dict):
+        return {
+            (_redact_walk(k, clean) if isinstance(k, str) else k): _redact_walk(v, clean)
+            for k, v in value.items()
+        }
+    return value
+
+
 def redact_messages(messages, terms, patterns=None):
     if (not terms and not patterns) or not isinstance(messages, list):
         return messages
@@ -412,25 +468,14 @@ def redact_messages(messages, terms, patterns=None):
     out = []
     for msg in messages:
         if not isinstance(msg, dict):
-            out.append(msg)
+            out.append(clean(msg) if isinstance(msg, str) else msg)
             continue
         item = dict(msg)
         content = item.get("content")
         if isinstance(content, str):
             item["content"] = clean(content)
-        elif isinstance(content, list):
-            parts = []
-            for part in content:
-                if isinstance(part, dict):
-                    p = dict(part)
-                    if isinstance(p.get("text"), str):
-                        p["text"] = clean(p["text"])
-                    parts.append(p)
-                elif isinstance(part, str):
-                    parts.append(clean(part))
-                else:
-                    parts.append(part)
-            item["content"] = parts
+        elif content is not None:
+            item["content"] = _redact_structured(content, clean)
         calls = item.get("tool_calls")
         if isinstance(calls, list):
             new_calls = []
@@ -440,8 +485,11 @@ def redact_messages(messages, terms, patterns=None):
                     fn = c.get("function")
                     if isinstance(fn, dict):
                         f = dict(fn)
-                        if isinstance(f.get("arguments"), str):
-                            f["arguments"] = clean(f["arguments"])
+                        args = f.get("arguments")
+                        if isinstance(args, str):
+                            f["arguments"] = clean(args)
+                        elif args is not None:
+                            f["arguments"] = _redact_structured(args, clean)
                         c["function"] = f
                     new_calls.append(c)
                 else:
@@ -450,8 +498,11 @@ def redact_messages(messages, terms, patterns=None):
         fn = item.get("function_call")
         if isinstance(fn, dict):
             f = dict(fn)
-            if isinstance(f.get("arguments"), str):
-                f["arguments"] = clean(f["arguments"])
+            args = f.get("arguments")
+            if isinstance(args, str):
+                f["arguments"] = clean(args)
+            elif args is not None:
+                f["arguments"] = _redact_structured(args, clean)
             item["function_call"] = f
         out.append(item)
     return out

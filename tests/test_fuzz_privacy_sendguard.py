@@ -14,7 +14,9 @@ import pytest
 
 from megacook.privacy import (
     content_private,
+    local_only_private,
     redact_messages,
+    redact_patterns,
     redaction_patterns,
     training_data_ok,
 )
@@ -125,3 +127,29 @@ def test_other_invisible_separators_do_not_hide_a_credential():
 def test_fullwidth_credential_is_still_blocked_after_nfkc():
     key = "\uff53\uff4b-ABCDEFGHIJKLMNOPQRSTU"  # fullwidth s k, ASCII dash
     assert training_data_ok(_body(key), CODE, CFG, "public") is False
+
+
+# Unicode format characters outside the enumerated regex class used to split a
+# token: a health phrase read as public and an obfuscated credential went out
+# unmasked. Both must fold to the plain text they look like.
+SPLITTERS = ["\u2066", "\u2067", "\u2068", "\u2069", "\u034f", "\u180e", "\u061c",
+             "\u200e", "\u2060", "\ufeff"]
+
+
+@pytest.mark.parametrize("cp", SPLITTERS)
+def test_format_char_cannot_split_a_health_phrase(cp):
+    assert local_only_private(_body(f"my{cp} health has been bad"), CFG) is True
+
+
+@pytest.mark.parametrize("cp", SPLITTERS)
+def test_format_char_cannot_split_a_credential_for_masking(cp):
+    key = "sk-" + cp + "ABCDEFGHIJKLMNOPQRST"
+    assert redact_patterns("my key is " + key, redaction_patterns(None)) == "[REDACTED]"
+    assert training_data_ok(_body(key), CODE, CFG, "public") is False
+
+
+def test_plain_text_is_unchanged_by_the_format_strip():
+    assert local_only_private(_body("my health has been bad"), CFG) is True
+    assert local_only_private(_body("our health endpoint returns 500"), CFG) is False
+    assert redact_patterns("mail alice@example.com now",
+                           redaction_patterns(None)) == "mail [REDACTED] now"

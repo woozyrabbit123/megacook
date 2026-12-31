@@ -41,7 +41,9 @@ provider tiers and decides how many local agent workers the machine can afford t
 
 ## Quickstart
 
-Requires Python 3.11+ and `git`. There are no runtime dependencies.
+Requires Python 3.11+ and `git`. There are no runtime dependencies. On Debian/Ubuntu
+install `python3-venv` first if `python3 -m venv` reports that `ensurepip` is missing
+(or use `uv venv .venv`).
 
 ```bash
 git clone https://github.com/woozyrabbit123/megacook.git

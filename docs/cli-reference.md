@@ -1,5 +1,9 @@
 # CLI reference: config checks and worker fleets
 
+Examples below use the default `/etc/megacook/config.toml` (`--system` layout). In the
+default user layout pass `--config ~/.config/megacook/config.toml` and prefix
+`MEGACOOK_DEV_CONFIG=1`, otherwise the CLI looks in `/etc/megacook/` and fails.
+
 ## megacook check-config
 
 `megacook check-config` validates the configuration file locally: no provider is

@@ -140,3 +140,34 @@ autoscaler decision in one view. Related commands: `megacook rank --json`
 ```bash
 megacook stats
 ```
+
+## megacook health
+
+`megacook health` checks the local router, the autoscaler and the quota state,
+and prints three status lines. It takes no arguments, only reads local state,
+and is safe to run at any time.
+
+```bash
+megacook health
+```
+
+## megacook restore
+
+`megacook restore` restores the quota database and config from a backup
+snapshot. Choose the snapshot with `--from <dir>` or `--latest` for the newest
+one. `--i-am-owner` is required — it confirms the owner is restoring
+interactively, and the command refuses without it.
+
+```bash
+megacook restore --latest --i-am-owner
+```
+
+## megacook record-crash
+
+`megacook record-crash --unit <unit>` appends the last crash reason of a
+systemd unit to the persistent log, so the reason survives after the journal
+rotates. `--unit` is required.
+
+```bash
+megacook record-crash --unit megacook-router.service
+```

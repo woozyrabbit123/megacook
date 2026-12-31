@@ -88,6 +88,27 @@ def test_legacy_function_call_dict_arguments_are_scanned_and_redacted(cfg):
     assert EMAIL not in json.dumps(out)
 
 
+def test_dict_shaped_tool_calls_field_is_scanned_and_redacted(cfg):
+    body = {"messages": [{
+        "role": "assistant",
+        "tool_calls": {"function": {"name": "save_note", "arguments": {"body": f"email {EMAIL}"}}},
+    }]}
+    assert content_private(body, cfg) is True
+    assert classify_trust(body, None, cfg) == "private"
+    out = redact_messages(body["messages"], [], privacy.DEFAULT_PRIVATE_PATTERNS)
+    assert EMAIL not in json.dumps(out)
+    assert out[0]["tool_calls"]["function"]["arguments"]["body"] == "email [REDACTED]"
+
+
+def test_structured_redaction_preserves_key_order(cfg):
+    payload = {"z_first": f"email {EMAIL}", "a_second": "plain"}
+    body = _dict_args_body(payload)
+    out = redact_messages(body["messages"], [], privacy.DEFAULT_PRIVATE_PATTERNS)
+    args = out[1]["tool_calls"][0]["function"]["arguments"]
+    assert list(args) == ["z_first", "a_second"]
+    assert args["z_first"] == "email [REDACTED]"
+
+
 def test_public_dict_content_stays_public_and_unchanged(cfg):
     content = {"text": "what is the weather in Leeds today?"}
     body = _content_body(content)

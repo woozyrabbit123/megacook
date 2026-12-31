@@ -489,6 +489,11 @@ def run_rounds(job: dict, store: JobStore, cfg: BuildConfig, worker) -> bool:
     same = 0
     failure_tail = job.get("last_failure_tail")
     while job["rounds"] < int(job["max_rounds"]):
+        # Recheck before every round: the switch can be flipped mid-job and a
+        # later round must not start a worker after it is on.
+        if _kill_switch_active(cfg):
+            park(job, store, "kill switch is active: refusing another worker round")
+            return False
         rnd = job["rounds"] + 1
         prompt = build_prompt(job, rnd, failure_tail, cfg.test_cmd)
         store.event(job, "round_start", round=rnd)
@@ -861,6 +866,10 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
     if _kill_switch_active(cfg):
         park(job, store, "kill switch is active: refusing to run this job")
         return job
+    path = getattr(cfg, "kill_switch_path", None)
+    if path and hasattr(worker, "kill_switch_path"):
+        # The worker honours the same configured switch path as the runner.
+        worker.kill_switch_path = path
     try:
         if job["stage"] == "queued":
             wt = prepare_worktree(job, store, cfg)
@@ -885,14 +894,23 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
             store.event(job, "dry_run", stage=job["stage"])
             return job
         if job["stage"] == "gated":
+            if _kill_switch_active(cfg):
+                park(job, store, "kill switch is active: refusing to commit")
+                return job
             commit_job(job, store, cfg)
         if job["stage"] == "committed":
+            if _kill_switch_active(cfg):
+                park(job, store, "kill switch is active: refusing to push or open a PR")
+                return job
             if not cfg.pr_repo:
                 job["pushed"] = False
                 open_pr(job, store, cfg)
                 return job
             push_job(job, store, cfg)
         if job["stage"] == "pushed":
+            if _kill_switch_active(cfg):
+                park(job, store, "kill switch is active: refusing to open a PR")
+                return job
             open_pr(job, store, cfg)
     except WorkerError as e:
         # A worker that cannot even start (missing binary, bwrap absent, bad

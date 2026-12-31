@@ -109,6 +109,16 @@ def config_from_args(args) -> BuildConfig:
     gates = tuple(g.strip() for g in (args.gates or "").split(",") if g.strip())
     secgate_cmd = tuple(shlex.split(args.secgate_cmd)) if getattr(args, "secgate_cmd", None) else ()
     pr_repo = None if getattr(args, "no_pr", False) else getattr(args, "pr_repo", None)
+    kill_switch_path = getattr(args, "kill_switch_path", None)
+    if not kill_switch_path:
+        # No --kill-switch-path on the command line: honour the configured
+        # security.kill_switch_path so a switch at the operator's path stops
+        # the build without every caller having to pass the flag.
+        try:
+            from .. import config as _config
+            kill_switch_path = (_config.load().get("security") or {}).get("kill_switch_path")
+        except Exception:
+            kill_switch_path = None
     cfg = BuildConfig(
         repo=repo, base=args.base, base_branch=args.base_branch,
         test_cmd=args.test_cmd, max_rounds=args.max_rounds, stuck_after=args.stuck_after,
@@ -116,7 +126,7 @@ def config_from_args(args) -> BuildConfig:
         allow_missing_gates=args.allow_missing_gates,
         fork_remote=args.fork_remote, fork_owner=args.fork_owner,
         pr_repo=pr_repo, pr_draft=not getattr(args, "no_draft", False),
-        gh_bin=args.gh_bin, kill_switch_path=getattr(args, "kill_switch_path", None),
+        gh_bin=args.gh_bin, kill_switch_path=kill_switch_path,
     )
     if not getattr(args, "json", False):
         cfg.notify = lambda msg: print(f"[selfbuild] {msg}", file=sys.stderr, flush=True)

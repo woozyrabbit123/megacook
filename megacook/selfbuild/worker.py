@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..privacy import kill_switch_any
 from ..opencode_workers import (
     DEFAULT_MODEL_PRIORITY,
     RATE_LIMIT_RE,
@@ -70,6 +71,19 @@ class WorkerResult:
         }
 
 
+def _kill_switch_refusal(model: str, path: str | None) -> WorkerResult | None:
+    """A refusal result when the kill switch is on, else None.
+
+    ``path`` is the configured ``security.kill_switch_path``; None falls back to
+    the env/user/system paths.
+    """
+    cfg = {"security": {"kill_switch_path": path}} if path else None
+    if not kill_switch_any(cfg):
+        return None
+    return WorkerResult(model=model, ok=False, rc=None, seconds=0.0,
+                        error="kill switch is active: refusing to run a worker")
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -99,7 +113,8 @@ class OpencodeCodeWorker:
     """``opencode run`` on Zen free models, sandboxed to the job worktree."""
 
     def __init__(self, *, models=None, binary: str = "opencode", timeout: float = 900.0,
-                 sandbox: bool = True, home=None, auth_file=None, bwrap: str = "bwrap"):
+                 sandbox: bool = True, home=None, auth_file=None, bwrap: str = "bwrap",
+                 kill_switch_path: str | None = None):
         self.models = list(models or DEFAULT_MODELS)
         if not self.models:
             raise WorkerError("no worker models configured")
@@ -114,6 +129,7 @@ class OpencodeCodeWorker:
         self.home = Path(home) if home else Path.home()
         self.auth_file = Path(auth_file) if auth_file else default_auth_file(self.home)
         self.bwrap = bwrap
+        self.kill_switch_path = kill_switch_path
         self._resolved: Path | None = None
 
     # -- command ---------------------------------------------------------
@@ -151,6 +167,9 @@ class OpencodeCodeWorker:
     # -- one run ---------------------------------------------------------
     def run(self, prompt: str, *, workdir, model: str | None = None) -> WorkerResult:
         model = model or self.models[0]
+        refusal = _kill_switch_refusal(model, self.kill_switch_path)
+        if refusal is not None:
+            return refusal
         if not isinstance(prompt, str) or not prompt.strip():
             raise WorkerError("prompt must be a non-empty string")
         if len(prompt) > MAX_PROMPT_CHARS:
@@ -202,6 +221,9 @@ class OpencodeCodeWorker:
         last: WorkerResult | None = None
         total_seconds = 0.0
         tokens: dict = {}
+        refusal = _kill_switch_refusal(self.models[0], self.kill_switch_path)
+        if refusal is not None:
+            return refusal
         for i in range(len(self.models)):
             model = self.models[(rotate + i) % len(self.models)]
             res = self.run(prompt, workdir=workdir, model=model)
@@ -227,7 +249,8 @@ class CommandWorker:
     """Run ``<worker_cmd> <prompt>`` in the worktree — a scripted or alternative worker."""
 
     def __init__(self, worker_cmd, *, timeout: float = 900.0, sandbox: bool = True,
-                 home=None, extra_args=(), bwrap: str = "bwrap"):
+                 home=None, extra_args=(), bwrap: str = "bwrap",
+                 kill_switch_path: str | None = None):
         if isinstance(worker_cmd, str):
             worker_cmd = [worker_cmd]
         self.worker_cmd = [str(p) for p in worker_cmd]
@@ -239,6 +262,7 @@ class CommandWorker:
         self.home = Path(home) if home else Path.home()
         self.extra_args = [str(a) for a in extra_args]
         self.bwrap = bwrap
+        self.kill_switch_path = kill_switch_path
 
     def argv(self, prompt: str, *, workdir) -> list[str]:
         inner = [*self.worker_cmd, *self.extra_args, prompt]
@@ -250,6 +274,9 @@ class CommandWorker:
                           bwrap=self.bwrap)
 
     def run_with_failover(self, prompt: str, *, workdir, rotate: int = 0) -> WorkerResult:
+        refusal = _kill_switch_refusal(self.models[0], self.kill_switch_path)
+        if refusal is not None:
+            return refusal
         if not isinstance(prompt, str) or not prompt.strip():
             raise WorkerError("prompt must be a non-empty string")
         work = Path(workdir).expanduser()

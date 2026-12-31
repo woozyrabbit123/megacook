@@ -152,9 +152,21 @@ def check_pack(text: str, limit: int = MAX_PACK_CHARS, source: str = "") -> None
     check_text(text, source)
 
 
-def check_kill_switch() -> None:
-    """Refuse to open or drive any consult while the kill switch is on."""
-    if kill_switch_any():
+def check_kill_switch(cfg: dict | None = None) -> None:
+    """Refuse to open or drive any consult while the kill switch is on.
+
+    The configured ``security.kill_switch_path`` counts, so a switch created at
+    the path the operator configured stops a consult even though no caller
+    passes a config.  A config that cannot be loaded falls back to the
+    env/user/system paths, which still fail closed.
+    """
+    if cfg is None:
+        try:
+            from .. import config as _config
+            cfg = _config.load()
+        except Exception:
+            cfg = None
+    if kill_switch_any(cfg):
         raise PolicyRefusal("kill switch is active: refusing to contact any chatbot")
 
 

@@ -635,7 +635,7 @@ class _EventJournal:
 
 
 def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencode",
-               timeout: float = 900.0, env: dict | None = None,
+               timeout: float = 900.0, env: dict | None = None, cfg: dict | None = None,
                answer_file: str | None = None, clock=time.time, sandbox: bool = True,
                home=None, auth_file=None, bwrap: str = "bwrap",
                session_id: str | None = None, continue_prompt: str | None = None,
@@ -659,7 +659,7 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     ``$HOME`` and a cleared environment; if bwrap is unavailable the job fails
     closed instead of running with the host home directory readable.
     """
-    if kill_switch_any():
+    if kill_switch_any(cfg):
         return WorkerResult(model=model, success=False, rc=None, seconds=0.0,
                             error="kill switch is active: refusing to run a worker",
                             started=time.time())
@@ -921,7 +921,7 @@ class WorkerPool:
         self.retry_delay = float(self.oc.get("retry_delay_seconds") or 1)
         self._runner = runner or (lambda model, prompt, workdir, **kw: run_worker(
             model, prompt, workdir, opencode_bin=self.bin, timeout=self.job_timeout,
-            env=env, **kw))
+            env=env, cfg=self.cfg, **kw))
         self._discover = discover
         self._sleep = sleep
         self._clock = clock

@@ -64,7 +64,6 @@ def get_env(name: str, env: dict | None = None) -> str:
 
 def attempts(env: dict | None = None) -> list:
     """(provider, model) routes in preference order; free tiers only."""
-    env = env if env is not None else load_env()
     out = []
     if get_env("GROQ_API_KEY", env):
         out += [("groq", "openai/gpt-oss-120b"), ("groq", "openai/gpt-oss-20b")]
@@ -88,7 +87,7 @@ def post_json(url: str, key: str, payload: dict, timeout: int = 120) -> dict:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def _message(provider: str, model: str, messages: list, env: dict) -> str:
+def _message(provider: str, model: str, messages: list, env: dict | None) -> str:
     payload = {"messages": messages, "temperature": 0.1, "max_tokens": 1600, "stream": False}
     if provider == "groq":
         payload["model"] = model
@@ -123,7 +122,6 @@ def parse_verdict(text: str) -> dict:
 
 def check(kind: str, text: str, env: dict | None = None) -> dict:
     """Return the gate verdict.  A gate that cannot run fails closed ('block')."""
-    env = env if env is not None else load_env()
     routes = attempts(env)
     if not routes:
         return {"verdict": "block", "reason": "no free gpt-oss route configured",

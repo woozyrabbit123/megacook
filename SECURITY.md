@@ -27,21 +27,30 @@ enforced by the router.
   request whose tool definitions include a send tool.
 - **No-personal-context gate.** Cohere, Z.ai and OpenCode Go have `no_personal_context = true`. Those providers receive a request only when the caller labels the content source as `code`, `technical` or `public_doc`, sets no email/messages/memory/person/contact marker, the request passes the denylist, and it is not private-tagged. Missing or unknown labels fail closed. There is no fallback onto these providers. The gate relies on honest caller labels.
 - **Private request routing.** The router masks the outbound payload first (denylist
-  terms and `security.private_patterns` are replaced with `[REDACTED]`) and then
-  classifies **what will actually be sent**. A request tagged private
+  terms, `security.private_patterns` and credential shapes — API keys, bearer
+  tokens, password assignments — are replaced with `[REDACTED]` in `messages`, client
+  tool schemas and the top-level `stop`, `response_format` and `tool_choice` fields)
+  and then classifies **what will actually be sent**. A request tagged private
   (`X-Megacook-Trust: private`, `X-Megacook-Private`, metadata), carrying a
   `private_markers` hit, still matching a private pattern after masking, or whose
   denylist could not be read, is sent only to `security.private_providers`. If that
   list is empty or none of those providers can serve the request, the router refuses.
-  It does not fall back to a provider outside the list. A raw pattern hit that the
-  masking removed no longer makes the request private: the provider only ever receives
+  It does not fall back to a provider outside the list. Health and benefits documents
+  (medical/clinical context, fit note, benefit letter, universal credit, PIP, housing
+  benefit, NHS letter) and `private_markers` hits are judged on the **raw** request
+  before masking: they stay local-only even when masking would have removed the
+  terms, and a marker inside a masked email or denylist term still counts. A raw hit
+  on the other patterns (email, phone, postcode, NI number, credentials) that the
+  masking removed does not make the request private: the provider only ever receives
   the masked text, so a single email in old history no longer refuses every later
-  request that carries it.
+  request that carries it. If the masker itself raises, the request is refused
+  (`500 masker_failed`) and nothing is forwarded.
 - **Private-pattern denylist.** The default `security.private_patterns` list matches UK
   National Insurance number shapes, UK postcodes, phone numbers (UK national `0…` /
   `+44`, US `555-123-4567` / `(555) 123-4567` / `+1 555 123 4567`, Australian
   `(02) 1234 5678` / `+61 412 345 678`, and other E.164 `+49 …` forms), email
-  addresses, and generic health and benefits terms. It contains no
+  addresses, credential shapes (provider keys, GitHub tokens, Bearer tokens, JWTs,
+  `api_key = …` / `password: …` assignments) and generic health and benefits terms. It contains no
   personal data. A hit is replaced with `[REDACTED]` in the outbound payload before
   classification (see above): when no allowlisted provider is needed the masked
   request can use any free model. Integrations must tag memory-derived context as

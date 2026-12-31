@@ -488,14 +488,21 @@ def test_kill_switch_blocks_send_tool_path(cfg, router, upstream, tmp_path):
 
 
 def test_default_private_patterns_are_masked_before_classification(cfg, router, upstream):
-    # Mask before classification: the email and the benefits wording are
-    # redacted in the payload that is sent, so the request is no longer private
-    # and routes to a free provider with no raw personal text in it.
-    router.complete(request(content="contact desk@example.invalid about universal credit"))
+    # Mask before classification: the email is redacted in the payload that is
+    # sent, so the request is no longer private and routes to a free provider
+    # with no raw personal text in it.
+    router.complete(request(content="contact desk@example.invalid about the timetable"))
     sent = upstream.calls[-1]["body"]["messages"][0]["content"]
     assert "desk@example.invalid" not in sent
-    assert "universal credit" not in sent.lower()
     assert "[REDACTED]" in sent
+
+
+def test_default_health_terms_stay_local_only_after_masking(cfg, router, upstream):
+    # Benefits wording is not downgraded to the public lane by masking.
+    with pytest.raises(RequestError) as e:
+        router.complete(request(content="contact desk@example.invalid about universal credit"))
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
 
 
 def test_private_markers_fail_closed(cfg, router, upstream):

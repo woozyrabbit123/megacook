@@ -45,6 +45,33 @@ DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
     MEDICAL_CONTEXT_PATTERN,
 )
+# Credential shapes (API keys, tokens, passwords). Masked out of the outbound
+# payload like an email or a phone number, so the provider receives [REDACTED]
+# and the request may still use the public lane.
+CREDENTIAL_PATTERNS = (
+    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\blin_api_[A-Za-z0-9]{16,}\b",
+    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
+    # Bare JWT (three base64url parts, header starting eyJ) — credential-bearing even
+    # without a "Bearer" prefix.
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    r"(?i)\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|secret[ _-]?key|"
+    r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
+    r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
+)
+# Signals that keep a request on security.private_providers even after masking.
+# Health and benefits documents must never reach a public provider, masked or
+# not: masking is lossy, and [REDACTED] does not make a medical record public.
+LOCAL_ONLY_PATTERNS = (
+    MEDICAL_CONTEXT_PATTERN,
+    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
+    r"disability living allowance|attendance allowance|personal independence payment|"
+    r"universal credit|housing benefit|patient record|nhs letter)\b",
+)
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
 # A deployed config still lists them under security.private_patterns, so they are
 # upgraded on read instead of being re-added as custom patterns.
@@ -221,13 +248,23 @@ def effective_private_patterns(custom) -> list[str]:
     return patterns
 
 
+def redaction_patterns(custom) -> list[str]:
+    """Patterns masked out of an outbound payload: private patterns plus credentials.
+
+    Credentials are masked like an email, not classified as personal context, so a
+    code snippet carrying an API key is redacted and may still use the public lane.
+    """
+    return effective_private_patterns(custom) + list(CREDENTIAL_PATTERNS)
+
+
 def content_private(body, cfg) -> bool:
     sec = cfg.get("security") or {}
-    texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
+    # Every outbound part counts, not just messages and tools: a value in stop,
+    # response_format or tool_choice reaches the provider too.
     if isinstance(body, dict):
-        arm = tools_text(body.get("tools"))
-        if arm:
-            texts.append(arm)
+        texts = outbound_texts(body)
+    else:
+        texts = message_texts(body)
     blob = "\n".join(texts)
     lowered = blob.lower()
     try:
@@ -248,6 +285,27 @@ def content_private(body, cfg) -> bool:
     return False
 
 
+def local_only_private(body, cfg) -> bool:
+    """Raw-text signals that keep a request on private providers after masking.
+
+    Health and benefits documents must stay local-only even when masking has
+    replaced the terms with [REDACTED], and an explicit security.private_markers
+    hit counts even when the marker sits inside a masked email or denylist term.
+    Evaluated on the unmasked request, before redaction.
+    """
+    sec = cfg.get("security") or {}
+    blob = "\n".join(outbound_texts(body))
+    lowered = blob.lower()
+    for marker in sec.get("private_markers") or []:
+        if isinstance(marker, str) and marker and marker.lower() in lowered:
+            return True
+    scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
+    for pattern in LOCAL_ONLY_PATTERNS:
+        if re.search(pattern, scan, re.I):
+            return True
+    return False
+
+
 ALLOWED_CONTENT_SOURCES = frozenset({"code", "technical", "public_doc"})
 PERSONAL_SOURCE_MARKERS = frozenset({
     "email", "messages", "message", "memory", "memory_derived", "person",
@@ -258,23 +316,9 @@ PERSONAL_SOURCE_MARKERS = frozenset({
 # Zenith's rule: no API keys, tokens, passwords or credentials; no ID numbers
 # (NI, NHS), addresses, bank or health/benefits documents. Everything else is fine.
 # Any match refuses the request (fail closed); nothing is redacted and forwarded.
-TRAINING_BLOCK_PATTERNS = (
-    # Credential-shaped strings.
-    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b",
-    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
-    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
-    r"\blin_api_[A-Za-z0-9]{16,}\b",
-    r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
-    r"\bAKIA[0-9A-Z]{16}\b",
-    r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",
-    # Bare JWT (three base64url parts, header starting eyJ) — credential-bearing even
-    # without a "Bearer" prefix.
-    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+TRAINING_BLOCK_PATTERNS = CREDENTIAL_PATTERNS + (
     # National Insurance numbers: compact AB123456C and the spaced AB 12 34 56 C.
     r"\b[A-CEGHJ-PR-TW-Z]{2}(?:\s?\d{2}){3}\s?[A-D]\b",
-    r"(?i)\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|secret[ _-]?key|"
-    r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
-    r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
     # Government IDs, bank details, card numbers (Visa/MC/Amex/Discover shapes).
     r"(?i)\bnhs\s*(?:number|no\.?)\b",
     r"\b\d{3}[\s-]\d{3}[\s-]\d{4}\b",
@@ -627,6 +671,22 @@ def redact_tools(tools, terms, patterns=None):
         return value
 
     return walk(tools)
+
+
+def redact_value(value, terms, patterns=None):
+    """Redact denylist terms and private patterns from one structured value.
+
+    Used for outbound fields outside messages and tools (stop, response_format,
+    tool_choice) so a value there is masked like any message text.
+    """
+    if not terms and not patterns:
+        return value
+    terms = terms or []
+
+    def clean(s):
+        return redact_patterns(redact_text(s, terms), patterns)
+
+    return _redact_structured(value, clean)
 
 
 def kill_switch_on(cfg) -> bool:

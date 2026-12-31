@@ -188,18 +188,50 @@ class RateLimiter:
         Returns ``(allowed, reason, retry_after_seconds, recorded_at)``;
         ``recorded_at`` is ``None`` and nothing is written when refused.
         """
+        return self.reserve_many([surface], now=now, min_allowed=1)[resolve_surface(surface)]
+
+    def reserve_many(self, surfaces: list[str], now: float | None = None,
+                     min_allowed: int = 1
+                     ) -> dict[str, tuple[bool, str, float, float | None]]:
+        """Atomically check and reserve one send on each of ``surfaces``.
+
+        All checks and writes happen under one lock acquisition.  If fewer
+        than ``min_allowed`` surfaces are allowed, nothing is written and
+        every surface is reported refused.  Returns a mapping of surface to
+        ``(allowed, reason, retry_after_seconds, recorded_at)``.
+
+        Lock ordering: callers that also hold a run lock (``seats.run_consult``)
+        take ``.limits.lock`` while holding ``.run.lock``; nothing takes them
+        in the reverse order.
+        """
         now = self.clock() if now is None else float(now)
-        surface = resolve_surface(surface)
+        resolved = [resolve_surface(s) for s in surfaces]
         with self._locked():
-            lim = self.limits_for(surface)
+            lims = {surface: self.limits_for(surface) for surface in resolved}
             usage = self._load_usage()
-            stamps = self._prune(usage.get(surface, []), now)
-            allowed, reason, wait = self._decide(surface, now, stamps, lim)
-            if not allowed:
-                return False, reason, wait, None
-            usage[surface] = stamps + [now]
-            _atomic_write(self.usage_path, usage)
-        return True, reason, wait, now
+            decisions: dict[str, tuple[bool, str, float, float | None]] = {}
+            stamps_by: dict[str, list[float]] = {}
+            allowed_surfaces: list[str] = []
+            for surface in resolved:
+                stamps = self._prune(usage.get(surface, []), now)
+                stamps_by[surface] = stamps
+                ok, reason, wait = self._decide(surface, now, stamps, lims[surface])
+                decisions[surface] = (ok, reason, wait, None)
+                if ok:
+                    allowed_surfaces.append(surface)
+            if len(allowed_surfaces) >= min_allowed:
+                for surface in allowed_surfaces:
+                    usage[surface] = stamps_by[surface] + [now]
+                    decisions[surface] = (True, "ok", 0.0, now)
+                _atomic_write(self.usage_path, usage)
+            else:
+                for surface in allowed_surfaces:
+                    decisions[surface] = (
+                        False,
+                        f"only {len(allowed_surfaces)} of {len(resolved)} seats allowed "
+                        f"(need {min_allowed})",
+                        0.0, None)
+        return decisions
 
     def record(self, surface: str, now: float | None = None) -> float:
         """Record one send on ``surface``.  Returns the timestamp recorded.

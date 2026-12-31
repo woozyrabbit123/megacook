@@ -173,8 +173,8 @@ def test_run_consult_reserve_refusal_skips_send(tmp_path, monkeypatch):
         def check(self, surface, now=None):
             return True, "ok", 0.0
 
-        def reserve(self, surface, now=None):
-            return False, "blocked on " + surface, 30.0, None
+        def reserve_many(self, surfaces, now=None, min_allowed=1):
+            return {s: (False, "blocked on " + s, 30.0, None) for s in surfaces}
 
     delivered = []
 
@@ -189,7 +189,7 @@ def test_run_consult_reserve_refusal_skips_send(tmp_path, monkeypatch):
                         lambda *a, **k: delivered.append(a) or {
                             "status": "answered", "text": "x", "delivered": True})
 
-    with pytest.raises(TransportError, match="no seat delivered"):
+    with pytest.raises(PolicyRefusal, match="refused by per-chatbot rate limits"):
         seats.run_consult(
             question="q",
             seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
@@ -197,3 +197,112 @@ def test_run_consult_reserve_refusal_skips_send(tmp_path, monkeypatch):
             limiter=RefusingLimiter(), ledger_path=tmp_path / "ledger.jsonl")
 
     assert delivered == []
+
+
+def test_dry_run_below_minimum_returns_plan_without_recording(tmp_path):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+    lim.record("perplexity", now=1000.0)
+    lim.record("grok", now=1000.0)
+
+    out = seats.run_consult(
+        question="q",
+        seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+        consult_id="dry-run-refused", home=tmp_path, limiter=lim, dry_run=True)
+
+    assert out["dry_run"] is True
+    assert all(not c["allowed"] for c in out["rate_checks"].values())
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("grok", now=1000.0)["hour"] == 1
+    assert not (tmp_path / "runs").exists()
+
+
+def test_concurrent_run_consult_does_not_exceed_limit(tmp_path, monkeypatch):
+    import time
+
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            return _Tab()
+
+    delivered = []
+
+    def fake_deliver(tab, prompt, marker, end_marker=None, **kw):
+        time.sleep(0.05)
+        delivered.append(tab)
+        return {"status": "answered", "text": "x", "delivered": True}
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read", fake_deliver)
+    monkeypatch.setattr(seats.screens, "save_png", lambda tab, path: str(path))
+
+    barrier = threading.Barrier(2)
+    outcomes = []
+    lock = threading.Lock()
+
+    def call(index):
+        barrier.wait()
+        try:
+            seats.run_consult(
+                question="q",
+                seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+                consult_id=f"race{index:04d}", home=tmp_path, driver=Driver(),
+                limiter=lim, ledger_path=tmp_path / f"ledger{index}.jsonl")
+            outcome = "ok"
+        except (TransportError, PolicyRefusal) as exc:
+            outcome = type(exc).__name__
+        with lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert outcomes.count("ok") == 1, outcomes
+    assert len(outcomes) == 2
+    assert len(delivered) == 2
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("grok", now=1000.0)["hour"] == 1
+
+
+def test_reserve_then_not_sent_is_counted_conservatively(tmp_path, monkeypatch):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            return _Tab()
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read",
+                        lambda *a, **k: {"status": "not-sent", "text": "",
+                                         "delivered": False})
+
+    with pytest.raises(TransportError, match="no seat delivered"):
+        seats.run_consult(
+            question="q",
+            seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+            consult_id="not-sent", home=tmp_path, driver=Driver(), limiter=lim,
+            ledger_path=tmp_path / "ledger.jsonl")
+
+    # Reservation is deliberately conservative: quota is spent once a send is
+    # attempted, even if delivery reports not-sent.
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("grok", now=1000.0)["hour"] == 1

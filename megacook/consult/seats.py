@@ -296,23 +296,59 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
         results: dict[str, dict] = {}
         result_lock = threading.Lock()
 
-        def work(entry: dict) -> None:
+        # Open tabs first, then reserve all seats in one atomic batch.  A
+        # failed tab setup consumes no rate-limit quota, and reserve_many
+        # writes nothing unless at least min_allowed seats are allowed.
+        def open_tab(entry: dict) -> tuple[str, object | None, str | None]:
+            surface = entry["seat"].surface
+            try:
+                return surface, drv.ensure_tab(surface), None
+            except Exception as exc:  # noqa: BLE001
+                return surface, None, f"{type(exc).__name__}: {exc}"
+
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            opened = list(pool.map(open_tab, candidates))
+        tabs = {s: tab for s, tab, err in opened if tab is not None}
+        for surface, tab, err in opened:
+            if tab is None:
+                role = next(e["seat"].role for e in candidates
+                            if e["seat"].surface == surface)
+                results[surface] = {"surface": surface, "role": role,
+                                    "status": "error", "text": "",
+                                    "detail": err}
+
+        ready = [e for e in candidates if e["seat"].surface in tabs]
+        reserved: list[tuple[dict, object, float]] = []
+        if ready:
+            min_allowed = min(2, len(ready))
+            reservations = limiter.reserve_many(
+                [e["seat"].surface for e in ready], min_allowed=min_allowed)
+            for entry in ready:
+                surface = entry["seat"].surface
+                ok, reason, wait, sent_at = reservations[surface]
+                rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                        "retry_after_seconds": round(wait, 1)}
+                if ok and sent_at is not None:
+                    reserved.append((entry, tabs[surface], sent_at))
+                else:
+                    results[surface] = {
+                        "surface": surface, "role": entry["seat"].role,
+                        "status": "rate-limited", "text": "", "detail": reason,
+                        "retry_after_seconds": round(wait, 1)}
+            if len(reserved) < min_allowed:
+                detail = "; ".join(
+                    f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
+                    for s, c in rate_checks.items() if not c["allowed"])
+                raise PolicyRefusal(
+                    f"refused by per-chatbot rate limits, nothing was sent: "
+                    f"only {len(reserved)} of {len(plan)} seats allowed ({detail})")
+
+        def work(item: tuple[dict, object, float]) -> None:
+            entry, tab, sent_at = item
             seat = entry["seat"]
             surface = seat.surface
             out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
-            tab = None
             try:
-                tab = drv.ensure_tab(surface)
-                # Reserve atomically immediately before sending: a failed tab
-                # setup never consumes rate-limit quota, and two callers
-                # cannot both pass the check.
-                ok, reason, wait, sent_at = limiter.reserve(surface)
-                if not ok or sent_at is None:
-                    out = {"surface": surface, "role": seat.role,
-                           "status": "rate-limited", "text": "",
-                           "detail": reason,
-                           "retry_after_seconds": round(wait, 1)}
-                    return
                 out["sent_at"] = ledger.utc_now(sent_at)
                 answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
                                                  entry["end_marker"],
@@ -320,7 +356,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 out.update(answer)
                 if answer.get("text"):
                     _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")
-                if tab is not None and not answer.get("status") == "not-sent":
+                if not answer.get("status") == "not-sent":
                     try:
                         shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
                         out["screenshot"] = shot
@@ -331,18 +367,18 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             except Exception as exc:  # noqa: BLE001
                 out.setdefault("detail", f"{type(exc).__name__}: {exc}")
                 out["status"] = "error"
-                if tab is not None:
-                    try:
-                        shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
-                        out["screenshot"] = shot
-                    except Exception:  # noqa: BLE001
-                        pass
+                try:
+                    shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
+                    out["screenshot"] = shot
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 with result_lock:
                     results[surface] = out
 
-        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
-            list(pool.map(work, candidates))
+        if reserved:
+            with ThreadPoolExecutor(max_workers=len(reserved)) as pool:
+                list(pool.map(work, reserved))
 
         # rate-limited seats never touched a browser
         for entry in plan:

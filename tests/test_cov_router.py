@@ -575,3 +575,93 @@ def test_remaining_capacity_monthly_and_pacing(cfg, store, env):
     assert "cohere" in pools
     assert pools["cohere"]["remaining"] == 500
     assert 0.0 < pools["cohere"]["pacing_factor"] < 1.0
+
+
+# -- inflight / attempt-chain edge paths ------------------------------------
+
+def test_inflight_wait_request_error_propagates(router, cfg, monkeypatch):
+    cfg["cache"]["enabled"] = True
+    headers = {"x-megacook-agent": "claude"}
+
+    def bad_wait(slot, timeout):
+        raise RequestError(429, "task loop", "task_identical_loop")
+
+    monkeypatch.setattr(router.inflight, "lead", lambda key: (False, "slot"))
+    monkeypatch.setattr(router.inflight, "wait", bad_wait)
+    with pytest.raises(RequestError) as err:
+        router.complete(dict(BODY), headers=headers)
+    assert err.value.status == 429
+    assert err.value.code == "task_identical_loop"
+
+
+def test_attempt_pass_missing_credentials_primary_and_fallback(cfg, store, upstream, env, monkeypatch):
+    cfg["retry"] = {"enabled": False}
+    router = make_router(cfg, store, upstream.transport, env)
+    work = {"messages": [{"role": "user", "content": "hi"}], "model": OPENROUTER}
+    real_credentials = router.credentials
+
+    def credentials(provider):
+        if provider == "openrouter":
+            return "", router.cfg["providers"][provider]["base_url"]
+        return real_credentials(provider)
+
+    monkeypatch.setattr(router, "credentials", credentials)
+    errors = []
+    result = router._attempt_pass(work, [("openrouter", OPENROUTER), ("groq", "openai/gpt-oss-20b")],
+                                  False, errors, primary=1)
+    assert result == (None, False)
+    assert upstream.calls == []
+
+    errors = []
+    model, obj = router._attempt_pass(work, [("openrouter", OPENROUTER), ("groq", "openai/gpt-oss-20b")],
+                                      False, errors, primary=0)
+    assert model == "groq/openai/gpt-oss-20b"
+    assert obj["choices"]
+    assert upstream.calls[-1]["provider"] == "groq"
+
+
+def test_attempt_pass_request_too_large_skips_non_primary(cfg, store, upstream, env):
+    cfg["retry"] = {"enabled": False}
+    for m in cfg["providers"]["openrouter"]["models"]:
+        if m["id"] == OPENROUTER:
+            m["max_request_bytes"] = 5
+    router = make_router(cfg, store, upstream.transport, env)
+    work = {"messages": [{"role": "user", "content": "hi"}], "model": OPENROUTER}
+    errors = []
+    model, obj = router._attempt_pass(work, [("openrouter", OPENROUTER), ("groq", "openai/gpt-oss-20b")],
+                                      False, errors, primary=0)
+    assert model == "groq/openai/gpt-oss-20b"
+    assert obj["choices"]
+    assert any("request too large" in e for e in errors)
+    assert all(call["provider"] == "groq" for call in upstream.calls)
+
+
+def test_streaming_prefix_event_usage_is_recorded(cfg, store, env):
+    usage_event = b'data: {"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n'
+    router = _explicit_router(cfg, store, lambda *a: FakeResp(content_type="text/event-stream",
+                                                              lines=[usage_event, DONE]), env)
+    req = {"messages": [{"role": "user", "content": "hi"}], "model": "openrouter/" + OPENROUTER, "stream": True}
+    model, stream = router.complete(req)
+    assert model == "openrouter/" + OPENROUTER
+    consumed = list(stream)
+    assert consumed[-1] == DONE
+    assert store.usage_summary()["total_tokens"] == 5
+
+
+def test_request_error_inside_attempt_closes_response_and_releases_slot(cfg, store, env, monkeypatch):
+    cfg["providers"]["openrouter"]["max_concurrency"] = 1
+    cfg["retry"] = {"enabled": False}
+    resp = FakeResp(body=json.dumps(ok_body()).encode())
+
+    def boom(*args, **kwargs):
+        raise RequestError(400, "record failed", "store_error")
+
+    monkeypatch.setattr(store, "record", boom)
+    router = _explicit_router(cfg, store, lambda *a: resp, env)
+    req = {"messages": [{"role": "user", "content": "hi"}], "model": "openrouter/" + OPENROUTER}
+    with pytest.raises(RequestError) as err:
+        router.complete(req)
+    assert err.value.code == "store_error"
+    assert resp.closed is True
+    assert router._slots["openrouter"].acquire(blocking=False) is True
+    router._slots["openrouter"].release()

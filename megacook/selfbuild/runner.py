@@ -575,7 +575,26 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
                                    "output": res.get("output", "")[:600]}
         elif gate == "secgate":
             patch = store.jobs_dir / f"{job['id']}.diff"
-            diff = git(wt, "diff", "--cached", check=False).stdout or ""
+            # Re-stage immediately before the scan: the tests gate (and any
+            # other gate) may have created or changed files since the initial
+            # `git add -A`, and commit_job runs `git add -A` again — anything
+            # not staged here would be committed without ever being scanned.
+            git(wt, "add", "-A")
+            try:
+                diff = git(wt, "diff", "--cached", check=True).stdout or ""
+            except GitError as e:
+                # Never fail open: an unreadable diff must not read as an
+                # empty (passing) patch.
+                try:
+                    patch.unlink()
+                except FileNotFoundError:
+                    pass
+                results["secgate"] = {
+                    "ok": False, "rc": None, "missing": False, "verdict": "error",
+                    "error": f"could not read the staged diff: {e}",
+                }
+                store.event(job, "gate_error", gate="secgate", error=str(e)[:300])
+                continue
             if len(diff) > cfg.max_artifact_chars:
                 # Never hand the security gate a silently truncated diff: it would
                 # scan only the first N characters and miss whatever follows.

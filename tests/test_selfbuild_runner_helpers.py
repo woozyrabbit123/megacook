@@ -558,3 +558,59 @@ def test_pr_body_handles_missing_optional_fields(tmp_path):
     assert "- (none recorded)" in body
     assert "| none | - | - |" in body
     assert "| gate | result | detail |" in body
+
+
+# --------------------------------------------------------------------------- secgate fail-closed
+
+
+def test_run_gates_secgate_sees_files_the_tests_gate_created(repo, tmp_path):
+    """A file written by the tests gate after the first `git add -A` must be scanned.
+
+    commit_job stages everything again before committing, so anything missing
+    from the scanned diff would be committed unseen.
+    """
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="built")
+    gen = f'{sys.executable} -c "open(\'tests_generated.txt\',\'w\').write(\'GENERATED-BY-TESTS\')"'
+    # Exit 0 only if the scanned patch contains the file the tests gate wrote.
+    secgate = write_exec(tmp_path / "secgate", "#!/bin/sh\ngrep -q GENERATED-BY-TESTS \"$1\"\n")
+    cfg = make_cfg(repo, tmp_path, gates=("tests", "secgate"), test_cmd=gen,
+                   secgate_cmd=(secgate, "{patch}"), max_artifact_chars=100000)
+
+    assert run_gates(job, store, cfg) is True
+
+    patch = store.jobs_dir / f"{job['id']}.diff"
+    assert "GENERATED-BY-TESTS" in patch.read_text(encoding="utf-8")
+
+
+def test_run_gates_secgate_unreadable_diff_fails_closed(repo, tmp_path, monkeypatch):
+    """A failing `git diff` must not read as an empty (passing) patch."""
+    import megacook.selfbuild.runner as runner_mod
+
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    store, job = prep_job(tmp_path, repo, stage="built")
+    ran = repo / "secgate.ran"
+    secgate = write_exec(tmp_path / "secgate", f"#!/bin/sh\ntouch {ran}\nexit 0\n")
+    cfg = make_cfg(repo, tmp_path, gates=("secgate",),
+                   secgate_cmd=(secgate, "{patch}"), max_artifact_chars=100000)
+
+    real_git = runner_mod.git
+
+    def fake_git(repo_, *args, check=True, timeout=300.0):
+        if args and args[0] == "diff":
+            if check:
+                raise GitError("git diff failed (1): fatal: simulated diff failure")
+            return subprocess.CompletedProcess(["git"], 1, stdout="",
+                                               stderr="fatal: simulated diff failure")
+        return real_git(repo_, *args, check=check, timeout=timeout)
+
+    monkeypatch.setattr(runner_mod, "git", fake_git)
+
+    assert run_gates(job, store, cfg) is False
+
+    assert not ran.exists()
+    assert job["gates"]["secgate"]["ok"] is False
+    assert job["gates"]["secgate"]["verdict"] == "error"
+    assert job["status"] == "parked"
+    assert "secgate:error" in job["parked_reason"]
+    assert not (store.jobs_dir / f"{job['id']}.diff").exists()

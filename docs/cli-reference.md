@@ -264,3 +264,24 @@ rigs, with the subcommands `serve`, `submit`, `status`, `job` and `work`. Run
 ```bash
 megacook remote-queue status
 ```
+
+## megacook consult
+
+`megacook consult` (jarvis-consult) asks 2-3 browser chatbot seats a question
+with full context. Its subcommands are `seats`, `run`, `hook`, `log`,
+`hitrate`, `limits` and `check`. It needs no router config — only localhost CDP
+and logged-in surfaces.
+
+```bash
+megacook consult seats
+```
+
+## megacook selfbuild
+
+`megacook selfbuild` is the self-build service: it builds megacook from a plain
+request. Its subcommands are `run`, `serve`, `submit` and `status`. Run
+`megacook selfbuild --help` for the details of each.
+
+```bash
+megacook selfbuild status
+```

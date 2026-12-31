@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -103,6 +104,35 @@ def test_watcher_reloads_on_file_change(tmp_path, router, cfg):
         watcher.stop_event.set()
         watcher.join(timeout=2)
     assert not watcher.is_alive()
+
+
+def test_watcher_fingerprint_covers_content_and_mode(tmp_path, router, cfg):
+    p = tmp_path / "config.toml"
+    write_config(p, cfg["server"]["state_dir"])
+    router.config_path = str(p)
+    watcher = ConfigWatcher(router, str(p), interval=0.5)
+    before = watcher._stat()
+    assert isinstance(before[-1], str) and len(before[-1]) == 64  # sha256 hex
+
+    # Same size and restored mtime: only the content digest and ctime tell them apart.
+    st = os.stat(p)
+    text = p.read_text().replace("max_attempts_per_task = 6", "max_attempts_per_task = 3", 1)
+    unlock(p)
+    p.write_text(text)
+    lock(p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    after = watcher._stat()
+    assert os.stat(p).st_size == st.st_size
+    assert after[-1] != before[-1]
+
+    watcher.check_once()
+    assert router.config_reloads == 1
+    assert router.cfg["limits"]["max_attempts_per_task"] == 3
+
+    # Mode is part of the fingerprint too, even when the bytes are unchanged.
+    sig = watcher._stat()
+    os.chmod(p, 0o440)
+    assert watcher._stat() != sig
 
 
 def test_watcher_retries_after_transient_unwritable_config(tmp_path, router, cfg):

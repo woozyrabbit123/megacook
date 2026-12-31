@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -101,7 +102,10 @@ class ConfigWatcher(threading.Thread):
     def _stat(self):
         try:
             st = os.stat(self.path)
-            return (st.st_ino, st.st_size, st.st_mtime_ns)
+            with open(self.path, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                    st.st_mode, digest)
         except OSError:
             return None
 

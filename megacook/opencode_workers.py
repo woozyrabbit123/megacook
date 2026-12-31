@@ -1153,11 +1153,21 @@ class WorkerPool:
                         # record left of the job -- for recover() to re-queue.
                         try:
                             atomic_write_private(self.queue_file, original_text)
-                        except Exception:  # noqa: BLE001 - never mask the original error
-                            log.warning(
-                                "queue write raised after replace and re-queue "
-                                "failed for %s; keeping claimed checkpoint",
-                                claim_id, exc_info=True)
+                        except BaseException:  # noqa: BLE001 - never mask the original error
+                            if claim_id in self._queued_job_ids():
+                                # The re-queue write landed before it raised:
+                                # the job line is queued again under a lock
+                                # that excluded every other writer, so the
+                                # claim checkpoint is no longer the only record
+                                # of the job.  Restore the pre-claim checkpoint;
+                                # keeping `claimed` would leave it both queued
+                                # and claimed.
+                                self._restore_claim_checkpoint(claim_id, before)
+                            else:
+                                log.warning(
+                                    "queue write raised after replace and re-queue "
+                                    "failed for %s; keeping claimed checkpoint",
+                                    claim_id, exc_info=True)
                         else:
                             self._restore_claim_checkpoint(claim_id, before)
                 raise

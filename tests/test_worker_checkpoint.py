@@ -1204,3 +1204,57 @@ def test_claim_job_keeps_job_when_queue_write_raises_after_replace(
     assert claimed["id"] == "j-post"
     if pre_status == "resumable":
         assert claimed.get("_resume") is True
+
+
+@pytest.mark.parametrize("pre_status", [None, "resumable"])
+@pytest.mark.parametrize("exc", [OSError(5, "Input/output error"), KeyboardInterrupt()])
+def test_claim_job_failed_requeue_after_replace_restores_checkpoint(
+        tmp_path, monkeypatch, pre_status, exc):
+    """The re-queue rewrite raises *after* its own os.replace landed.
+
+    The job line is back in the queue, so the checkpoint must return to its
+    pre-claim state.  Leaving ``claimed`` beside a queued line is the duplicate
+    state: the job is queued and claimed at once, and a second worker can pick
+    the queue line up while the checkpoint still says it is claimed.
+    """
+    import megacook.opencode_workers as ow
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    job = {"id": "j-requeue", "prompt": "do it", "workdir": str(tmp_path / "w")}
+    if pre_status:
+        cp = pool.checkpoints.claim(job, dead_owner())
+        pool.checkpoints.save({**cp, "status": pre_status,
+                               "session_id": "ses_ABC", "steps": 2})
+    pool.enqueue(dict(job))
+
+    real_write = ow.atomic_write_private
+    writes = {"n": 0}
+
+    def write_lands_then_raises(path, text):
+        writes["n"] += 1
+        real_write(path, text)  # the replace lands ...
+        raise exc               # ... and the call raises anyway
+
+    monkeypatch.setattr(ow, "atomic_write_private", write_lands_then_raises)
+    with pytest.raises(type(exc)):
+        pool.claim_job()
+    monkeypatch.setattr(ow, "atomic_write_private", real_write)
+
+    assert writes["n"] == 2, writes  # claim rewrite, then the re-queue rewrite
+    queued = [json.loads(line).get("id")
+              for line in pool.queue_file.read_text().splitlines() if line.strip()]
+    assert queued.count("j-requeue") == 1, queued
+    cp = pool.checkpoints.load_or_none("j-requeue")
+    if pre_status == "resumable":
+        assert cp is not None and cp.get("status") == "resumable", (queued, cp)
+        assert cp.get("session_id") == "ses_ABC"
+    else:
+        # A claimed checkpoint beside a queued line is the duplicate state.
+        assert cp is None, (queued, cp)
+
+    # The job must be claimable again, keeping a resumable session.
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-requeue"
+    if pre_status == "resumable":
+        assert claimed.get("_resume") is True

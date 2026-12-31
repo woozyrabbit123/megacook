@@ -1140,3 +1140,67 @@ def test_failed_rollback_does_not_mask_queue_write_error(tmp_path, monkeypatch):
     assert excinfo.value.errno == 28
     monkeypatch.setattr(os, "replace", real_replace)
     assert pool.queue_depth() == 1
+
+
+def test_atomic_write_fsync_of_parent_dir_error_is_swallowed(tmp_path, monkeypatch):
+    """Refutes the dir-fsync mechanism: an EIO/ENOSPC from the parent-dir fsync
+    is caught inside private_fs and cannot raise after os.replace."""
+    import megacook.opencode_workers as ow
+
+    path = tmp_path / "queue.jsonl"
+    path.write_text("old\n")
+    real_fsync = os.fsync
+
+    def fsync_fails_for_dir(fd):
+        if _fsync_kind(fd) == "dir":
+            raise OSError(5, "Input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync_fails_for_dir)
+    ow.atomic_write_private(path, "new\n")  # must not raise
+    assert path.read_text() == "new\n"
+
+
+@pytest.mark.parametrize("pre_status", [None, "resumable"])
+@pytest.mark.parametrize("exc", [OSError(5, "Input/output error"), KeyboardInterrupt()])
+def test_claim_job_keeps_job_when_queue_write_raises_after_replace(
+        tmp_path, monkeypatch, pre_status, exc):
+    """A post-replace exception (KeyboardInterrupt, or a wrapper raising after
+    the real write) must not leave the job neither queued nor claimed."""
+    import megacook.opencode_workers as ow
+
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    job = {"id": "j-post", "prompt": "do it", "workdir": str(tmp_path / "w")}
+    if pre_status:
+        cp = pool.checkpoints.claim(job, dead_owner())
+        pool.checkpoints.save({**cp, "status": pre_status,
+                               "session_id": "ses_ABC", "steps": 2})
+    pool.enqueue(dict(job))
+
+    real_write = ow.atomic_write_private
+    state = {"raised": False}
+
+    def write_then_raise(path, text):
+        real_write(path, text)
+        if not state["raised"]:
+            state["raised"] = True
+            raise exc
+
+    monkeypatch.setattr(ow, "atomic_write_private", write_then_raise)
+    with pytest.raises(type(exc)):
+        pool.claim_job()
+    monkeypatch.setattr(ow, "atomic_write_private", real_write)
+
+    queued = any(
+        isinstance(json.loads(line), dict) and json.loads(line).get("id") == "j-post"
+        for line in pool.queue_file.read_text().splitlines() if line.strip()
+    )
+    cp = pool.checkpoints.load_or_none("j-post")
+    assert queued or (cp is not None and cp.get("status") == "claimed"), (queued, cp)
+
+    # The job must be claimable again without losing its session.
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-post"
+    if pre_status == "resumable":
+        assert claimed.get("_resume") is True

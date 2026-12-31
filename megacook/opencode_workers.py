@@ -1129,7 +1129,8 @@ class WorkerPool:
                     except Exception:  # noqa: BLE001 - never lose a claim to checkpoint I/O
                         log.warning("could not write claim checkpoint for %s",
                                     parsed.get("id"), exc_info=True)
-            lines.pop(index)
+            removed = lines.pop(index)
+            original_text = "".join(lines[:index]) + removed + "".join(lines[index:])
             try:
                 # fsync the temp file before the replace and fsync the parent
                 # directory afterwards (private_fs): a hand-rolled write here
@@ -1138,9 +1139,27 @@ class WorkerPool:
                 atomic_write_private(self.queue_file, "".join(lines))
             except BaseException:
                 if claimed_checkpoint:
-                    # The job line is still queued; put the pre-claim
-                    # checkpoint back so the next claim still resumes it.
-                    self._restore_claim_checkpoint(claim_id, before)
+                    if claim_id in self._queued_job_ids():
+                        # The replace did not land: the job line is still
+                        # queued. Put the pre-claim checkpoint back so the
+                        # next claim still resumes it.
+                        self._restore_claim_checkpoint(claim_id, before)
+                    else:
+                        # The replace landed and then raised (e.g. a
+                        # KeyboardInterrupt after os.replace): the job line is
+                        # gone from disk. Put the original queue lines back
+                        # before restoring the checkpoint; if that rewrite also
+                        # fails, keep the claimed checkpoint -- the only
+                        # record left of the job -- for recover() to re-queue.
+                        try:
+                            atomic_write_private(self.queue_file, original_text)
+                        except Exception:  # noqa: BLE001 - never mask the original error
+                            log.warning(
+                                "queue write raised after replace and re-queue "
+                                "failed for %s; keeping claimed checkpoint",
+                                claim_id, exc_info=True)
+                        else:
+                            self._restore_claim_checkpoint(claim_id, before)
                 raise
         if job is not None:
             return job

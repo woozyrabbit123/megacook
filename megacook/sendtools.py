@@ -308,7 +308,10 @@ def assemble_tool_calls(chunks) -> list[dict]:
                     slot["name"] = fn["name"]
                 if isinstance(fn.get("arguments"), str):
                     slot["arguments"] += fn["arguments"]
-    return [slots[k] for k in sorted(slots, key=lambda x: str(x))]
+    # numeric slots in index order (not lexicographic: 10 must follow 9), then
+    # any legacy non-integer 'function_call' slot.
+    return [slots[k] for k in sorted(
+        slots, key=lambda k: (0, k) if isinstance(k, int) else (1, str(k)))]
 
 
 def event_has_tool_calls(event: bytes) -> bool:

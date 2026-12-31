@@ -32,10 +32,10 @@ class FakeClient:
         return self.store.abandon(lease_id, reason=reason)
 
 
-def make_worker(store, out_dir):
+def make_worker(store, out_dir, log=None):
     worker = RemoteQueueWorker(FakeClient(store), node="n", worker_id="w",
                                llm_url="http://127.0.0.1:9", model="m",
-                               out_dir=str(out_dir))
+                               out_dir=str(out_dir), log=log)
     worker._chat = lambda job: {"answer": "secret answer", "model": "m",
                                 "provider": "p", "tokens_in": 1, "tokens_out": 1}
     return worker
@@ -116,3 +116,40 @@ def test_worker_record_is_0600_and_inside_out_dir(tmp_path):
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     finally:
         os.umask(old_umask)
+
+
+def test_worker_defends_against_legacy_unsafe_id_in_state(tmp_path):
+    """Even if an existing queue state holds a traversal id (pre-fix data),
+    the worker must not write outside out_dir or crash."""
+    old_umask = os.umask(0o022)
+    try:
+        out_dir = tmp_path / "out"
+        store = QueueStore(tmp_path / "queue.json")
+        store.enqueue("hello", job_id="j-legacy")
+        with store._transaction() as state:
+            state["jobs"][0]["id"] = "../escaped"
+        worker = make_worker(store, out_dir)
+        rec = worker.run_once()
+        assert rec["claimed"] is True
+        assert rec["outcome"] == "done"
+        assert not (tmp_path / "escaped.json").exists()
+        assert not out_dir.exists() or list(out_dir.iterdir()) == []
+    finally:
+        os.umask(old_umask)
+
+
+def test_record_write_failure_does_not_kill_worker(tmp_path):
+    out_dir = tmp_path / "out"
+    store = QueueStore(tmp_path / "queue.json")
+    store.enqueue("hello", job_id="j-writefail")
+    events = []
+    worker = make_worker(store, out_dir, log=events.append)
+
+    def boom(record):
+        raise OSError("disk full")
+
+    worker._write_record = boom
+    rec = worker.run_once()
+    assert rec["claimed"] is True
+    assert rec["outcome"] == "done"
+    assert any("record_failed" in line for line in events)

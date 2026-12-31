@@ -791,26 +791,46 @@ class RemoteQueueWorker:
         job_id = str(record["job_id"])
         if not JOB_ID_RE.match(job_id) or ".." in job_id:
             raise ValueError("refusing to write record with unsafe job id %r" % job_id)
-        path = os.path.join(out_root, "%s.json" % job_id)
-        resolved = os.path.realpath(path)
+        name = "%s.json" % job_id
+        resolved = os.path.realpath(os.path.join(out_root, name))
         if os.path.dirname(resolved) != out_root:
             raise ValueError("refusing to write record outside out_dir: %r" % resolved)
         # Records hold prompt/answer text: write atomically via a 0600 temp file
-        # in out_dir so the final file is 0600 and never world-readable.
-        tmp = os.path.join(out_root, ".%s.json.tmp.%d.%s" % (
-            job_id, os.getpid(), uuid.uuid4().hex[:8]))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # in out_dir so the final file is 0600 and never world-readable. All
+        # operations are anchored to an open directory fd so swapping a path
+        # component cannot redirect the write.
+        tmp_name = ".%s.json.tmp.%d.%s" % (job_id, os.getpid(), uuid.uuid4().hex[:8])
+        dir_fd = os.open(out_root, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                json.dump(record, handle, indent=1)
-            os.replace(tmp, resolved)
-        except BaseException:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                         dir_fd=dir_fd)
             try:
-                os.unlink(tmp)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    json.dump(record, handle, indent=1)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.fsync(dir_fd)
             except OSError:
                 pass
-            raise
+        finally:
+            os.close(dir_fd)
+
+    def _record_write(self, record):
+        """Write the local record; a write failure must never kill the worker."""
+        try:
+            self._write_record(record)
+        except Exception as exc:  # noqa: BLE001 - keep the worker loop alive
+            self._say("record_failed", job_id=record.get("job_id"),
+                      error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
 
     def run_once(self):
         """Claim and run at most one job. Returns a record (claimed=False if none)."""
@@ -847,7 +867,7 @@ class RemoteQueueWorker:
                 record["outcome"] = "lease_lost"
                 record["error"] = hb_state.get("error")
                 self._say("discarded", job_id=job["id"], reason="lease_lost")
-                self._write_record(record)
+                self._record_write(record)
                 return record
             try:
                 self.client.finish(lease_id, outcome="done", answer=result["answer"],
@@ -858,12 +878,12 @@ class RemoteQueueWorker:
                 record["outcome"] = "lease_lost" if exc.status == 409 else "finish_failed"
                 record["error"] = "finish: %s" % exc
                 self._say("finish_failed", job_id=job["id"], error=str(exc))
-                self._write_record(record)
+                self._record_write(record)
                 return record
             record["outcome"] = "done"
             self._say("finished", job_id=job["id"], duration_s=duration,
                       tokens_in=result["tokens_in"], tokens_out=result["tokens_out"])
-            self._write_record(record)
+            self._record_write(record)
             return record
         except Exception as exc:  # noqa: BLE001 - the worker must not die on one bad job
             stop.set()
@@ -876,7 +896,7 @@ class RemoteQueueWorker:
                 self.client.abandon(lease_id, reason="worker: " + record["error"][:300])
             except QueueClientError as qexc:
                 record["error"] += " | abandon: %s" % qexc
-            self._write_record(record)
+            self._record_write(record)
             return record
 
     def run(self, *, once=False, drain=False, max_jobs=None):

@@ -411,7 +411,7 @@ private_patterns = [
   '\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b',
   '(?<![\w+])(?:\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d(?:[\s.-]?\d){6,13}|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|\(0[1-9]\d{0,2}\)[\s.-]?(?:\d[\s.-]?){6,7}\d|0[1-9](?:[\s.-]?\d){9}|\(?0[2-478]\)?[\s.-]?(?:\d[\s.-]?){7}\d)(?!\w)',
   '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
-  '\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b',
+  '''\b(?:medical record|universal credit|personal independence payment|housing benefit)\b|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)\s+(?:[a-z'-]+\s+){0,2}(?:diagnosis|prescription)\b|\b(?:diagnosis|prescription)\s+(?:of|for)\s+(?:me|him|her|them|my|his|their|your|the patient)\b''',
 ]
 
 [security.send_recipient_paths]

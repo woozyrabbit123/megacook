@@ -823,11 +823,8 @@ class Router:
         except (FileNotFoundError, OSError):
             terms = []
             trust = "private"
-        from .privacy import DEFAULT_PRIVATE_PATTERNS
-        patterns = list(DEFAULT_PRIVATE_PATTERNS)
-        for pattern in (self.cfg.get("security") or {}).get("private_patterns") or []:
-            if isinstance(pattern, str) and pattern and pattern not in patterns:
-                patterns.append(pattern)
+        from .privacy import effective_private_patterns
+        patterns = effective_private_patterns((self.cfg.get("security") or {}).get("private_patterns"))
         work["messages"] = redact_messages(work["messages"], terms, patterns)
         if work.get("tools"):
             work["tools"] = redact_tools(work["tools"], terms, patterns)

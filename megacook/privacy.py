@@ -28,12 +28,38 @@ PHONE_NUMBER_PATTERN = (
     r"|\(?0[2-478]\)?[\s.-]?(?:\d[\s.-]?){7}\d"
     r")(?!\w)"
 )
+# Benefits names are always private. The bare words "diagnosis"/"prescription" are
+# common in code and tool output (doctor.py diagnoses, OOM diagnosis, ...), so they
+# only count with personal or clinical context: "my diagnosis", "the GP's
+# prescription", "diagnosis for her".
+MEDICAL_CONTEXT_PATTERN = (
+    r"\b(?:medical record|universal credit|personal independence payment|housing benefit)\b"
+    r"|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)"
+    r"\s+(?:[a-z'-]+\s+){0,2}(?:diagnosis|prescription)\b"
+    r"|\b(?:diagnosis|prescription)\s+(?:of|for)\s+(?:me|him|her|them|my|his|their|your|the patient)\b"
+)
 DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
     r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b",
     PHONE_NUMBER_PATTERN,
     r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
-    r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b",
+    MEDICAL_CONTEXT_PATTERN,
+)
+# Pattern strings shipped in older defaults/config.toml that are now superseded.
+# A deployed config still lists them under security.private_patterns, so they are
+# upgraded on read instead of being re-added as custom patterns.
+LEGACY_PRIVATE_PATTERNS = {
+    r"\b(?:diagnosis|prescription|medical record|universal credit|personal independence payment|housing benefit)\b":
+        MEDICAL_CONTEXT_PATTERN,
+}
+# Addresses that never identify a person: GitHub commit noreply addresses and
+# role/system mailboxes (noreply@, mailer-daemon@, git@...). They are masked before
+# scanning so tool output such as git logs or CI mail does not mark a request private.
+NON_PERSONAL_EMAIL_RE = re.compile(
+    r"\b[A-Z0-9._%+-]+@users\.noreply\.github\.com\b"
+    r"|\b(?:no-?reply|do-?not-?reply|mailer-daemon|postmaster|notifications?|git)"
+    r"@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+    re.I,
 )
 # ISO-8601 dates/timestamps are not personal identifiers. Strip them before
 # scanning so custom private_patterns cannot flag ordinary dates either.
@@ -180,6 +206,18 @@ def tagged_private(body, headers) -> bool:
     return False
 
 
+def effective_private_patterns(custom) -> list[str]:
+    """Built-in private patterns plus custom ones, with legacy defaults upgraded."""
+    patterns = list(DEFAULT_PRIVATE_PATTERNS)
+    for pattern in custom or []:
+        if not isinstance(pattern, str) or not pattern:
+            continue
+        pattern = LEGACY_PRIVATE_PATTERNS.get(pattern, pattern)
+        if pattern not in patterns:
+            patterns.append(pattern)
+    return patterns
+
+
 def content_private(body, cfg) -> bool:
     sec = cfg.get("security") or {}
     texts = message_texts(body.get("messages") if isinstance(body, dict) else None)
@@ -199,11 +237,8 @@ def content_private(body, cfg) -> bool:
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker and marker.lower() in lowered:
             return True
-    patterns = list(DEFAULT_PRIVATE_PATTERNS)
-    for pattern in sec.get("private_patterns") or []:
-        if isinstance(pattern, str) and pattern and pattern not in patterns:
-            patterns.append(pattern)
-    scan = ISO_TIMESTAMP_RE.sub(" ", blob)
+    patterns = effective_private_patterns(sec.get("private_patterns"))
+    scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
     for pattern in patterns:
         if re.search(pattern, scan, re.I):
             return True

@@ -208,6 +208,181 @@ def _gpu_row(gpu: dict) -> dict:
                 "no NVIDIA GPU detected (optional; the router is cloud-only)")
 
 
+def _additions_report(provider_rows: list, gpu: dict) -> list:
+    """Plain-data additions report: connected now, and what each addition unlocks.
+    No probing beyond existing GPU probe + config/env reads (caller provides rows)."""
+    local = _local_model_for_gpu(gpu)
+    # GPU
+    if gpu.get("available"):
+        if gpu.get("devices"):
+            devs = gpu["devices"]
+            first = devs[0]
+            name = first.get("name", "GPU")
+            mem = first.get("memory")
+            now = f"connected: {len(devs)} GPU(s): {name}" + (f" ({mem} MiB)" if mem else "")
+        else:
+            now = "connected: NVIDIA driver present (nvidia-smi not found; device details unavailable)"
+        unlock = f"unlocks local model sized to VRAM ({local['note']})"
+    else:
+        now = "none (cloud free tiers only)"
+        unlock = "walk-up: a GPU unlocks local models sized to VRAM"
+    gpu_item = {"name": "gpu", "status": "ok" if gpu.get("available") else "info",
+                "connected_now": now, "unlocks": unlock}
+
+    # Free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet; never print values)
+    missing_free = []
+    for r in provider_rows:
+        if r["paid_blocked"] or not r["allowed"]:
+            continue
+        if r["enabled"] and not r["key_present"]:
+            missing_free.append(r["name"])
+    missing_free = sorted(set(missing_free))
+    routable = [r["name"] for r in provider_rows if r["routable"]]
+    if missing_free:
+        keys_now = f"missing keys for (OFFICIAL): {', '.join(missing_free)}"
+        if routable:
+            keys_now += f"; ready now: {', '.join(routable)}"
+    else:
+        keys_now = f"free lanes ready: {', '.join(routable)}" if routable else "no free key configured yet"
+    keys_item = {"name": "free_keys", "status": "info",
+                 "connected_now": keys_now,
+                 "unlocks": "more free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet); a trial credit or paid key is never required"}
+
+    paid_item = {"name": "paid_key", "status": "info",
+                 "connected_now": "none (not required; zero-cost mode never required)",
+                 "unlocks": "a trial credit or paid key -> optional booster lane, never required"}
+
+    node_item = {"name": "another_machine", "status": "info",
+                 "connected_now": "not yet wired",
+                 "unlocks": "another machine -> worker node (not yet wired)"}
+
+    # Local CPU/RAM / worker plan from existing resource detection
+    resource_note = "local CPU/RAM -> current worker plan from resource detection"
+    try:
+        from .resources import detect as detect_resources, plan as resource_plan
+        facts = detect_resources()
+        pl = resource_plan(facts)
+        mem = facts.get("memory") or {}
+        cpu = facts.get("cpu") or {}
+        total = mem.get("effective_total_mb") or mem.get("total_mb")
+        now = (f"{cpu.get('logical', '?')} logical CPU(s), {total} MB RAM; "
+               f"worker plan: max_workers={pl['max_workers']} (cpu cap {pl['caps']['cpu']}, ram cap {pl['caps']['ram']}), "
+               f"worker_mb={pl['worker_mb']}, reserve_mb={pl['reserve_mb']}")
+        unlock = "more RAM/CPU -> higher worker caps (more concurrent local workers) per resource plan"
+    except Exception:
+        now = "resource detection unavailable (see `python3 -m megacook.resources`)"
+        unlock = "more RAM/CPU -> higher worker caps (more concurrent local workers)"
+    cpu_item = {"name": "cpu_ram", "status": "info", "connected_now": now, "unlocks": unlock}
+
+    return [gpu_item, keys_item, paid_item, node_item, cpu_item]
+
+
+def _gpu_vram_mb(gpu: dict):
+    """Best-effort VRAM (MiB) from an existing doctor GPU probe result."""
+    devices = gpu.get("devices") or []
+    for dev in devices:
+        mem = dev.get("memory")
+        if mem is None:
+            continue
+        try:
+            return int(float(str(mem).strip()))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _local_model_for_gpu(gpu: dict) -> dict:
+    """Size class unlocked by the detected GPU. No probing; uses probe result only."""
+    vram = _gpu_vram_mb(gpu)
+    if not gpu.get("available") or vram is None:
+        if gpu.get("available"):
+            return {"recommended": False, "tier": None, "max_params_b": None,
+                    "vram_mb": None, "note": "NVIDIA GPU detected but VRAM unknown; local model sized to VRAM"}
+        return {"recommended": False, "tier": None, "max_params_b": None,
+                "vram_mb": None,
+                "note": "no GPU detected: walk-up: a GPU unlocks local models sized to VRAM"}
+    if vram >= 20000:
+        tier, params, note = "large", 32.0, f"about a 32B q4 local model fits ({vram} MiB VRAM)"
+    elif vram >= 7000:
+        tier, params, note = "medium", 8.0, f"about an 8B q4 local model fits ({vram} MiB VRAM)"
+    elif vram >= 3500:
+        tier, params, note = "small", 3.0, f"about a 3B q4 local model fits ({vram} MiB VRAM)"
+    else:
+        tier, params, note = None, None, f"GPU has under 4 GB usable VRAM ({vram} MiB): no local model tier"
+    return {"recommended": tier is not None, "tier": tier, "max_params_b": params,
+            "vram_mb": vram, "note": note}
+
+
+def _default_template_zero_cost() -> dict:
+    """Prove the shipped default template is £0-valid with zero provider keys."""
+    try:
+        with DEFAULT_TEMPLATE.open("rb") as fh:
+            cfg = validate(tomllib.load(fh))
+    except Exception as e:
+        return {"ok": False, "detail": f"default template invalid: {type(e).__name__}: {e}"}
+    providers = cfg.get("providers") or {}
+    paid_enabled = [name for name, p in providers.items()
+                    if isinstance(p, dict) and name in PAID_PROVIDERS and p.get("enabled", True) is not False]
+    extra = cfg.get("extra_providers") or {}
+    non_allowlisted = [name for name, p in providers.items()
+                       if isinstance(p, dict) and p.get("enabled", True) is not False and not provider_allowed(name, extra)]
+    return {
+        "ok": not paid_enabled and not non_allowlisted,
+        "paid_enabled": paid_enabled,
+        "non_allowlisted_enabled": non_allowlisted,
+        "providers_configured": len(providers),
+        "detail": ("default template loads with zero provider keys and no paid provider enabled"
+                   if not paid_enabled and not non_allowlisted
+                   else "default template is not £0-valid"),
+    }
+
+
+def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
+    routable_free = [r for r in provider_rows if r["routable"]]
+    paid_enabled = [r["name"] for r in provider_rows if r["paid_blocked"] and r["enabled"]]
+    enabled_not_allowed = [r["name"] for r in provider_rows
+                           if r["enabled"] and not r["allowed"] and not r["paid_blocked"]]
+    local = _local_model_for_gpu(gpu)
+    local_available = bool(gpu.get("available"))
+    # A local model is only a £0 lane when a GPU is actually present.
+    free_lane = bool(routable_free) or local_available
+    requires_paid = bool(paid_enabled) or bool(enabled_not_allowed)
+
+    if requires_paid:
+        reason = "paid provider enabled (refused): " + ", ".join(paid_enabled or enabled_not_allowed)
+        verdict = "FAIL"
+        status = "fail"
+    elif free_lane:
+        names = [r["name"] for r in routable_free]
+        if names and local_available:
+            reason = f"free lane ready ({', '.join(names)}; local GPU also available)"
+        elif names:
+            reason = f"free lane ready ({', '.join(names)})"
+        else:
+            reason = "local GPU available for a local model lane (no paid key required)"
+        verdict = "READY"
+        status = "ok"
+    else:
+        reason = "no free key yet — megacook starts and queues"
+        verdict = "WARN"
+        status = "warn"
+
+    template = _default_template_zero_cost()
+    return {
+        "verdict": f"£0 mode: {verdict}",
+        "status": status,
+        "ok": status != "fail",
+        "reason": reason,
+        "ready": verdict == "READY",
+        "free_providers_routable": [r["name"] for r in routable_free],
+        "paid_providers_enabled": paid_enabled,
+        "local_model_available": local_available,
+        "requires_paid": requires_paid,
+        "default_template_zero_cost": template,
+    }
+
+
+
 def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dict:
     """Return the doctor report.  Pure inspection: no writes, no provider calls."""
     base_env = dict(os.environ if env is None else env)
@@ -314,6 +489,12 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
                         if paid_enabled else "paid deny active: nous refused")))
     checks.append(_gpu_row(gpu))
 
+    zero_cost = _zero_cost_report(provider_rows, gpu)
+    additions = _additions_report(provider_rows, gpu)
+    checks.append(_row("zero_cost.mode", zero_cost["status"], zero_cost["verdict"] + " - " + zero_cost["reason"]))
+    checks.append(_row("zero_cost.default_template", "ok" if zero_cost["default_template_zero_cost"]["ok"] else "fail",
+                       zero_cost["default_template_zero_cost"]["detail"]))
+
     counts = {s: sum(1 for c in checks if c["status"] == s) for s in STATUSES}
     return {
         "object": "megacook.doctor",
@@ -333,6 +514,8 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         "keys": key_rows,
         "providers": provider_rows,
         "gpu": gpu,
+        "zero_cost": zero_cost,
+        "additions": additions,
     }
 
 
@@ -381,6 +564,24 @@ def render(report: dict) -> str:
         lines.append(f"  driver: {gpu['driver']} (nvidia-smi not found)")
     else:
         lines.append(f"  none ({gpu.get('error') or gpu.get('reason') or 'no NVIDIA GPU detected'})")
+
+    z = report.get("zero_cost") or {}
+    if z:
+        lines.append("")
+        lines.append("Zero-cost mode")
+        lines.append(f"  {z.get('verdict', '£0 mode: UNKNOWN')}")
+        lines.append(f"  reason: {z.get('reason', '')}")
+        dt = z.get("default_template_zero_cost") or {}
+        dt_state = "ok" if dt.get("ok") else "FAIL"
+        lines.append(f"  default template £0-valid: {dt_state} ({dt.get('detail', '')})")
+
+    adds = report.get("additions") or []
+    if adds:
+        lines.append("")
+        lines.append("ADDITIONS (connected now -> what it unlocks)")
+        for a in adds:
+            lines.append(f"  - {a['name']}: {a['connected_now']}")
+            lines.append(f"      unlocks: {a['unlocks']}")
 
     c = report["counts"]
     verdict = "OK" if report["ok"] else "FAILED"

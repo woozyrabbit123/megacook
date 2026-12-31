@@ -145,7 +145,14 @@ def test_server_releases_slot_when_thread_start_fails(router, monkeypatch):
         with pytest.raises(RuntimeError, match="cannot start thread"):
             server.process_request(fake, ("127.0.0.1", 1234))
         # The slot taken for this request was released; only our held slot is gone.
-        assert server.slots._value == server_mod.MAX_CONNECTIONS - 1
+        available = 0
+        while server.slots.acquire(blocking=False):
+            available += 1
+        try:
+            assert available == server_mod.MAX_CONNECTIONS - 1
+        finally:
+            for _ in range(available):
+                server.slots.release()
     finally:
         server.slots.release()
         server.server_close()

@@ -128,7 +128,8 @@ def test_atomic_write_failure_with_failing_unlink_still_raises(tmp_path, monkeyp
         raise OSError("unlink blocked")
 
     monkeypatch.setattr(wc.os, "unlink", blocked_unlink)
-    with pytest.raises(OSError):
+    # IsADirectoryError comes from os.replace; a masking cleanup OSError would not match.
+    with pytest.raises(IsADirectoryError):
         wc._atomic_write(target, "checkpoint payload")
     # The original error is preserved even when the temp cleanup itself fails.
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".cp.json.")]

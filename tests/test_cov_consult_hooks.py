@@ -102,7 +102,9 @@ def test_nightly_due_before_slot_uses_yesterdays_slot():
     assert due["due"] is True
     assert due["slot"] == "2026-12-29T03:00:00Z"
     assert "2026-12-29T03:00:00Z" in due["reason"]
-    # Hour wraps modulo 24 and the same slot is already-run once it has run.
+    # Hour wraps modulo 24: 27 means 03:00Z.
+    assert hooks.nightly_due(now, hour_utc=27)["slot"] == "2026-12-29T03:00:00Z"
+    # The same slot is already-run once it has run.
     assert hooks.nightly_due(now, last_run="2026-12-29T03:00:00Z")["due"] is False
 
 

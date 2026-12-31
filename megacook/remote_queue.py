@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hmac
 import http.server
 import json
 import os
@@ -611,7 +612,7 @@ class _StandaloneHandler(http.server.BaseHTTPRequestHandler):
         if token:
             auth = self.headers.get("Authorization", "")
             supplied = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            if supplied != token:
+            if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
                 return self._send(401, {"ok": False, "error": "unauthorized",
                                         "message": "bad queue token"})
         body = None
@@ -644,6 +645,10 @@ class QueueHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, store, token=""):
+        host = str(address[0] or "").strip().lower()
+        if host not in LOOPBACK_HOSTS and not (token or "").strip():
+            raise ValueError(
+                "refusing non-loopback queue listener without a bearer token")
         self.store = store
         self.token = token or ""
         super().__init__(address, _StandaloneHandler)
@@ -975,8 +980,13 @@ def _cmd_serve(args):
         caps["allowed_nodes"] = list(args.allowed_node)
     store = QueueStore(args.state, caps=caps, lease_seconds=args.lease_seconds,
                        max_attempts=args.max_attempts)
-    token = _read_token(args.token_file, args.token)
-    server = QueueHTTPServer((args.host, args.port), store, token)
+    bearer = _read_token(args.token_file, args.token)
+    host = (args.host or "").strip()
+    if host.lower() not in LOOPBACK_HOSTS and not bearer.strip():
+        sys.stderr.write(
+            "remote-queue serve: refusing non-loopback host %r without auth\n" % host)
+        return 2
+    server = QueueHTTPServer((host, args.port), store, bearer)
     sys.stderr.write("megacook remote queue on %s:%d; state=%s; caps=%s\n" % (
         args.host, args.port, args.state, json.dumps(store.caps, sort_keys=True)))
     sys.stderr.flush()

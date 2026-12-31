@@ -566,3 +566,45 @@ def test_worker_refuses_non_loopback_llm_url_without_opt_in():
                   "--node", "laptop", "--worker-id", "laptop-1",
                   "--llm-url", "http://example.com/v1", "--once"])
     assert rc == 2
+
+
+def test_serve_refuses_non_loopback_without_token(tmp_path, capsys):
+    state = tmp_path / "queue.json"
+    rc = rq_main(["serve", "--state", str(state), "--enable-listener",
+                  "--host", "0.0.0.0", "--port", "0"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "non-loopback" in err
+
+
+def test_queue_server_refuses_non_loopback_without_token(tmp_path):
+    store = QueueStore(tmp_path / "q.json")
+    with pytest.raises(ValueError, match="non-loopback"):
+        QueueHTTPServer(("0.0.0.0", 0), store, "")
+
+
+def test_bearer_auth_uses_hmac_compare_digest(tmp_path, monkeypatch):
+    import megacook.remote_queue as rq
+
+    store = make_store(tmp_path)
+    server = QueueHTTPServer(("127.0.0.1", 0), store, "correct-horse")
+    seen = []
+    real = rq.hmac.compare_digest
+
+    def spy(left, right):
+        seen.append((left, right))
+        return real(left, right)
+
+    monkeypatch.setattr(rq.hmac, "compare_digest", spy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = "http://127.0.0.1:%d" % server.server_address[1]
+        with pytest.raises(QueueClientError) as err:
+            QueueClient(url, "wrong-token").status()
+        assert err.value.status == 401
+        assert QueueClient(url, "correct-horse").status()["counts"]["total"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(seen) >= 2
+    assert any(b == b"correct-horse" for _, b in seen)

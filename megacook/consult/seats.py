@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..private_fs import open_private_lock
 from . import (AUTO_PRIORITY, MAX_PACK_CHARS, ROLES, SURFACES, resolve_surface, state_home)
 from . import guard, ledger, prompts, reader, screens
 from .errors import PolicyRefusal, TransportError, UsageError
@@ -148,8 +149,7 @@ class _RunLock:
         self.fh = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fh = open(self.path, "a+")
+        self.fh = open_private_lock(self.path)
         try:
             fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -240,22 +240,16 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
 
     limiter = limiter or RateLimiter(home=home_path)
     rate_checks: dict[str, dict] = {}
-    allowed_plan: list[dict] = []
-    for entry in plan:
-        surface = entry["seat"].surface
-        ok, reason, wait = limiter.check(surface)
-        rate_checks[surface] = {"allowed": ok, "reason": reason,
-                                "retry_after_seconds": round(wait, 1)}
-        if ok:
-            allowed_plan.append(entry)
-    if not dry_run and len(allowed_plan) < 2:
-        detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
-                           for s, c in rate_checks.items() if not c["allowed"])
-        raise PolicyRefusal(
-            f"refused by per-chatbot rate limits, nothing was sent: "
-            f"only {len(allowed_plan)} of {len(plan)} seats allowed ({detail})")
 
     if dry_run:
+        allowed_plan: list[dict] = []
+        for entry in plan:
+            surface = entry["seat"].surface
+            ok, reason, wait = limiter.check(surface)
+            rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                    "retry_after_seconds": round(wait, 1)}
+            if ok:
+                allowed_plan.append(entry)
         return {
             "dry_run": True, "id": cid, "item": item or "", "question": question,
             "pack_chars": len(pack), "context_files": [p for p, _ in ctx],
@@ -269,10 +263,27 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
 
     drv = driver or CDPDriver()
     drv.health()
-
     # Hold the run lock before touching run_dir: a second concurrent consult
     # must be refused before it can overwrite an in-flight run's files.
     with _RunLock(home_path):
+        # Check seats under the run lock so two concurrent consults cannot
+        # both plan the same sends as allowed.  This pass is read-only: a
+        # refusal records nothing.
+        candidates: list[dict] = []
+        for entry in plan:
+            surface = entry["seat"].surface
+            ok, reason, wait = limiter.check(surface)
+            rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                    "retry_after_seconds": round(wait, 1)}
+            if ok:
+                candidates.append(entry)
+        if len(candidates) < 2:
+            detail = "; ".join(f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
+                               for s, c in rate_checks.items() if not c["allowed"])
+            raise PolicyRefusal(
+                f"refused by per-chatbot rate limits, nothing was sent: "
+                f"only {len(candidates)} of {len(plan)} seats allowed ({detail})")
+
         run_dir = home_path / "runs" / cid
         run_dir.mkdir(parents=True, exist_ok=True)
         scr_dir = Path(screens_dir).expanduser() if screens_dir else run_dir
@@ -285,14 +296,65 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
         results: dict[str, dict] = {}
         result_lock = threading.Lock()
 
-        def work(entry: dict) -> None:
+        # Open tabs first, then reserve all seats in one atomic batch.  A
+        # failed tab setup consumes no rate-limit quota, and reserve_many
+        # writes nothing unless at least min_allowed seats are allowed.
+        def open_tab(entry: dict) -> tuple[str, object | None, str | None]:
+            surface = entry["seat"].surface
+            try:
+                return surface, drv.ensure_tab(surface), None
+            except Exception as exc:  # noqa: BLE001
+                return surface, None, f"{type(exc).__name__}: {exc}"
+
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            opened = list(pool.map(open_tab, candidates))
+        tabs = {s: tab for s, tab, err in opened if tab is not None}
+        for surface, tab, err in opened:
+            if tab is None:
+                role = next(e["seat"].role for e in candidates
+                            if e["seat"].surface == surface)
+                results[surface] = {"surface": surface, "role": role,
+                                    "status": "error", "text": "",
+                                    "detail": err}
+
+        ready = [e for e in candidates if e["seat"].surface in tabs]
+        if len(ready) < 2:
+            detail = "; ".join(f"{s}: {err}" for s, tab, err in opened if tab is None)
+            raise TransportError(
+                f"fewer than 2 seats ready to send, nothing was sent: "
+                f"{len(ready)} of {len(plan)} seats opened a tab ({detail})")
+
+        reserved: list[tuple[dict, object, float]] = []
+        if ready:
+            min_allowed = 2
+            reservations = limiter.reserve_many(
+                [e["seat"].surface for e in ready], min_allowed=min_allowed)
+            for entry in ready:
+                surface = entry["seat"].surface
+                ok, reason, wait, sent_at = reservations[surface]
+                rate_checks[surface] = {"allowed": ok, "reason": reason,
+                                        "retry_after_seconds": round(wait, 1)}
+                if ok and sent_at is not None:
+                    reserved.append((entry, tabs[surface], sent_at))
+                else:
+                    results[surface] = {
+                        "surface": surface, "role": entry["seat"].role,
+                        "status": "rate-limited", "text": "", "detail": reason,
+                        "retry_after_seconds": round(wait, 1)}
+            if len(reserved) < min_allowed:
+                detail = "; ".join(
+                    f"{s}: {c['reason']} (retry in {c['retry_after_seconds']}s)"
+                    for s, c in rate_checks.items() if not c["allowed"])
+                raise PolicyRefusal(
+                    f"refused by per-chatbot rate limits, nothing was sent: "
+                    f"only {len(reserved)} of {len(plan)} seats allowed ({detail})")
+
+        def work(item: tuple[dict, object, float]) -> None:
+            entry, tab, sent_at = item
             seat = entry["seat"]
             surface = seat.surface
             out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
-            tab = None
             try:
-                tab = drv.ensure_tab(surface)
-                sent_at = limiter.record(surface)
                 out["sent_at"] = ledger.utc_now(sent_at)
                 answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
                                                  entry["end_marker"],
@@ -300,7 +362,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 out.update(answer)
                 if answer.get("text"):
                     _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")
-                if tab is not None and not answer.get("status") == "not-sent":
+                if answer.get("status") != "not-sent":
                     try:
                         shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
                         out["screenshot"] = shot
@@ -311,18 +373,18 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             except Exception as exc:  # noqa: BLE001
                 out.setdefault("detail", f"{type(exc).__name__}: {exc}")
                 out["status"] = "error"
-                if tab is not None:
-                    try:
-                        shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
-                        out["screenshot"] = shot
-                    except Exception:  # noqa: BLE001
-                        pass
+                try:
+                    shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
+                    out["screenshot"] = shot
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 with result_lock:
                     results[surface] = out
 
-        with ThreadPoolExecutor(max_workers=len(allowed_plan)) as pool:
-            list(pool.map(work, allowed_plan))
+        if reserved:
+            with ThreadPoolExecutor(max_workers=len(reserved)) as pool:
+                list(pool.map(work, reserved))
 
         # rate-limited seats never touched a browser
         for entry in plan:

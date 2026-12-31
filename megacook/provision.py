@@ -58,17 +58,25 @@ LAUNCHD_LABELS = {"router": "com.megacook.router", "autoscaler": "com.megacook.a
 ENV_TEMPLATE = """\
 # megacook provider keys. Keep this file chmod 600.
 # Use one existing account per provider. Leave unused providers empty.
+# Comments must be on their own line: the env file reader keeps anything
+# after '=' as the value.
 OPENROUTER_API_KEY=
+# stays blocked: Nous is refused by the router regardless
 NOUS_API_KEY=
 GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
+# ships disabled
 NVIDIA_API_KEY=
 # Shared by both machines when heartbeat is enabled. Never commit this value.
 MEGACOOK_HEARTBEAT_SECRET=
+# ships disabled
 COHERE_API_KEY=
+# ships disabled
 ZAI_API_KEY=
+# ships disabled
+OPENCODE_GO_API_KEY=
 """
 
 DEV_DROPIN = "[Service]\nEnvironment=MEGACOOK_DEV_CONFIG=1\n"

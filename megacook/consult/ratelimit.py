@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
+from ..private_fs import open_private_lock
 from . import SURFACES, resolve_surface, state_home
 from .errors import UsageError
 
@@ -110,7 +111,7 @@ class RateLimiter:
         if fcntl is None:  # pragma: no cover
             yield
             return
-        with open(self._lock_path, "a+") as lock:
+        with open_private_lock(self._lock_path) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -141,12 +142,9 @@ class RateLimiter:
         return self._prune(self._load_usage().get(surface, []), now)
 
     # -- public API ------------------------------------------------------------------
-    def check(self, surface: str, now: float | None = None) -> tuple[bool, str, float]:
-        """Return ``(allowed, reason, retry_after_seconds)`` for one send on ``surface``."""
-        now = self.clock() if now is None else float(now)
-        surface = resolve_surface(surface)
-        lim = self.limits_for(surface)
-        stamps = self._window(surface, now)
+    @staticmethod
+    def _decide(surface: str, now: float, stamps: list[float],
+                lim: dict[str, float]) -> tuple[bool, str, float]:
         hour = [ts for ts in stamps if now - ts < HOUR]
         day = stamps
         waits: list[tuple[float, str]] = []
@@ -170,8 +168,87 @@ class RateLimiter:
         wait, reason = max(waits, key=lambda w: w[0])
         return False, reason, max(0.0, float(wait))
 
+    def check(self, surface: str, now: float | None = None) -> tuple[bool, str, float]:
+        """Return ``(allowed, reason, retry_after_seconds)`` for one send on ``surface``.
+
+        Read-only: never records a send.  Use :meth:`reserve` for the atomic
+        check-and-record needed before actually sending.
+        """
+        now = self.clock() if now is None else float(now)
+        surface = resolve_surface(surface)
+        lim = self.limits_for(surface)
+        stamps = self._window(surface, now)
+        return self._decide(surface, now, stamps, lim)
+
+    def reserve(self, surface: str, now: float | None = None
+                ) -> tuple[bool, str, float, float | None]:
+        """Atomically check limits and record one send on ``surface``.
+
+        The usage read, limit check and timestamp write happen under one lock
+        acquisition, so two concurrent callers cannot both pass the check.
+        Returns ``(allowed, reason, retry_after_seconds, recorded_at)``;
+        ``recorded_at`` is ``None`` and nothing is written when refused.
+        """
+        return self.reserve_many([surface], now=now, min_allowed=1)[resolve_surface(surface)]
+
+    def reserve_many(self, surfaces: list[str], now: float | None = None,
+                     min_allowed: int = 1
+                     ) -> dict[str, tuple[bool, str, float, float | None]]:
+        """Atomically check and reserve one send on each of ``surfaces``.
+
+        All checks and writes happen under one lock acquisition.  If fewer
+        than ``min_allowed`` surfaces are allowed, nothing is written and
+        every surface is reported refused.  Returns a mapping of surface to
+        ``(allowed, reason, retry_after_seconds, recorded_at)``.
+
+        Lock ordering: callers that also hold a run lock (``seats.run_consult``)
+        take ``.limits.lock`` while holding ``.run.lock``; nothing takes them
+        in the reverse order.
+
+        Reservations are deliberately conservative: once recorded they are not
+        refunded if a later send fails or times out, because a timeout may
+        still have delivered and a refund could allow a second send past the
+        limit.
+        """
+        now = self.clock() if now is None else float(now)
+        resolved = [resolve_surface(s) for s in surfaces]
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(f"duplicate surfaces in reserve_many: {resolved}")
+        if min_allowed < 1 or min_allowed > len(resolved):
+            raise ValueError(f"min_allowed must be between 1 and {len(resolved)}")
+        with self._locked():
+            lims = {surface: self.limits_for(surface) for surface in resolved}
+            usage = self._load_usage()
+            decisions: dict[str, tuple[bool, str, float, float | None]] = {}
+            stamps_by: dict[str, list[float]] = {}
+            allowed_surfaces: list[str] = []
+            for surface in resolved:
+                stamps = self._prune(usage.get(surface, []), now)
+                stamps_by[surface] = stamps
+                ok, reason, wait = self._decide(surface, now, stamps, lims[surface])
+                decisions[surface] = (ok, reason, wait, None)
+                if ok:
+                    allowed_surfaces.append(surface)
+            if len(allowed_surfaces) >= min_allowed:
+                for surface in allowed_surfaces:
+                    usage[surface] = stamps_by[surface] + [now]
+                    decisions[surface] = (True, "ok", 0.0, now)
+                _atomic_write(self.usage_path, usage)
+            else:
+                for surface in allowed_surfaces:
+                    decisions[surface] = (
+                        False,
+                        f"only {len(allowed_surfaces)} of {len(resolved)} seats allowed "
+                        f"(need {min_allowed})",
+                        0.0, None)
+        return decisions
+
     def record(self, surface: str, now: float | None = None) -> float:
-        """Record one send on ``surface``.  Returns the timestamp recorded."""
+        """Record one send on ``surface``.  Returns the timestamp recorded.
+
+        Unconditional (no limit check).  Callers that are about to send must
+        use :meth:`reserve` so the check and record cannot race.
+        """
         now = self.clock() if now is None else float(now)
         surface = resolve_surface(surface)
         with self._locked():

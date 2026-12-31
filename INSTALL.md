@@ -58,15 +58,21 @@ The installer writes an empty key file at `~/.config/megacook/env` (mode 0600). 
 
 ```ini
 OPENROUTER_API_KEY=
-NOUS_API_KEY=            # stays blocked: Nous is refused by the router regardless
+# stays blocked: Nous is refused by the router regardless
+NOUS_API_KEY=
 GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
-NVIDIA_API_KEY=          # ships disabled
+# ships disabled
+NVIDIA_API_KEY=
 MEGACOOK_HEARTBEAT_SECRET=
-COHERE_API_KEY=          # ships disabled
-ZAI_API_KEY=             # ships disabled
+# ships disabled
+COHERE_API_KEY=
+# ships disabled
+ZAI_API_KEY=
+# ships disabled
+OPENCODE_GO_API_KEY=
 ```
 
 Never commit or upload this file. megacook reads it at startup for values not already in the environment. A provider whose key is absent is skipped — never listed, never routed. The installer prints which providers are ready and which are still waiting for a key; it never prints a key value.
@@ -156,7 +162,7 @@ For a custom Python adapter, set `type = "plugin"` and `plugin = "module:Class"`
 ## 8. Check dry-run, then enable scaling
 
 ```bash
-~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config   # prefix MEGACOOK_DEV_CONFIG=1 in the user layout
+MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config   # user layout; omit the prefix and --config with --system
 systemctl --user restart megacook-router megacook-autoscaler
 journalctl --user -u megacook-autoscaler -n 20 --no-pager
 ```
@@ -172,7 +178,7 @@ curl -s http://127.0.0.1:8787/health
 curl -s http://127.0.0.1:8787/v1/models
 curl -s http://127.0.0.1:8787/stats
 curl -s http://127.0.0.1:8787/v1/status   # compact read-only dashboard JSON: providers, models, workers, queue, cooldowns, last errors
-~/.local/bin/megacook rank
+MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml rank
 journalctl --user -u megacook-router -u megacook-autoscaler -f
 loginctl show-user "$USER" -p Linger
 ```
@@ -235,11 +241,16 @@ autoscaler restart the pool starts at `min_workers` and ramps up. The router doe
 store or replay client completions.
 
 ```bash
-~/.local/bin/megacook health
-~/.local/bin/megacook backup
-~/.local/bin/megacook verify
-sudo ~/.local/bin/megacook restore --latest --i-am-owner
+MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml health
+MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml backup
+MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml verify
+sudo env MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config "$HOME/.config/megacook/config.toml" restore --latest --i-am-owner
 ```
+
+These use the default user layout, whose config is not root-owned and therefore needs
+`MEGACOOK_DEV_CONFIG=1`; in the `--system` layout omit both and `--config` defaults to
+`/etc/megacook/config.toml`. Without `--config` the CLI looks in `/etc/megacook/` and
+fails with `config file /etc/megacook/config.toml is missing`.
 
 `verify` is safe for anyone: it restores the latest backup into a temporary directory
 and checks SQLite integrity plus row equality. It does not change the live database.

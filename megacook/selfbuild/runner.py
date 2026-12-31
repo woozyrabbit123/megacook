@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .checkpoint import CheckpointError, JobStore, job_title
+from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
 from .worker import WorkerError
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -357,7 +357,7 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
         elif gate == "secgate":
             patch = store.jobs_dir / f"{job['id']}.diff"
             diff = git(wt, "diff", "--cached", check=False).stdout or ""
-            patch.write_text(diff[: cfg.max_artifact_chars], encoding="utf-8")
+            atomic_write_text(patch, diff[: cfg.max_artifact_chars])
             template = cfg.secgate_cmd or default_secgate_cmd()
             argv = [str(part).replace("{patch}", str(patch)) for part in template]
             if not any("{patch}" in str(part) for part in template):
@@ -485,7 +485,7 @@ def open_pr(job: dict, store: JobStore, cfg: BuildConfig) -> str | None:
         url = None
     if url is None:
         body_file = store.jobs_dir / f"{job['id']}.pr.md"
-        body_file.write_text(pr_body(job, cfg), encoding="utf-8")
+        atomic_write_text(body_file, pr_body(job, cfg))
         argv = [cfg.gh_bin, "pr", "create", "--repo", cfg.pr_repo, "--base", cfg.base_branch,
                 "--head", head, "--title", job["title"], "--body-file", str(body_file)]
         if cfg.pr_draft:

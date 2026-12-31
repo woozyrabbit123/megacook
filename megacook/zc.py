@@ -35,8 +35,10 @@ import json
 import os
 import re
 import sys
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 BOTS = ("atlas", "sentinel", "bigz")
 TOKEN_TTL_SECONDS = 1200       # 20-minute token, renewed while the chat continues
@@ -269,13 +271,14 @@ def _path(d, name):
 def _lock(d, exclusive=True, create=True):
     if create:
         os.makedirs(d, exist_ok=True)
-    fd = os.open(_path(d, ".claims.lock"), os.O_CREAT | os.O_RDWR, 0o664)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    fd = os.open(_path(d, ".claims.lock"), os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _read_json(path, default):
@@ -289,13 +292,29 @@ def _read_json(path, default):
 
 
 def _write_json(path, obj):
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=True, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    """Replace a JSON state file atomically at 0600 (zc also runs standalone)."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(obj, f, ensure_ascii=True, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_jsonl(path):
@@ -316,7 +335,9 @@ def _read_jsonl(path):
 
 
 def _append_jsonl(path, obj):
-    with open(path, "a", encoding="utf-8") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n")
         f.flush()
         os.fsync(f.fileno())

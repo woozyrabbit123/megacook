@@ -77,6 +77,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .private_fs import atomic_write_text
 from .store import Store
 from .worker_checkpoint import (
     CheckpointError, CheckpointStore, VERSION, ZERO_TOKENS, current_owner,
@@ -849,7 +850,7 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     if answer_file:
         path = Path(answer_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text if success else (error or ""), encoding="utf-8")
+        atomic_write_private(path, text if success else (error or ""))
     return WorkerResult(
         model=model, success=success, rc=rc, seconds=seconds, text=text[:20000],
         tokens=parsed["tokens"], cost=parsed["cost"], session_id=parsed["session_id"],
@@ -857,6 +858,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
         rate_limited=rate_limited, retry_after=retry_after, timed_out=timed_out,
         started=started, steps=parsed["steps"], resumed=bool(session_id),
     )
+
+
+def atomic_write_private(path: Path, text: str) -> None:
+    """Backward-compatible alias for :func:`megacook.private_fs.atomic_write_text`."""
+    atomic_write_text(path, text, mkdir=True)
 
 
 # --------------------------------------------------------------------------- pool
@@ -980,11 +986,8 @@ class WorkerPool:
                 "by_model": {k: dict(v) for k, v in self._model_stats.items()},
                 "models": list(self._models or []),
             }
-        tmp = self.state_file.with_name(
-            f".{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp")
         with self._state_lock:
-            tmp.write_text(json.dumps(snapshot, indent=1), encoding="utf-8")
-            os.replace(tmp, self.state_file)
+            atomic_write_private(self.state_file, json.dumps(snapshot, indent=1))
 
     # -- queue -------------------------------------------------------------
 
@@ -1001,39 +1004,26 @@ class WorkerPool:
 
     @staticmethod
     def _atomic_write_private(path: Path, text: str) -> None:
-        """Atomically replace ``path`` with ``text`` at mode 0600.
+        """Backward-compatible alias for :func:`atomic_write_private`."""
+        atomic_write_private(path, text)
 
-        Queue lines carry prompts, so the temp file must never be created with
-        the process umask (0644 under the usual umask 022) and an existing
-        0600 queue must not be downgraded by the rename.  ``mkstemp`` creates a
-        fresh unpredictable name with ``O_CREAT|O_EXCL`` (no symlink or
-        pre-existing-file reuse) and 0600 from the start.
+    def _queue_lock(self) -> _ReentrantFileLock:
+        """The queue lock every claim/recover/retry/terminal transition serialises on."""
+        return _file_lock(self.queue_file.with_suffix(self.queue_file.suffix + ".lock"))
+
+    @staticmethod
+    def _is_retry_delivery(job: dict) -> bool:
+        """True for a re-queued retry line (``settle_failure``), not a recovery.
+
+        A retry is a fresh generation: it gets its own full attempt budget and
+        must never inherit the failed attempt's checkpoint (attempts already
+        at ``max_attempts`` would make the retry loop execute zero attempts
+        and settle straight to dead-letter).
         """
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fd = -1
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            dir_fd = os.open(str(path.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)  # persist the rename itself
-            finally:
-                os.close(dir_fd)
-        except BaseException:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        if not isinstance(job, dict) or job.get("_resume"):
+            return False
+        retries = job.get("_retries")
+        return isinstance(retries, int) and not isinstance(retries, bool) and retries > 0
 
     def _queue_lock(self) -> _ReentrantFileLock:
         """The queue lock every claim/recover/retry/terminal transition serialises on."""
@@ -1982,12 +1972,12 @@ class WorkerPool:
         success = answer is not None
         if success:
             workdir.mkdir(parents=True, exist_ok=True)
-            (workdir / ANSWER_FILE).write_text(answer, encoding="utf-8")
+            atomic_write_private(workdir / ANSWER_FILE, answer)
             out = job.get("out")
             if isinstance(out, str) and out:
                 out_path = Path(out).expanduser()
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(answer, encoding="utf-8")
+                atomic_write_private(out_path, answer)
         record = {
             **base, "job_id": job_id, "model": chosen, "success": success,
             "seconds": round(self._clock() - started, 3), "error": last_error,
@@ -2220,7 +2210,7 @@ class OpenCodeWorkerAdapter:
     def set_workers(self, n: int) -> None:
         n = max(0, min(int(n), self.max_workers))
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.desired_file.with_suffix(".desired.tmp")
-        tmp.write_text(json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
-                       encoding="utf-8")
-        os.replace(tmp, self.desired_file)
+        atomic_write_private(
+            self.desired_file,
+            json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
+        )

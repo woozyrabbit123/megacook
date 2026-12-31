@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, config_path, load, state_dir
+from .private_fs import open_private_lock
 from .store import QuotaStateError
 
 
@@ -345,7 +346,7 @@ def main(argv=None):
             from .autoscaler import Autoscaler, AdapterNotConfigured
             from .health import check_autoscaler
             from .watchdog import start_watchdog
-            lock = open(state_dir(cfg) / "autoscaler.lock", "w")
+            lock = open_private_lock(state_dir(cfg) / "autoscaler.lock")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

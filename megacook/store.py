@@ -12,6 +12,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .config import state_dir
+
 log = logging.getLogger("megacook")
 
 MARKER = "quota.initialized"
@@ -87,7 +89,7 @@ class Store:
     def __init__(self, cfg, clock=time.time):
         self.cfg = cfg
         self.clock = clock
-        directory = Path(cfg["server"]["state_dir"]).expanduser()
+        directory = state_dir(cfg)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)  # tighten a pre-existing state directory too
         self.path = directory / "megacook.sqlite3"

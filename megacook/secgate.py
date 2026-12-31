@@ -45,7 +45,7 @@ def load_env(path: Path = ENV_PATH) -> dict:
                 continue
             k, v = line.split("=", 1)
             env[k.strip()] = v.strip().strip('"').strip("'")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
     return env
 

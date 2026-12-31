@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -183,7 +184,15 @@ def _int(d, key, minimum=0, maximum=None):
 
 def _num(d, key, minimum=0, strict=False):
     v = d.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (v == v and abs(v) != float("inf")):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ConfigError(f"{key} must be a finite number")
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        # Huge ints pass the type check but overflow every later float() use
+        # (int*float in Store.cool, float division in Store.ranking).
+        raise ConfigError(f"{key} must be a finite number")
+    if not math.isfinite(f):
         raise ConfigError(f"{key} must be a finite number")
     if v < minimum or (strict and v == minimum):
         raise ConfigError(f"invalid value for {key}")
@@ -304,6 +313,8 @@ def validate(cfg: dict) -> dict:
         _int(s, "port", 1, 65535)
         _num(s, "timeout_seconds", 0, True)
         _int(s, "max_body_bytes", 1)
+        if not isinstance(s.get("state_dir"), str) or not s["state_dir"].strip():
+            raise ConfigError("server.state_dir must be a non-empty path string")
         _num(s, "backoff_base_seconds", 0, True)
         _num(s, "backoff_max_seconds", 0, True)
 
@@ -728,7 +739,8 @@ def load_env_file(path=None) -> dict:
     out = {}
     try:
         text = env_file_path(path).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # An unreadable file (including invalid UTF-8) yields {}, as documented.
         return out
     for raw in text.splitlines():
         line = raw.strip()
@@ -772,4 +784,8 @@ def load(path=None) -> dict:
 
 
 def state_dir(cfg) -> Path:
-    return Path(cfg["server"]["state_dir"]).expanduser()
+    server = cfg.get("server") if isinstance(cfg, dict) else None
+    raw = server.get("state_dir") if isinstance(server, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError("server.state_dir must be a non-empty path string")
+    return Path(raw).expanduser()

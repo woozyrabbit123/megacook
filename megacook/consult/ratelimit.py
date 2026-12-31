@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
+from ..private_fs import open_private_lock
 from . import SURFACES, resolve_surface, state_home
 from .errors import UsageError
 
@@ -110,7 +111,7 @@ class RateLimiter:
         if fcntl is None:  # pragma: no cover
             yield
             return
-        with open(self._lock_path, "a+") as lock:
+        with open_private_lock(self._lock_path) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 yield

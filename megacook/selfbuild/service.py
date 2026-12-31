@@ -31,6 +31,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..private_fs import atomic_write_text, open_private_lock
 from .checkpoint import CheckpointError, JobStore, job_id_for, utc_now
 from .runner import BuildConfig, run_job
 
@@ -70,9 +71,7 @@ class Watchdog(threading.Thread):
         self.notify_fn("WATCHDOG=1")
         if self.heartbeat_path is not None:
             try:
-                tmp = self.heartbeat_path.with_suffix(".tmp")
-                tmp.write_text(utc_now() + "\n", encoding="utf-8")
-                tmp.replace(self.heartbeat_path)
+                atomic_write_text(self.heartbeat_path, utc_now() + "\n")
             except OSError:
                 pass
         self.ticks += 1
@@ -200,7 +199,8 @@ class SelfbuildService:
     def run(self) -> int:
         self.ensure_dirs()
         lock_path = self.store.root / "service.lock"
-        lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        lock = open_private_lock(lock_path)
+        lock_fd = lock.fileno()
         try:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

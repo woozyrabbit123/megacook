@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..private_fs import open_private_lock
 from . import (AUTO_PRIORITY, MAX_PACK_CHARS, ROLES, SURFACES, resolve_surface, state_home)
 from . import guard, ledger, prompts, reader, screens
 from .errors import PolicyRefusal, TransportError, UsageError
@@ -148,8 +149,7 @@ class _RunLock:
         self.fh = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fh = open(self.path, "a+")
+        self.fh = open_private_lock(self.path)
         try:
             fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

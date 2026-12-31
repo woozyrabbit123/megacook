@@ -77,6 +77,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .private_fs import atomic_write_text, open_private_lock
 from .store import Store
 from .worker_checkpoint import (
     CheckpointError, CheckpointStore, VERSION, ZERO_TOKENS, current_owner,
@@ -786,7 +787,7 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     if answer_file:
         path = Path(answer_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text if success else (error or ""), encoding="utf-8")
+        atomic_write_private(path, text if success else (error or ""))
     return WorkerResult(
         model=model, success=success, rc=rc, seconds=seconds, text=text[:20000],
         tokens=parsed["tokens"], cost=parsed["cost"], session_id=parsed["session_id"],
@@ -794,6 +795,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
         rate_limited=rate_limited, retry_after=retry_after, timed_out=timed_out,
         started=started, steps=parsed["steps"], resumed=bool(session_id),
     )
+
+
+def atomic_write_private(path: Path, text: str) -> None:
+    """Backward-compatible alias for :func:`megacook.private_fs.atomic_write_text`."""
+    atomic_write_text(path, text, mkdir=True)
 
 
 # --------------------------------------------------------------------------- pool
@@ -917,11 +923,8 @@ class WorkerPool:
                 "by_model": {k: dict(v) for k, v in self._model_stats.items()},
                 "models": list(self._models or []),
             }
-        tmp = self.state_file.with_name(
-            f".{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp")
         with self._state_lock:
-            tmp.write_text(json.dumps(snapshot, indent=1), encoding="utf-8")
-            os.replace(tmp, self.state_file)
+            atomic_write_private(self.state_file, json.dumps(snapshot, indent=1))
 
     # -- queue -------------------------------------------------------------
 
@@ -938,47 +941,15 @@ class WorkerPool:
 
     @staticmethod
     def _atomic_write_private(path: Path, text: str) -> None:
-        """Atomically replace ``path`` with ``text`` at mode 0600.
-
-        Queue lines carry prompts, so the temp file must never be created with
-        the process umask (0644 under the usual umask 022) and an existing
-        0600 queue must not be downgraded by the rename.  ``mkstemp`` creates a
-        fresh unpredictable name with ``O_CREAT|O_EXCL`` (no symlink or
-        pre-existing-file reuse) and 0600 from the start.
-        """
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fd = -1
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            dir_fd = os.open(str(path.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)  # persist the rename itself
-            finally:
-                os.close(dir_fd)
-        except BaseException:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        """Backward-compatible alias for :func:`atomic_write_private`."""
+        atomic_write_private(path, text)
 
     @staticmethod
     def _append_jsonl(path: Path, obj: dict) -> None:
         """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
-        with open(lock_path, "a+") as lock:
-            os.chmod(lock_path, 0o600)
+        with open_private_lock(lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 with WorkerPool._open_private_append(path) as fh:
@@ -1026,7 +997,7 @@ class WorkerPool:
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
         job: dict | None = None
-        with open(lock_path, "a+") as lock:
+        with open_private_lock(lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 try:
@@ -1127,8 +1098,7 @@ class WorkerPool:
         path = self.dead_letter_file
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
-        with open(lock_path, "a+") as lock:
-            os.chmod(lock_path, 0o600)
+        with open_private_lock(lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 if not path.exists():
@@ -1319,7 +1289,7 @@ class WorkerPool:
         """Put one job at the head of the queue (never duplicate a job id)."""
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
-        with open(lock_path, "a+") as lock:
+        with open_private_lock(lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 try:
@@ -1345,7 +1315,7 @@ class WorkerPool:
         """Replace an already-queued job line (same id) with ``replacement``."""
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
-        with open(lock_path, "a+") as lock:
+        with open_private_lock(lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 try:
@@ -1853,12 +1823,12 @@ class WorkerPool:
         success = answer is not None
         if success:
             workdir.mkdir(parents=True, exist_ok=True)
-            (workdir / ANSWER_FILE).write_text(answer, encoding="utf-8")
+            atomic_write_private(workdir / ANSWER_FILE, answer)
             out = job.get("out")
             if isinstance(out, str) and out:
                 out_path = Path(out).expanduser()
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(answer, encoding="utf-8")
+                atomic_write_private(out_path, answer)
         record = {
             **base, "job_id": job_id, "model": chosen, "success": success,
             "seconds": round(self._clock() - started, 3), "error": last_error,
@@ -2077,7 +2047,7 @@ class OpenCodeWorkerAdapter:
     def set_workers(self, n: int) -> None:
         n = max(0, min(int(n), self.max_workers))
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.desired_file.with_suffix(".desired.tmp")
-        tmp.write_text(json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
-                       encoding="utf-8")
-        os.replace(tmp, self.desired_file)
+        atomic_write_private(
+            self.desired_file,
+            json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
+        )

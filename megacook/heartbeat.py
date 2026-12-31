@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .alert import clear_alert, raise_alert
 from .hooks import run_command, secret_names
+from .private_fs import atomic_write_text
 
 log = logging.getLogger("megacook")
 
@@ -105,11 +106,7 @@ class FileTransport:
     def publish(self, message):
         self._ensure()
         path = self.dir / f"{self.node_id}.json"
-        tmp = self.dir / f".{self.node_id}.tmp"
-        tmp.write_text(json.dumps(message, sort_keys=True) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        atomic_write_text(path, json.dumps(message, sort_keys=True) + "\n")
 
     def fetch_peer(self):
         path = self.dir / f"{self.peer_id}.json"

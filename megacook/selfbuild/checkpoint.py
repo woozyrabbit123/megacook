@@ -27,9 +27,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ..private_fs import atomic_write_text
 
 # Stages a job moves through, in order.  A resumed job continues from the stage
 # it was last saved in.
@@ -72,28 +73,7 @@ def job_title(request: str, limit: int = 68) -> str:
 
 def _atomic_write(path: Path, data: dict) -> None:
     """Write JSON so a crash leaves either the old file or the new one."""
-    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:  # make the rename itself durable where the platform allows it
-        dfd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 def new_job(request: str, *, repo=None, base=None, base_branch=None, branch=None,

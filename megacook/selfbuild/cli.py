@@ -17,7 +17,9 @@ import shlex
 import sys
 from pathlib import Path
 
-from .checkpoint import TERMINAL_STATUSES, CheckpointError, JobStore, job_id_for, job_title
+from .checkpoint import (
+    TERMINAL_STATUSES, CheckpointError, JobStore, atomic_write_text, job_id_for, job_title,
+)
 from .runner import BuildConfig, run_job
 from .service import SelfbuildService, read_status
 from .worker import CommandWorker, OpencodeCodeWorker, WorkerError
@@ -198,7 +200,7 @@ def cmd_submit(args) -> int:
     if path.exists():
         print(f"{jid} already queued: {path}")
         return EXIT_OK
-    path.write_text(request, encoding="utf-8")
+    atomic_write_text(path, request)
     if args.json:
         print(json.dumps({"id": jid, "title": job_title(request), "request_file": str(path)}))
     else:

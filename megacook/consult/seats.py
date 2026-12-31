@@ -362,7 +362,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 out.update(answer)
                 if answer.get("text"):
                     _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")
-                if not answer.get("status") == "not-sent":
+                if answer.get("status") != "not-sent":
                     try:
                         shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
                         out["screenshot"] = shot

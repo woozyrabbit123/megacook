@@ -203,6 +203,11 @@ class RateLimiter:
         Lock ordering: callers that also hold a run lock (``seats.run_consult``)
         take ``.limits.lock`` while holding ``.run.lock``; nothing takes them
         in the reverse order.
+
+        Reservations are deliberately conservative: once recorded they are not
+        refunded if a later send fails or times out, because a timeout may
+        still have delivered and a refund could allow a second send past the
+        limit.
         """
         now = self.clock() if now is None else float(now)
         resolved = [resolve_surface(s) for s in surfaces]

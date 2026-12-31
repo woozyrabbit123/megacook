@@ -452,23 +452,11 @@ def redact_patterns(text: str, patterns) -> str:
 def _redact_structured(value, clean):
     """Redact every string in a structured value, preserving its shape.
 
-    Uses a JSON round-trip (the same serialisation outbound_texts() scans) so
-    dict keys, nested values and non-string leaves are cleaned together. Falls
-    back to a recursive walk when the value is not JSON-serialisable or the
-    cleaned text no longer parses.
+    Walks dicts/lists recursively rather than cleaning a serialised JSON
+    document, so keys, nested values, non-string scalars and non-JSON shapes
+    are cleaned without corrupting structure or missing escaped text.
     """
-    try:
-        raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
-        round_tripped = json.loads(raw)
-    except (TypeError, ValueError):
-        return _redact_walk(value, clean)
-    if round_tripped != value:
-        return _redact_walk(value, clean)
-    cleaned = clean(raw)
-    try:
-        return json.loads(cleaned)
-    except ValueError:
-        return _redact_walk(value, clean)
+    return _redact_walk(value, clean)
 
 
 def _redact_walk(value, clean):
@@ -476,90 +464,107 @@ def _redact_walk(value, clean):
         return clean(value)
     if isinstance(value, list):
         return [_redact_walk(v, clean) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_walk(v, clean) for v in value)
     if isinstance(value, dict):
         return {
             (_redact_walk(k, clean) if isinstance(k, str) else k): _redact_walk(v, clean)
             for k, v in value.items()
         }
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        text = str(value)
+        cleaned = clean(text)
+        return cleaned if cleaned != text else value
     return value
 
 
+def _redact_function_call(fn, clean):
+    if isinstance(fn, dict):
+        f = {}
+        for key, value in fn.items():
+            if value is None:
+                f[key] = value
+            elif key == "arguments":
+                if isinstance(value, str):
+                    f[key] = clean(value)
+                else:
+                    f[key] = _redact_structured(value, clean)
+            elif isinstance(value, str):
+                f[key] = clean(value)
+            else:
+                f[key] = _redact_structured(value, clean)
+        return f
+    if isinstance(fn, str):
+        return clean(fn)
+    return _redact_structured(fn, clean)
+
+
+def _redact_tool_calls(calls, clean):
+    if isinstance(calls, list):
+        new_calls = []
+        for call in calls:
+            if isinstance(call, dict):
+                c = {}
+                for key, value in call.items():
+                    if value is None:
+                        c[key] = value
+                    elif key == "function" and isinstance(value, dict):
+                        c[key] = _redact_function_call(value, clean)
+                    elif isinstance(value, str):
+                        c[key] = clean(value)
+                    else:
+                        c[key] = _redact_structured(value, clean)
+                new_calls.append(c)
+            elif isinstance(call, str):
+                new_calls.append(clean(call))
+            else:
+                new_calls.append(_redact_structured(call, clean))
+        return new_calls
+    if isinstance(calls, str):
+        return clean(calls)
+    return _redact_structured(calls, clean)
+
+
 def redact_messages(messages, terms, patterns=None):
-    if (not terms and not patterns) or not isinstance(messages, list):
+    if (not terms and not patterns) or messages is None:
         return messages
     terms = terms or []
 
     def clean(s):
         return redact_patterns(redact_text(s, terms), patterns)
 
+    if not isinstance(messages, list):
+        if isinstance(messages, str):
+            return clean(messages)
+        return _redact_structured(messages, clean)
+
     out = []
     for msg in messages:
         if not isinstance(msg, dict):
-            out.append(clean(msg) if isinstance(msg, str) else msg)
+            if isinstance(msg, str):
+                out.append(clean(msg))
+            else:
+                out.append(_redact_structured(msg, clean))
             continue
-        item = dict(msg)
-        content = item.get("content")
-        if isinstance(content, str):
-            item["content"] = clean(content)
-        elif content is not None:
-            item["content"] = _redact_structured(content, clean)
-        calls = item.get("tool_calls")
-        if isinstance(calls, list):
-            new_calls = []
-            for call in calls:
-                if isinstance(call, dict):
-                    c = dict(call)
-                    fn = c.get("function")
-                    if isinstance(fn, dict):
-                        f = dict(fn)
-                        for key, value in fn.items():
-                            if value is None:
-                                continue
-                            if key == "arguments":
-                                if isinstance(value, str):
-                                    f["arguments"] = clean(value)
-                                else:
-                                    f["arguments"] = _redact_structured(value, clean)
-                            elif isinstance(value, str):
-                                f[key] = clean(value)
-                            else:
-                                f[key] = _redact_structured(value, clean)
-                        c["function"] = f
-                    elif fn is not None:
-                        c["function"] = _redact_structured(fn, clean)
-                    for key, value in call.items():
-                        if key in ("function", "id", "type") or value is None:
-                            continue
-                        if isinstance(value, str):
-                            c[key] = clean(value)
-                        else:
-                            c[key] = _redact_structured(value, clean)
-                    new_calls.append(c)
-                elif isinstance(call, str):
-                    new_calls.append(clean(call))
+        item = {}
+        for key, value in msg.items():
+            if value is None or key == "role":
+                item[key] = value
+            elif key == "content":
+                if isinstance(value, str):
+                    item[key] = clean(value)
                 else:
-                    new_calls.append(call)
-            item["tool_calls"] = new_calls
-        elif calls is not None:
-            item["tool_calls"] = _redact_structured(calls, clean)
-        fn = item.get("function_call")
-        if isinstance(fn, dict):
-            f = dict(fn)
-            for key, value in fn.items():
-                if value is None:
-                    continue
-                if key == "arguments":
-                    if isinstance(value, str):
-                        f["arguments"] = clean(value)
-                    else:
-                        f["arguments"] = _redact_structured(value, clean)
-                elif isinstance(value, str):
-                    f[key] = clean(value)
-                else:
-                    f[key] = _redact_structured(value, clean)
-            item["function_call"] = f
-        elif fn is not None:
-            item["function_call"] = _redact_structured(fn, clean)
+                    item[key] = _redact_structured(value, clean)
+            elif key == "tool_calls":
+                item[key] = _redact_tool_calls(value, clean)
+            elif key == "function_call":
+                item[key] = _redact_function_call(value, clean)
+            elif isinstance(value, str):
+                item[key] = clean(value)
+            else:
+                item[key] = _redact_structured(value, clean)
         out.append(item)
     return out
 

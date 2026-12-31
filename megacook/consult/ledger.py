@@ -112,17 +112,41 @@ def validate_row(row: dict) -> dict:
     return clean
 
 
+def _lock(target: Path) -> int:
+    """Exclusive flock on the ledger's directory; leaves no sidecar file behind."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(target.parent, flags)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def append_row(row: dict, path: Path | str | None = None) -> dict:
     clean = validate_row(row)
     target = _path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    lock_fd = _lock(target)
     try:
-        os.write(fd, line.encode("utf-8"))
-        os.fsync(fd)
+        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        _unlock(lock_fd)
     return clean
 
 
@@ -169,13 +193,11 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
                    path: Path | str | None = None) -> dict:
     """Update the ledger row for ``consult_id`` with the verified outcome."""
     target = _path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Serialise read-modify-rewrite: flock the ledger's directory so concurrent
-    # record_outcome calls cannot drop each other's update.  A directory lock leaves
+    # Serialise read-modify-rewrite with append_row: flock the ledger's directory
+    # so concurrent writers cannot drop each other's update.  A directory lock leaves
     # no sidecar file beside the ledger (unlike a .lock file) and survives os.replace.
-    lock_fd = os.open(target.parent, os.O_RDONLY)
+    lock_fd = _lock(target)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         rows = load_rows(target)
         idx = None
         for i in range(len(rows) - 1, -1, -1):
@@ -197,10 +219,7 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
         _rewrite(rows, target)
         return rows[idx]
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        _unlock(lock_fd)
 
 
 def _is_hit(row: dict) -> bool:

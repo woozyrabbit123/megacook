@@ -62,3 +62,40 @@ def test_record_outcome_still_updates_one_row(tmp_path):
     rows = ledger.load_rows(path)
     assert [r["result"] for r in rows] == ["unresolved", "rejected"]
     assert rows[0]["question"] == "question a"
+
+
+def test_append_during_record_outcome_is_not_lost(tmp_path):
+    trials = 20
+    for t in range(trials):
+        path = tmp_path / f"ledger-{t}.jsonl"
+        ledger.append_row(_row("a"), path=path)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def updater():
+            try:
+                barrier.wait(timeout=10)
+                ledger.record_outcome("a", result="rejected", note="note-a", path=path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def appender():
+            try:
+                barrier.wait(timeout=10)
+                ledger.append_row(_row("b"), path=path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=updater)
+        t2 = threading.Thread(target=appender)
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        assert not errors, errors
+
+        rows = {r["id"]: r for r in ledger.load_rows(path)}
+        assert set(rows) == {"a", "b"}, f"trial {t}: appended row was lost"
+        assert rows["a"]["result"] == "rejected"
+        assert rows["a"]["note"] == "note-a"
+        assert rows["b"]["question"] == "question b"

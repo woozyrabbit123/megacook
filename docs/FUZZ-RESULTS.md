@@ -72,13 +72,19 @@ Verified against the pre-fix tree (fixes stashed): `training_data_ok` returned
    - new `strip_invisible_nfkc()` (NFKC + invisible strip, case preserved) is
      scanned in `training_data_ok` alongside the raw text, so case-sensitive
      credential patterns (AKIA…, ghp_…, sk-…) still match after folding.
-   - `redact_patterns()`: if the raw pass changed nothing but the folded text
-     matches a pattern, the string is redacted whole (over-redaction, conservative for that case).
+   - `redact_patterns()`: after the raw pattern pass, the result is folded
+     (NFKC + invisible-character strip) and scanned again whenever any pattern
+     is configured. If the folded text still matches a pattern, the string is
+     redacted whole — including when the raw pass had already substituted some
+     other pattern in the same string (over-redaction, conservative). This is
+     what makes an obfuscated credential in a partly-masked string fail closed.
    Regression tests: `test_zero_width_email_is_still_private`,
    `test_zero_width_word_joiner_email_is_still_private`,
    `test_zero_width_credential_is_still_blocked`,
    `test_zero_width_credential_is_still_masked`,
-   `test_zero_width_digits_do_not_hide_an_ni_number`.
+   `test_zero_width_digits_do_not_hide_an_ni_number`,
+   `test_obfuscated_key_in_a_string_the_raw_pass_partly_masked_is_redacted_whole`,
+   `test_plain_string_is_masked_by_its_own_pattern_only`.
 
 2. **Unknown RFC 2047 charset in a subject crashed the send guard.**
    `reject_header_value("=?bogus-charset?q?abc?=", "subject")` raised
@@ -104,13 +110,21 @@ list of working bypass shapes would be a recipe. They are in the harness
 
 Residuals still open after this PR (follow-up, not fixed here):
 
-- `redact_patterns()`'s whole-string fallback only fires when the raw pass
-  changed nothing. It is a partial mitigation, not a fully fail-closed masker:
-  when the raw pass substitutes some other pattern in the same string, an
-  obfuscated credential in that string can survive unmasked.
 - Hidden/compatibility character handling covers the widened invisible set and an
   NFKC pass scanned in `training_data_ok`, but not every Unicode mechanism that
-  can disrupt a token (tests cover representative codepoints only).
+  can disrupt a token (tests cover representative codepoints only). Unicode
+  format/control characters outside `INVISIBLE_MATCH_CHARS_RE` can still split
+  a token; the fix for that is to widen the strip by Unicode category rather
+  than by an enumerated list.
+
+Closed by this PR (was listed as a residual in the previous run):
+
+- `redact_patterns()`'s whole-string fallback no longer depends on the raw pass
+  changing nothing: the folded re-scan now runs after any raw substitution, so
+  an obfuscated credential in a string the raw pass partly masked is redacted
+  whole. Re-running the same harness command above with the fix applied:
+  `hard_counterexamples=0 known_limit=2638 ... known OBF-key-mask:64`
+  (was `known_limit=2654 ... known OBF-key-mask:80`).
 
 ## Full-suite check
 
@@ -118,6 +132,10 @@ Residuals still open after this PR (follow-up, not fixed here):
 $ .venv/bin/python -m pytest tests -q
 2391 passed, 1 skipped, 10 warnings in 126.41s (0:02:06)
 ```
+
+With this PR's fix and its two new regression tests (`-m pytest -q`, run
+concurrently with four other worktree suites on the same machine):
+`2404 passed, 1 skipped`.
 
 ## Reproduce
 

@@ -187,10 +187,19 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
     root = backup_dir(cfg)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(root, 0o700)
-    snap = root / _stamp(clock)
-    if snap.exists():
-        snap = root / f"{_stamp(clock)}-{int(clock() * 1000) % 1000:03d}"
-    snap.mkdir(mode=0o700)
+    stamp = _stamp(clock)
+    snap = root / stamp
+    try:
+        snap.mkdir(mode=0o700)
+    except FileExistsError:
+        suffix = int(clock() * 1000) % 1000
+        while True:
+            snap = root / f"{stamp}-{suffix:03d}"
+            try:
+                snap.mkdir(mode=0o700)
+                break
+            except FileExistsError:
+                suffix += 1
     os.chmod(snap, 0o700)
     sqlite_backup(live, snap / "megacook.sqlite3")
     marker = state / MARKER

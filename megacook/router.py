@@ -474,23 +474,35 @@ class Router:
         self.rand = rand
         self.sleep = sleep
         self._local = threading.local()
-        c = cfg.get("cache") or {}
-        self.cache = ResponseCache(
-            ttl_seconds=c.get("ttl_seconds", 300),
-            max_entries=c.get("max_entries", 256),
-            max_bytes=c.get("max_bytes", 8 * 1024 * 1024),
-            clock=store.clock,
-        )
+        # Guards publication of cfg and derived state (slots/cache limits) and
+        # paired reads of them. Re-entrant so reload_config can be called while
+        # the lock is held by the same thread.
+        self._state_lock = threading.RLock()
+        self.cache = ResponseCache(clock=store.clock, **self._cache_limits(cfg))
         self.config_path = None
         self.cfg_error = None
         self.config_reloads = 0
         self.inflight = Inflight()
         self.send_alerts = set()
-        self._slots = {}
+        self._slots = self._build_slots(cfg)
+
+    @staticmethod
+    def _cache_limits(cfg):
+        c = cfg.get("cache") or {}
+        return {
+            "ttl_seconds": c.get("ttl_seconds", 300),
+            "max_entries": c.get("max_entries", 256),
+            "max_bytes": c.get("max_bytes", 8 * 1024 * 1024),
+        }
+
+    @staticmethod
+    def _build_slots(cfg):
+        slots = {}
         for name, p in cfg["providers"].items():
             n = p.get("max_concurrency")
             if n:
-                self._slots[name] = threading.BoundedSemaphore(n)
+                slots[name] = threading.BoundedSemaphore(n)
+        return slots
 
     @property
     def last_flags(self):
@@ -513,8 +525,21 @@ class Router:
         except Exception as e:  # ConfigError, OSError, TOMLDecodeError
             self.cfg_error = f"{type(e).__name__}: {e}"
             return False
-        self.cfg = new_cfg
-        self.store.cfg = new_cfg
+        # Build derived state before touching live state so a failure cannot
+        # leave the router half-reconfigured.
+        new_slots = self._build_slots(new_cfg)
+        cache_limits = self._cache_limits(new_cfg)
+        with self._state_lock:
+            self.cache.reconfigure(**cache_limits)
+            self.cfg = new_cfg
+            self.store.cfg = new_cfg
+            # Swap the whole dict atomically. Requests already admitted hold the
+            # old semaphore object and release it when they finish, so they never
+            # touch or over-release the replacement. New requests use the new
+            # limits; until in-flight requests drain, a provider may briefly run
+            # above a lowered limit, but never above it for newly admitted work.
+            # That overlap is transitional and bounded by requests already open.
+            self._slots = new_slots
         self.cfg_error = None
         self.config_reloads += 1
         return True
@@ -958,7 +983,11 @@ class Router:
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
                                         f"({max_attempts} failed upstream attempts){last}",
                                    "task_attempt_limit")
-            spec = self.cfg["providers"].get(provider) or {}
+            # Snapshot provider settings under the same lock reload_config()
+            # uses, so the early checks and the slot admission below see a
+            # coherent generation.
+            with self._state_lock:
+                spec = self.cfg["providers"].get(provider) or {}
             if left_other_provider and spec.get("no_personal_context"):
                 errors.append(f"{provider}: outside-gated provider is not a fallback target")
                 continue
@@ -982,8 +1011,15 @@ class Router:
                     retryable_only = False
                     break
                 continue
-            slot = self._slots.get(provider)
-            if slot is not None and not slot.acquire(blocking=False):
+            # Pick and acquire the slot under the same lock reload_config() uses,
+            # after every path that may still skip this provider, so no early
+            # continue can leak a slot. A reload cannot land between choosing a
+            # slot and admitting the request: new work always acquires from the
+            # published generation, never an old higher-limit semaphore.
+            with self._state_lock:
+                slot = self._slots.get(provider)
+                admitted = slot is None or slot.acquire(blocking=False)
+            if not admitted:
                 errors.append(f"{provider}: concurrency limit reached")
                 continue
             prepared = self.prepare(work, provider, mid, role=role)

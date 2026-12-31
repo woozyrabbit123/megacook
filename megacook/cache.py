@@ -81,10 +81,10 @@ class ResponseCache:
             return
         blob = json.dumps(value, ensure_ascii=False).encode()
         size = len(blob)
-        if size > self.max_bytes:
-            return
         now = self.clock()
         with self._lock:
+            if size > self.max_bytes:
+                return
             old = self._items.pop(key, None)
             if old:
                 self._bytes -= old[1]
@@ -100,6 +100,28 @@ class ResponseCache:
         while self._items and (len(self._items) > self.max_entries or self._bytes > self.max_bytes):
             _, (_, size, _) = self._items.popitem(last=False)
             self._bytes -= size
+
+    def reconfigure(self, ttl_seconds=None, max_entries=None, max_bytes=None):
+        """Apply new limits in place, keeping entries and counters.
+
+        Shrinking evicts immediately so the cache never retains more than the
+        new limits allow. A new TTL applies to entries written afterwards;
+        existing entries keep the expiry they were stored with.
+        """
+        # Validate/convert and read the clock before mutating anything, so a
+        # bad argument or clock error leaves the old limits fully intact.
+        ttl = None if ttl_seconds is None else float(ttl_seconds)
+        entries = None if max_entries is None else int(max_entries)
+        nbytes = None if max_bytes is None else int(max_bytes)
+        now = self.clock()
+        with self._lock:
+            if ttl is not None:
+                self.ttl = ttl
+            if entries is not None:
+                self.max_entries = entries
+            if nbytes is not None:
+                self.max_bytes = nbytes
+            self._evict(now)
 
     def snapshot(self):
         with self._lock:

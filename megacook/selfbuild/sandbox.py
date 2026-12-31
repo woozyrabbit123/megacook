@@ -97,18 +97,23 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         bwrap,
         "--ro-bind", "/", "/",
         "--tmpfs", str(home_path),
-        # The run's own home is not the only home on the host: mask every
-        # users' home directory and root's too, so a credential file in a
-        # sibling home (or /root) is not readable merely because it is not
-        # the current $HOME.
-        "--tmpfs", "/home",
-        "--tmpfs", "/root",
-        # A read-only / does not block connect() to a unix socket.  /run/user
-        # holds the user D-Bus socket; reaching it lets a worker ask
-        # systemd-run --user to start a transient unit *outside* bwrap with the
-        # real $HOME.  /run/dbus is the system bus.  Mask all of /run.
+        # The run's own home is not the only home on the host: mask sibling
+        # users' home directories and root's too, so a credential file in a
+        # different home is not readable merely because it is not $HOME.
+        # Mask children individually: a tmpfs over /home would hide the real
+        # path of the run's own (already masked) home on CI.
         "--tmpfs", "/run",
     ]
+    home_root = Path("/home")
+    if home_root.is_dir():
+        try:
+            for sibling in sorted(home_root.iterdir()):
+                if sibling.is_dir() and sibling != home_path:
+                    argv += ["--tmpfs", str(sibling)]
+        except OSError:
+            pass
+    if Path("/root").exists() and Path("/root") != home_path:
+        argv += ["--tmpfs", "/root"]
     # systemd-resolved puts resolv.conf under /run; keep only its directory
     # visible so the worker can still resolve the model API host.
     try:

@@ -129,18 +129,16 @@ class WebSocket:
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
         if masked:
-            # RFC 6455 §5.1: a client MUST fail the connection if it receives
+            # RFC 6455 §5.1: a client MUST close the connection if it receives
             # a masked frame from the server.
+            self.close()
             raise WebSocketError("server sent a masked frame")
         length = b1 & 0x7F
         if length == 126:
             (length,) = struct.unpack(">H", self._read_exact(2))
         elif length == 127:
             (length,) = struct.unpack(">Q", self._read_exact(8))
-        key = self._read_exact(4) if masked else None
         payload = self._read_exact(length)
-        if key:
-            payload = _mask(payload, key)
         return fin, opcode, payload
 
     def recv_text(self, timeout: float | None = None) -> str:

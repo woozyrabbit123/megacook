@@ -276,6 +276,7 @@ def test_masked_server_frame_is_rejected():
         ws = WebSocket(f"ws://127.0.0.1:{srv.port}/")
         with pytest.raises(WebSocketError, match="masked"):
             ws.recv_text(timeout=5)
+        assert ws.closed is True
         ws.close()
 
 

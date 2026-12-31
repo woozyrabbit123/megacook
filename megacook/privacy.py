@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from .sendguard import kill_switch_active
@@ -63,6 +64,21 @@ CREDENTIAL_PATTERNS = (
     r"client[ _-]?secret|password|passwd|passphrase)\b\s*(?:[:=]|is)\s*"
     r"[\"']?[A-Za-z0-9_!@#$%^&*+=/-]{6,}",
 )
+# Words that show a health or legal phrase is ordinary software text:
+# "health check endpoint", "court date field", "criminal record lookup API".
+# Up to one word may sit between the phrase and the technical noun
+# ("tribunal award dataset"); a personal sentence ("my health has been bad")
+# does not follow this shape and stays local-only.
+TECHNICAL_FOLLOWER = (
+    r"(?!\s*(?:[a-z'-]+\s+){0,1}(?:check|checks|endpoint|endpoints|probe|"
+    r"monitor|status|metric|metrics|api|field|fields|column|columns|schema|"
+    r"object|objects|model|models|class|dataset|datasets|test|tests|example|"
+    r"examples|fixture|mock|parser|validator|variable|statement|flag|lookup|"
+    r"table|query|index|handler|config|json|yaml|csv|calculator|code|script|"
+    r"scripts|repo|commit|commits|branch|patch|patches|diff|diffs|build|"
+    r"builds|request|requests|response|responses|errors?|exceptions?|bugs?|"
+    r"regressions?|tokens?)\b)"
+)
 # Signals that keep a request on security.private_providers even after masking.
 # Health and benefits documents must never reach a public provider, masked or
 # not: masking is lossy, and [REDACTED] does not make a medical record public.
@@ -76,16 +92,23 @@ LOCAL_ONLY_PATTERNS = (
     r"dwp letter|jobseeker'?s? allowance|medical report|medical evidence|"
     r"sick pay|statutory sick pay)\b",
     # Possessive personal health statements ("my health", "her medication",
-    # "his condition") stay local-only; bare "health check" (software) does not.
-    r"(?i)\b(?:my|his|her|their|our|your)\s+(?:[a-z'-]+\s+){0,2}"
-    r"(?:health|medical|mental health|illness|disability|condition|"
-    r"medication|meds|symptoms?|treatment|diagnosis|prescription|"
-    r"hospital|gp|doctor|surgery)\b",
-    # Legal matters: representation, proceedings and records.
+    # "his condition") stay local-only. Only a short list of modifiers may sit
+    # between the possessive and the health word, so software text such as
+    # "my server health check" or "my condition variable is None" stays public.
+    r"(?i)\b(?:my|his|her|their|our|your)\s+"
+    r"(?:(?:own|mental|physical|general|current|overall|recent|daily|new|"
+    r"old|bad|chronic|ongoing)\s+)?"
+    r"(?:health|medical|illness|disability|condition|medication|meds|symptoms?|"
+    r"treatment|diagnosis|prescription|hospital|gp|doctor|surgery)\b"
+    + TECHNICAL_FOLLOWER,
+    # Legal matters: representation, proceedings and records, with the same
+    # technical-follower guard so "court date field" and "criminal record
+    # lookup API" stay public.
     r"(?i)\b(?:solicitor|barrister|tribunal|court\s+(?:date|hearing|order|"
-    r"summons|judg(?:e)?ment|bail)|legal aid|legal advice|small claims|"
+    r"summons|judg(?:e)?\s?ment|bail)|legal aid|legal advice|small claims|"
     r"criminal record|dbs check|police caution|restraining order|"
-    r"custody dispute|child arrangement)\b",
+    r"custody dispute|child arrangement)\b"
+    + TECHNICAL_FOLLOWER,
 )
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
 # A deployed config still lists them under security.private_patterns, so they are
@@ -113,6 +136,69 @@ ISO_TIMESTAMP_RE = re.compile(
     r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
     r"\b"
 )
+# Zero-width and soft-hyphen characters are invisible to a reader but would split
+# a privacy pattern ("my\u200b health", "my\u00ad health"). Strip them before any
+# privacy match, and fold fullwidth/compatibility forms with NFKC.
+INVISIBLE_MATCH_CHARS_RE = re.compile("[\u00ad\u200b-\u200d\ufeff]")
+MATCH_SEPARATOR_RE = re.compile("[\s\-\u2010-\u2015\u2212]+")
+TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
+
+
+def fold_for_match(text):
+    """NFKC + invisible-character strip + casefold, without altering word gaps."""
+    if not isinstance(text, str):
+        text = _outbound_value_text(text)
+    text = unicodedata.normalize("NFKC", text)
+    text = INVISIBLE_MATCH_CHARS_RE.sub("", text)
+    return text.casefold()
+
+
+def normalise_for_match(text):
+    """Canonical text for local-only matching.
+
+    NFKC folds fullwidth forms, invisible characters are removed, casefold
+    handles casing, and runs of whitespace/hyphens/dashes collapse to one
+    space so "my  health", "my - health" and "my health" match alike.
+    Both spellings of judgment/judgement are treated as the same word.
+    """
+    text = fold_for_match(text)
+    text = text.replace("judgement", "judgment")
+    return MATCH_SEPARATOR_RE.sub(" ", text).strip()
+
+
+def _is_text_content_part(part) -> bool:
+    if isinstance(part, str):
+        return True
+    if isinstance(part, dict):
+        return part.get("type") in TEXT_PART_TYPES and isinstance(part.get("text"), str)
+    return False
+
+
+def non_text_content_private(body) -> bool:
+    """True when a chat message carries anything that is not plain text.
+
+    Images, audio, arbitrary dicts/objects and any non-string content item can
+    contain raw bytes or opaque shapes that text masking cannot judge, so they
+    are treated as local-only rather than scanned and assumed public.
+    """
+    if not isinstance(body, dict):
+        return False
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            return True
+        content = msg.get("content")
+        if content is None or isinstance(content, str):
+            continue
+        if isinstance(content, list):
+            if any(not _is_text_content_part(part) for part in content):
+                return True
+            continue
+        # A dict, number or other non-string content object.
+        return True
+    return False
 
 
 def header_map(headers) -> dict:
@@ -274,6 +360,8 @@ def redaction_patterns(custom) -> list[str]:
 
 def content_private(body, cfg) -> bool:
     sec = cfg.get("security") or {}
+    if non_text_content_private(body):
+        return True
     # Every outbound part counts, not just messages and tools: a value in stop,
     # response_format or tool_choice reaches the provider too.
     if isinstance(body, dict):
@@ -281,21 +369,26 @@ def content_private(body, cfg) -> bool:
     else:
         texts = message_texts(body)
     blob = "\n".join(texts)
+    normalised = normalise_for_match(blob)
     lowered = blob.lower()
     try:
         terms = load_denylist(cfg)
     except (FileNotFoundError, OSError):
         return True
     for term in terms:
-        if term.lower() in lowered:
+        folded = normalise_for_match(term)
+        if term.lower() in lowered or (folded and folded in normalised):
             return True
     for marker in sec.get("private_markers") or []:
-        if isinstance(marker, str) and marker and marker.lower() in lowered:
-            return True
+        if isinstance(marker, str) and marker:
+            folded = normalise_for_match(marker)
+            if marker.lower() in lowered or (folded and folded in normalised):
+                return True
     patterns = effective_private_patterns(sec.get("private_patterns"))
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
+    scans = (scan, fold_for_match(scan))
     for pattern in patterns:
-        if re.search(pattern, scan, re.I):
+        if any(re.search(pattern, s, re.I) for s in scans):
             return True
     return False
 
@@ -306,15 +399,21 @@ def local_only_private(body, cfg) -> bool:
     Health and benefits documents must stay local-only even when masking has
     replaced the terms with [REDACTED], and an explicit security.private_markers
     hit counts even when the marker sits inside a masked email or denylist term.
-    Evaluated on the unmasked request, before redaction.
+    Evaluated on the unmasked request, before redaction. Non-string content
+    parts (images, audio, arbitrary objects) are always local-only.
     """
     sec = cfg.get("security") or {}
+    if non_text_content_private(body):
+        return True
     blob = "\n".join(outbound_texts(body))
-    lowered = blob.lower()
+    normalised = normalise_for_match(blob)
     for marker in sec.get("private_markers") or []:
-        if isinstance(marker, str) and marker and marker.lower() in lowered:
-            return True
+        if isinstance(marker, str) and marker:
+            folded_marker = normalise_for_match(marker)
+            if folded_marker and folded_marker in normalised:
+                return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
+    scan = normalise_for_match(scan)
     for pattern in LOCAL_ONLY_PATTERNS:
         if re.search(pattern, scan, re.I):
             return True

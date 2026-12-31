@@ -9,11 +9,15 @@ raises refuses the request instead of throwing a raw server error.
 from __future__ import annotations
 
 import json
+import threading
+import urllib.error
+import urllib.request
 
 import pytest
 
 import megacook.router as router_mod
 from megacook.router import RequestError
+from megacook.server import make_server
 
 GROQ = "groq/openai/gpt-oss-20b"
 
@@ -149,17 +153,32 @@ def test_legal_wording_stays_local_only(cfg, router, upstream):
 
 def test_generic_health_and_benefits_stay_local_only(cfg, router, upstream):
     groq_only(cfg)
-    for text in ("my health has been bad all week", "my benefits claim was refused"):
+    for text in ("my health has been bad all week", "my benefits claim was refused",
+                 "her medication was increased", "my mental health is worse this week",
+                 "my court date is Tuesday"):
         with pytest.raises(RequestError) as e:
             router.complete({"model": GROQ, "messages": [{"role": "user", "content": text}]})
         assert e.value.code == "private_provider_required"
     assert upstream.calls == []
 
 
-def test_software_health_check_is_not_private(cfg, router, upstream):
+@pytest.mark.parametrize("text", [
+    "add a health check endpoint",
+    "why is my server health check failing",
+    "check my system health",
+    "our health endpoint returns 500",
+    "your health probe is timing out",
+    "my condition variable is None",
+    "the court date field in the JSON schema",
+    "the code handles a court order object",
+    "write a small claims calculator example",
+    "explain the criminal record lookup API",
+    "what does the tribunal award dataset contain",
+])
+def test_software_health_and_legal_text_is_not_private(cfg, router, upstream, text):
     groq_only(cfg)
     selected, _ = router.complete({"model": GROQ,
-                                   "messages": [{"role": "user", "content": "add a health check endpoint"}]})
+                                   "messages": [{"role": "user", "content": text}]})
     assert selected.startswith("groq/")
 
 

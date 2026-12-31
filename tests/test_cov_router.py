@@ -334,7 +334,7 @@ def test_private_patterns_filter(router, cfg, upstream):
     # Invalid ("" / 7) and duplicate entries are ignored: ordinary content stays public.
     model, obj = router.complete(dict(BODY))
     assert obj["choices"]
-    assert upstream.calls
+    assert upstream.calls[-1]["provider"] == "openrouter"
 
     # A message matching the custom pattern is private: refused with no allowlisted provider.
     private_body = {"messages": [{"role": "user", "content": "status of project-omega"}]}
@@ -343,7 +343,7 @@ def test_private_patterns_filter(router, cfg, upstream):
     assert err.value.code == "private_provider_required"
 
     # With an allowlisted provider it routes there and the matching text is redacted.
-    cfg["security"]["private_providers"] = ["groq"]
+    router.cfg["security"]["private_providers"] = ["groq"]
     model, obj = router.complete(private_body)
     assert obj["choices"]
     assert model.startswith("groq/")
@@ -375,26 +375,37 @@ def test_refusal_zai_feedback_and_cohere_candidates(router, cfg):
 
 # -- caching / inflight / slots ---------------------------------------------
 
+def _fail_inflight_wait(slot, timeout):
+    raise RuntimeError("inflight exploded")
+
+
 def test_cache_inflight_wait_error(router, cfg, monkeypatch):
     cfg["cache"]["enabled"] = True
     headers = {"x-megacook-agent": "claude"}
     monkeypatch.setattr(router.inflight, "lead", lambda key: (False, "slot"))
-    monkeypatch.setattr(router.inflight, "wait", lambda slot, timeout: (_ for _ in ()).throw(RuntimeError("inflight exploded")))
+    monkeypatch.setattr(router.inflight, "wait", _fail_inflight_wait)
     with pytest.raises(RequestError) as err:
         router.complete(dict(BODY), headers=headers)
     assert err.value.status == 503
     assert "inflight exploded" in str(err.value)
 
 
-def test_cache_finish_error_reported(cfg, store, upstream, env):
+def test_cache_finish_error_not_cached(cfg, store, upstream, env):
     cfg["cache"]["enabled"] = True
     headers = {"x-megacook-agent": "claude"}
     router2 = make_router(cfg, store, upstream.transport, env)
+    body = {"messages": [{"role": "user", "content": "hi"}],
+            "model": "openrouter/" + OPENROUTER}
     upstream.responses["openrouter"] = [{"status": 400, "body": {"error": {"message": "bad request"}}}]
     with pytest.raises(RequestError) as err:
-        router2.complete({"messages": [{"role": "user", "content": "hi"}],
-                          "model": "openrouter/" + OPENROUTER}, headers=headers)
+        router2.complete(body, headers=headers)
     assert "HTTP 400" in str(err.value)
+
+    # finish(error=...) must not cache the failure: a retry reaches upstream again.
+    model, obj = router2.complete(body, headers=headers)
+    assert obj["choices"]
+    assert len(upstream.calls) == 2
+    assert router2.last_flags["cache"] == "miss"
 
 
 def test_hard_disabled_skips_provider(router, store, cfg, upstream, env):
@@ -547,13 +558,13 @@ def test_status_report_unreadable_autoscaler_and_paid(router, store, monkeypatch
     report = router.status_report()
     assert report["paid"] is None
 
-    monkeypatch.setattr(store, "paid_spent_since", lambda day: 0.0, raising=False)
-    monkeypatch.setattr(store, "paid_spent_total", lambda: 0.0, raising=False)
+    monkeypatch.setattr(store, "paid_spent_since", lambda day: 0.1234567, raising=False)
+    monkeypatch.setattr(store, "paid_spent_total", lambda: 1.2345678, raising=False)
     report = router.status_report()
     assert report["workers"]["status"] == "unreadable"
     assert report["paid"]["model"] == "nous/paid-x"
-    assert report["paid"]["spent_today_usd"] == 0
-    assert report["paid"]["spent_lifetime_usd"] == 0
+    assert report["paid"]["spent_today_usd"] == 0.123457
+    assert report["paid"]["spent_lifetime_usd"] == 1.234568
     assert report["free_only"] is True
 
 

@@ -126,14 +126,18 @@ class _ReentrantFileLock:
         return self
 
     def __exit__(self, *exc):
-        self._depth -= 1
-        if self._depth == 0 and self._fh is not None:
-            try:
-                fcntl.flock(self._fh, fcntl.LOCK_UN)
-            finally:
-                self._fh.close()
-                self._fh = None
-        self._rlock.release()
+        try:
+            self._depth -= 1
+            if self._depth == 0 and self._fh is not None:
+                fh, self._fh = self._fh, None
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                finally:
+                    fh.close()
+        finally:
+            # A failed unlock or close must not leave the RLock held: other
+            # threads waiting on this lock would hang forever.
+            self._rlock.release()
         return False
 
 

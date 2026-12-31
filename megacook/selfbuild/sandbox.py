@@ -59,20 +59,78 @@ def resolve_home(home=None) -> Path:
     return Path(home if home is not None else Path.home()).expanduser().resolve()
 
 
-def validate_workdir(workdir, home=None) -> Path:
-    """Resolve ``workdir`` and refuse paths that would expose the host home.
+# System locations that hold machine or application credentials.  Masked when
+# they exist; bwrap cannot mount a tmpfs over a path that does not exist.
+CREDENTIAL_MASKS = ("/etc/megacook", "/var/lib/megacook", "/var/cache/megacook",
+                    "/var/lib/systemd")
+# World-writable scratch directories.  They are masked too, but a worktree is
+# allowed to live under them: the explicit worktree bind wins over the tmpfs.
+SCRATCH_MASKS = ("/tmp", "/var/tmp")
 
-    The workdir is bound read-write *over* the tmpfs that hides ``$HOME``.  A
-    workdir of ``/``, the home directory itself, or any ancestor of home would
-    re-expose the real home directory (or the whole filesystem), so those are
-    rejected after resolving symlinks.
+
+def _under(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def masked_paths(home=None, *, scratch: bool = True) -> list[Path]:
+    """Every host path the sandbox replaces with an empty tmpfs, in argv order.
+
+    One list for ``bwrap_argv``, ``validate_workdir`` and the runner's
+    rebind logic, so a path masked in one place is known to the others.
+    ``scratch=False`` drops /tmp and /var/tmp, which a worktree may live in.
+    """
+    home_path = resolve_home(home)
+    masks = [home_path, Path("/run")]
+    home_root = Path("/home")
+    if home_root.is_dir():
+        try:
+            siblings = sorted(home_root.iterdir())
+        except OSError as exc:
+            # Fail closed: skipping the sibling homes would leave their
+            # credentials readable inside the sandbox.
+            raise SandboxError(
+                f"cannot list {home_root} to mask sibling homes: {exc}") from exc
+        for sibling in siblings:
+            if sibling.is_dir() and sibling.resolve() != home_path:
+                masks.append(sibling)
+    if Path("/root").exists() and Path("/root").resolve() != home_path:
+        masks.append(Path("/root"))
+    if scratch:
+        masks += [Path(m) for m in SCRATCH_MASKS]
+    masks += [Path(m) for m in CREDENTIAL_MASKS if Path(m).exists()]
+    return masks
+
+
+def validate_workdir(workdir, home=None) -> Path:
+    """Resolve ``workdir`` and refuse paths that would undo the sandbox masks.
+
+    The workdir is bound read-write *over* the tmpfs masks.  A workdir of
+    ``/``, the home directory, a sibling home, /root, /run or a credential
+    directory — or any path that contains one of them or sits inside one —
+    would re-expose what the tmpfs hides, so those are rejected after
+    resolving symlinks.  /tmp and /var/tmp are allowed: the worktree bind is
+    meant to win over those two masks.
     """
     home_path = resolve_home(home)
     work = Path(workdir).expanduser().resolve()
-    if work == Path("/") or work == home_path or work in home_path.parents:
+    if work == Path("/"):
         raise SandboxError(
-            f"refusing workdir {str(work)!r}: /, home, or an ancestor of home "
-            "would re-expose the host home directory")
+            f"refusing workdir {str(work)!r}: / would re-expose the whole filesystem")
+    if work == home_path or work in home_path.parents:
+        raise SandboxError(
+            f"refusing workdir {str(work)!r}: the home directory or an ancestor "
+            "of it would re-expose the host home directory")
+    for mask in masked_paths(home_path, scratch=False):
+        mask = mask.resolve()
+        if mask == home_path:
+            # The run's own home is masked, but a worktree inside it is bound
+            # back over the tmpfs by design; only the home itself or an
+            # ancestor of it is refused (just above).
+            continue
+        if _under(work, mask) or _under(mask, work):
+            raise SandboxError(
+                f"refusing workdir {str(work)!r}: it is, contains, or sits inside "
+                f"the masked path {str(mask)!r}")
     return work
 
 
@@ -93,51 +151,26 @@ def bwrap_argv(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap"
         raise SandboxError("empty sandbox command")
     home_path = resolve_home(home)
     work = validate_workdir(workdir, home=home_path)
-    argv = [
-        bwrap,
-        "--ro-bind", "/", "/",
-        "--tmpfs", str(home_path),
-        # The run's own home is not the only home on the host: mask sibling
-        # users' home directories and root's too, so a credential file in a
-        # different home is not readable merely because it is not $HOME.
-        # Mask children individually: a tmpfs over /home would hide the real
-        # path of the run's own (already masked) home on CI.
-        "--tmpfs", "/run",
-    ]
-    home_root = Path("/home")
-    if home_root.is_dir():
-        try:
-            for sibling in sorted(home_root.iterdir()):
-                if sibling.is_dir() and sibling != home_path:
-                    argv += ["--tmpfs", str(sibling)]
-        except OSError:
-            pass
-    if Path("/root").exists() and Path("/root") != home_path:
-        argv += ["--tmpfs", "/root"]
-    # systemd-resolved puts resolv.conf under /run; keep only its directory
-    # visible so the worker can still resolve the model API host.
-    try:
-        resolv = Path("/etc/resolv.conf").resolve()
-        if resolv.is_relative_to("/run") and resolv.exists():
-            resolver_dir = resolv.parent
-            argv += ["--ro-bind", str(resolver_dir), str(resolver_dir)]
-    except OSError:
-        pass
-    argv += [
-        # The private /tmp comes *before* the worktree bind: if the worktree
-        # lives under /tmp (pytest's tmp_path, a dev run), the explicit bind
-        # must win over the blanket tmpfs.
-        "--tmpfs", "/tmp",
-        # Other system locations that hold machine or application credentials.
-        # Explicit worktree and ro_files binds below still win over these.
-        "--tmpfs", "/var/tmp",
-    ]
-    # Mask megacook/system credential locations when present; bwrap cannot
-    # mount a tmpfs over a path that does not exist on the host.
-    for mask in ("/etc/megacook", "/var/lib/megacook", "/var/cache/megacook",
-                 "/var/lib/systemd"):
-        if Path(mask).exists():
-            argv += ["--tmpfs", mask]
+    # One mask list for the whole sandbox: the run's own home, /run (the user
+    # and system D-Bus sockets), sibling users' homes and /root (masked
+    # individually — a tmpfs over /home would hide the real path of the run's
+    # own home on CI), the scratch dirs, and the credential locations.
+    masks = masked_paths(home_path)
+    argv = [bwrap, "--ro-bind", "/", "/"]
+    for mask in masks:
+        argv += ["--tmpfs", str(mask)]
+        if mask == Path("/run"):
+            # systemd-resolved puts resolv.conf under /run; keep only its
+            # directory visible so the worker can still resolve the API host.
+            try:
+                resolv = Path("/etc/resolv.conf").resolve()
+                if resolv.is_relative_to("/run") and resolv.exists():
+                    resolver_dir = resolv.parent
+                    argv += ["--ro-bind", str(resolver_dir), str(resolver_dir)]
+            except OSError:
+                pass
+    # The worktree bind comes *after* the masks, so a worktree under /tmp (a
+    # dev run, pytest's tmp_path) wins over the blanket tmpfs there.
     argv += ["--bind", str(work), str(work)]
     # .git must stay read-only inside the sandbox: the host runner runs git
     # and gh against this worktree afterwards, and a writable .git lets

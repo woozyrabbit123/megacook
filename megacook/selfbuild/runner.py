@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
-from .sandbox import SANDBOX_PATH, bwrap_argv, sandbox_available
+from .sandbox import SANDBOX_PATH, bwrap_argv, masked_paths, sandbox_available
 from .worker import WorkerError
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -260,12 +260,17 @@ def _under(path: Path, parent: Path) -> bool:
 
 
 def _masked_by_sandbox(path: Path, home: Path) -> bool:
-    """True when the sandbox's tmpfs over home (or /tmp) would hide *path*."""
+    """True when one of the sandbox's tmpfs masks would hide *path*.
+
+    Uses the sandbox's own mask list (home, /run, sibling homes, /root, the
+    scratch dirs, the credential dirs) so a tool or venv under a sibling home
+    or /root is re-bound instead of silently vanishing.
+    """
     try:
         resolved = path.resolve()
     except OSError:
         resolved = path
-    for root in (home, Path("/tmp")):
+    for root in masked_paths(home):
         if _under(path, root) or _under(resolved, root):
             return True
     return False

@@ -55,6 +55,7 @@ import fcntl
 import http.server
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -77,6 +78,7 @@ MAX_TEXT_FIELD = 256
 HISTORY_LIMIT = 24
 JOB_STATES = ("pending", "leased", "done", "failed")
 OUTCOMES = ("done", "failed")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class QueueError(RuntimeError):
@@ -104,6 +106,17 @@ def _text(value, field, limit=MAX_TEXT_FIELD, allow_empty=False):
         raise QueueError("bad_request", "%s is longer than %d characters" % (field, limit))
     if not value and not allow_empty:
         raise QueueError("bad_request", "%s must not be empty" % field)
+    return value
+
+
+def _job_id(value):
+    """A job id is one safe path component: no separators or '..' traversal."""
+    value = _text(value, "id", limit=128)
+    if not JOB_ID_RE.match(value) or ".." in value:
+        raise QueueError(
+            "bad_request",
+            "id must be 1-128 chars of letters, digits, '.', '_' or '-' and "
+            "must not contain path separators or '..'")
     return value
 
 
@@ -246,12 +259,16 @@ class QueueStore:
     # ---------------------------------------------------------------- public
     def enqueue(self, prompt, *, job_id=None, kind="prompt", model=None,
                 max_attempts=None, max_tokens=None, meta=None):
+        """Add a job. A caller-supplied ``job_id`` must be one safe path
+        component (1-128 chars: letters, digits, '.', '_', '-'; no path
+        separators and no '..'), because workers use it as a record filename.
+        """
         prompt = _text(prompt, "prompt", limit=MAX_PROMPT_BYTES)
         kind = _text(kind or "prompt", "kind", limit=64)
         if model is not None:
             model = _text(model, "model", limit=128)
         if job_id is not None:
-            job_id = _text(job_id, "id", limit=128)
+            job_id = _job_id(job_id)
         if meta is not None and not isinstance(meta, dict):
             raise QueueError("bad_request", "meta must be an object")
         attempts = int(max_attempts) if max_attempts is not None else self.max_attempts
@@ -770,9 +787,30 @@ class RemoteQueueWorker:
         if not self.out_dir:
             return
         os.makedirs(self.out_dir, exist_ok=True)
-        path = os.path.join(self.out_dir, "%s.json" % record["job_id"])
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, indent=1)
+        out_root = os.path.realpath(self.out_dir)
+        job_id = str(record["job_id"])
+        if not JOB_ID_RE.match(job_id) or ".." in job_id:
+            raise ValueError("refusing to write record with unsafe job id %r" % job_id)
+        path = os.path.join(out_root, "%s.json" % job_id)
+        resolved = os.path.realpath(path)
+        if os.path.dirname(resolved) != out_root:
+            raise ValueError("refusing to write record outside out_dir: %r" % resolved)
+        # Records hold prompt/answer text: write atomically via a 0600 temp file
+        # in out_dir so the final file is 0600 and never world-readable.
+        tmp = os.path.join(out_root, ".%s.json.tmp.%d.%s" % (
+            job_id, os.getpid(), uuid.uuid4().hex[:8]))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(record, handle, indent=1)
+            os.replace(tmp, resolved)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def run_once(self):
         """Claim and run at most one job. Returns a record (claimed=False if none)."""
@@ -1010,7 +1048,8 @@ def build_parser():
     add_conn(submit)
     submit.add_argument("prompt", nargs="?", default="")
     submit.add_argument("--prompt-file")
-    submit.add_argument("--id")
+    submit.add_argument("--id", help="job id (1-128 chars: letters, digits, '.', "
+                                     "'_', '-'; no path separators or '..')")
     submit.add_argument("--kind", default="prompt")
     submit.add_argument("--model")
     submit.add_argument("--max-attempts", type=int)

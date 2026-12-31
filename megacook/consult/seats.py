@@ -318,9 +318,15 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                                     "detail": err}
 
         ready = [e for e in candidates if e["seat"].surface in tabs]
+        if len(ready) < 2:
+            detail = "; ".join(f"{s}: {err}" for s, tab, err in opened if tab is None)
+            raise TransportError(
+                f"fewer than 2 seats ready to send, nothing was sent: "
+                f"{len(ready)} of {len(plan)} seats opened a tab ({detail})")
+
         reserved: list[tuple[dict, object, float]] = []
         if ready:
-            min_allowed = min(2, len(ready))
+            min_allowed = 2
             reservations = limiter.reserve_many(
                 [e["seat"].surface for e in ready], min_allowed=min_allowed)
             for entry in ready:

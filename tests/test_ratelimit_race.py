@@ -155,17 +155,107 @@ def test_run_consult_failed_tab_does_not_consume_quota(tmp_path, monkeypatch):
     monkeypatch.setattr(seats.screens, "save_png",
                         lambda tab, path: str(path))
 
+    with pytest.raises(TransportError, match="fewer than 2 seats ready"):
+        seats.run_consult(
+            question="q",
+            seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+            consult_id="quota-fail", home=tmp_path, driver=Driver(), limiter=lim,
+            ledger_path=tmp_path / "ledger.jsonl")
+
+    assert lim.usage("perplexity", now=1000.0)["hour"] == 0
+    assert lim.usage("grok", now=1000.0)["hour"] == 0
+
+
+def test_run_consult_one_failed_tab_of_three_still_sends_two(tmp_path, monkeypatch):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+        "chatgpt": {"min_gap_seconds": 0, "max_per_hour": 5, "max_per_day": 10},
+    })
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            if surface == "grok":
+                raise TransportError("grok: no tab")
+            return _Tab()
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read",
+                        lambda *a, **k: {"status": "answered", "text": "ok",
+                                         "delivered": True})
+    monkeypatch.setattr(seats.screens, "save_png",
+                        lambda tab, path: str(path))
+
     out = seats.run_consult(
         question="q",
-        seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
-        consult_id="quota-fail", home=tmp_path, driver=Driver(), limiter=lim,
+        seats=[Seat("propose", "perplexity"), Seat("attack", "grok"),
+               Seat("alternatives", "chatgpt")],
+        consult_id="quota-fail-3", home=tmp_path, driver=Driver(), limiter=lim,
         ledger_path=tmp_path / "ledger.jsonl")
 
     by_surface = {r["surface"]: r for r in out["results"]}
     assert by_surface["perplexity"]["status"] == "answered"
+    assert by_surface["chatgpt"]["status"] == "answered"
     assert by_surface["grok"]["status"] == "error"
     assert lim.usage("perplexity", now=1000.0)["hour"] == 1
+    assert lim.usage("chatgpt", now=1000.0)["hour"] == 1
     assert lim.usage("grok", now=1000.0)["hour"] == 0
+
+
+def test_reserve_many_rejects_duplicates_and_bad_minimum(tmp_path):
+    lim = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+    with pytest.raises(ValueError, match="duplicate surfaces"):
+        lim.reserve_many(["chatgpt", "chatgpt"])
+    with pytest.raises(ValueError, match="min_allowed"):
+        lim.reserve_many(["chatgpt", "grok"], min_allowed=0)
+    with pytest.raises(ValueError, match="min_allowed"):
+        lim.reserve_many(["chatgpt", "grok"], min_allowed=3)
+    assert lim.usage("chatgpt", now=1000.0)["total_recorded"] == 0
+
+
+def test_run_consult_external_reservation_between_check_and_reserve(tmp_path, monkeypatch):
+    _write_limits(tmp_path, {
+        "perplexity": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+        "grok": {"min_gap_seconds": 0, "max_per_hour": 1, "max_per_day": 10},
+    })
+    real = RateLimiter(home=tmp_path, clock=lambda: 1000.0)
+
+    class RacingLimiter:
+        def check(self, surface, now=None):
+            result = real.check(surface, now)
+            # Simulate an external sender reserving both seats after check().
+            real.record(surface, now=1000.0)
+            return result
+
+        def reserve_many(self, surfaces, now=None, min_allowed=1):
+            return real.reserve_many(surfaces, now=now, min_allowed=min_allowed)
+
+    delivered = []
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1"}
+
+        def ensure_tab(self, surface):
+            return _Tab()
+
+    monkeypatch.setattr(seats.reader, "deliver_and_read",
+                        lambda *a, **k: delivered.append(a) or {
+                            "status": "answered", "text": "x", "delivered": True})
+
+    with pytest.raises(PolicyRefusal, match="refused by per-chatbot rate limits"):
+        seats.run_consult(
+            question="q",
+            seats=[Seat("propose", "perplexity"), Seat("attack", "grok")],
+            consult_id="external-race", home=tmp_path, driver=Driver(),
+            limiter=RacingLimiter(), ledger_path=tmp_path / "ledger.jsonl")
+
+    assert delivered == []
+    assert real.usage("perplexity", now=1000.0)["hour"] == 1
+    assert real.usage("grok", now=1000.0)["hour"] == 1
 
 
 def test_run_consult_reserve_refusal_skips_send(tmp_path, monkeypatch):

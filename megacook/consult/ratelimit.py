@@ -206,6 +206,10 @@ class RateLimiter:
         """
         now = self.clock() if now is None else float(now)
         resolved = [resolve_surface(s) for s in surfaces]
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(f"duplicate surfaces in reserve_many: {resolved}")
+        if min_allowed < 1 or min_allowed > len(resolved):
+            raise ValueError(f"min_allowed must be between 1 and {len(resolved)}")
         with self._locked():
             lims = {surface: self.limits_for(surface) for surface in resolved}
             usage = self._load_usage()

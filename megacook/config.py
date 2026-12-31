@@ -177,7 +177,10 @@ def check_free(provider: str, model: dict, extra=()) -> None:
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
     if provider == "openrouter":
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
+        # OpenRouter's own auto free router ("Free Models Router", 0/0 pricing,
+        # 200k context) has no ":free" suffix. Exact match only - every other
+        # openrouter id still has to end in ":free".
+        if mid != "openrouter/free" and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free", mid):
             raise ConfigError(f"{provider}/{mid}: refused; only model ids ending in :free are allowed")
     allowed = FREE_IDS.get(provider)
     if allowed is not None and mid not in allowed:

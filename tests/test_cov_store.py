@@ -66,7 +66,8 @@ def test_store_adopts_existing_database_without_marker(tmp_path, cfg):
     state.mkdir()
     db_path = state / "megacook.sqlite3"
     db = sqlite3.connect(db_path)
-    db.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY, note TEXT)")
+    db.execute("INSERT INTO legacy(note) VALUES('keep me')")
     db.commit()
     db.close()
     cfg["server"]["state_dir"] = str(state)
@@ -77,6 +78,9 @@ def test_store_adopts_existing_database_without_marker(tmp_path, cfg):
     assert marker.exists()
     assert (marker.stat().st_mode & 0o777) == 0o600
     assert store.get_state("missing") is None
+    db = sqlite3.connect(db_path)
+    assert db.execute("SELECT note FROM legacy").fetchall() == [("keep me",)]
+    db.close()
 
 
 def test_store_migrates_old_usage_table_columns(tmp_path, cfg):
@@ -88,6 +92,9 @@ def test_store_migrates_old_usage_table_columns(tmp_path, cfg):
         id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, ts REAL NOT NULL,
         success INTEGER NOT NULL, prompt_tokens INTEGER, completion_tokens INTEGER,
         total_tokens INTEGER, reasoning_tokens INTEGER, cached_tokens INTEGER)""")
+    db.execute("""INSERT INTO usage(model, ts, success, prompt_tokens,
+        completion_tokens, total_tokens, reasoning_tokens, cached_tokens)
+        VALUES ('legacy/model', 1.0, 1, 2, 3, 5, 0, 0)""")
     db.commit()
     db.close()
     (state / MARKER).write_text("", encoding="utf-8")
@@ -97,8 +104,10 @@ def test_store_migrates_old_usage_table_columns(tmp_path, cfg):
 
     db = sqlite3.connect(db_path)
     columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+    rows = db.execute("SELECT model, total_tokens, task_id, role FROM usage").fetchall()
     db.close()
     assert {"task_id", "role"} <= columns
+    assert rows == [("legacy/model", 5, None, None)]
 
 
 def test_tx_rolls_back_on_exception(store):

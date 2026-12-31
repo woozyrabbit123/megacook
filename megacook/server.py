@@ -67,6 +67,11 @@ class Server(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
+            try:
+                self.shutdown_request(request)
+            except Exception as e:
+                log.error("failed to close request after thread start error (%s)",
+                          type(e).__name__)
             raise
 
     def process_request_thread(self, request, client_address):

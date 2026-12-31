@@ -105,7 +105,7 @@ def test_http_transport_parses_error_bodies():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            status, hdrs, data = replies[self.path.rsplit("/", 1)[-1].join(["/", ""])]
+            status, hdrs, data = replies[self.path]
             self.send_response(status)
             for k, v in hdrs.items():
                 self.send_header(k, v)
@@ -329,10 +329,28 @@ def test_denylist_error_forces_private_and_redaction(router, monkeypatch):
     assert err.value.code == "private_provider_required"
 
 
-def test_private_patterns_filter(router):
+def test_private_patterns_filter(router, cfg, upstream):
     router.cfg["security"]["private_patterns"] = ["", 7, "project-omega", "project-omega"]
+    # Invalid ("" / 7) and duplicate entries are ignored: ordinary content stays public.
     model, obj = router.complete(dict(BODY))
     assert obj["choices"]
+    assert upstream.calls
+
+    # A message matching the custom pattern is private: refused with no allowlisted provider.
+    private_body = {"messages": [{"role": "user", "content": "status of project-omega"}]}
+    with pytest.raises(RequestError) as err:
+        router.complete(private_body)
+    assert err.value.code == "private_provider_required"
+
+    # With an allowlisted provider it routes there and the matching text is redacted.
+    cfg["security"]["private_providers"] = ["groq"]
+    model, obj = router.complete(private_body)
+    assert obj["choices"]
+    assert model.startswith("groq/")
+    assert upstream.calls[-1]["provider"] == "groq"
+    sent = json.dumps(upstream.calls[-1]["body"]["messages"])
+    assert "project-omega" not in sent
+    assert "[REDACTED]" in sent
 
 
 def test_refusal_zai_feedback_and_cohere_candidates(router, cfg):
@@ -357,7 +375,7 @@ def test_refusal_zai_feedback_and_cohere_candidates(router, cfg):
 
 # -- caching / inflight / slots ---------------------------------------------
 
-def test_cache_inflight_wait_and_finish_errors(router, cfg, upstream, monkeypatch):
+def test_cache_inflight_wait_error(router, cfg, monkeypatch):
     cfg["cache"]["enabled"] = True
     headers = {"x-megacook-agent": "claude"}
     monkeypatch.setattr(router.inflight, "lead", lambda key: (False, "slot"))
@@ -367,8 +385,11 @@ def test_cache_inflight_wait_and_finish_errors(router, cfg, upstream, monkeypatc
     assert err.value.status == 503
     assert "inflight exploded" in str(err.value)
 
-    router2 = make_router(cfg, router.store, upstream.transport, router.env)
-    monkeypatch.undo()
+
+def test_cache_finish_error_reported(cfg, store, upstream, env):
+    cfg["cache"]["enabled"] = True
+    headers = {"x-megacook-agent": "claude"}
+    router2 = make_router(cfg, store, upstream.transport, env)
     upstream.responses["openrouter"] = [{"status": 400, "body": {"error": {"message": "bad request"}}}]
     with pytest.raises(RequestError) as err:
         router2.complete({"messages": [{"role": "user", "content": "hi"}],
@@ -514,17 +535,25 @@ def test_failure_classification(router, store, clock):
     assert until >= clock() + router.cfg["server"]["backoff_max_seconds"] - 1e-6
 
 
-def test_status_report_unreadable_autoscaler_and_paid(router, store):
+def test_status_report_unreadable_autoscaler_and_paid(router, store, monkeypatch):
     store.set_state("autoscaler", "{broken")
-    # Store in this revision has no paid_spent_* methods (router.status_report calls
-    # them directly), so supply them here to exercise the report assembly.
-    store.paid_spent_since = lambda day: 0.0
-    store.paid_spent_total = lambda: 0.0
-    router.paid_model = lambda: ("nous", {"id": "paid-x"})
+    report = router.status_report()
+    assert report["workers"]["status"] == "unreadable"
+    assert report["paid"] is None
+    assert report["free_only"] is True
+
+    # A paid model without the store's spend methods must not break the report.
+    monkeypatch.setattr(router, "paid_model", lambda: ("nous", {"id": "paid-x"}), raising=False)
+    report = router.status_report()
+    assert report["paid"] is None
+
+    monkeypatch.setattr(store, "paid_spent_since", lambda day: 0.0, raising=False)
+    monkeypatch.setattr(store, "paid_spent_total", lambda: 0.0, raising=False)
     report = router.status_report()
     assert report["workers"]["status"] == "unreadable"
     assert report["paid"]["model"] == "nous/paid-x"
     assert report["paid"]["spent_today_usd"] == 0
+    assert report["paid"]["spent_lifetime_usd"] == 0
     assert report["free_only"] is True
 
 

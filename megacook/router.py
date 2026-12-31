@@ -1286,7 +1286,10 @@ class Router:
         }
         pm = self.paid_model() if hasattr(self, "paid_model") else None
         paid = None
-        if pm:
+        # paid_spent_since/paid_spent_total were dropped from Store as dead code;
+        # only report paid spend when both the paid model and store methods exist.
+        if (pm and hasattr(self.store, "paid_spent_since")
+                and hasattr(self.store, "paid_spent_total")):
             pcfg = self.cfg.get("paid") or {}
             day_start, _ = day_window(now, "UTC", "00:00")
             paid = {

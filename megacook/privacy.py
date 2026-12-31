@@ -668,12 +668,13 @@ def redact_patterns(text: str, patterns) -> str:
     for pattern in patterns or []:
         if isinstance(pattern, str) and pattern:
             out = re.sub(pattern, "[REDACTED]", out, flags=re.I)
-    if out == text and patterns:
+    if patterns:
         # Invisible or compatibility characters can split a secret so the raw
-        # scan misses it. If the normalised text matches, drop the whole string
-        # rather than let an obfuscated credential through unmasked.
-        visible = strip_invisible_nfkc(text)
-        if visible != text and any(
+        # scan misses it. If the normalised text matches anything, drop the
+        # whole string rather than let an obfuscated credential through - even
+        # when the raw pass did substitute something else in the same string.
+        visible = strip_invisible_nfkc(out)
+        if visible != out and any(
             isinstance(pattern, str) and pattern and re.search(pattern, visible, flags=re.I)
             for pattern in patterns
         ):

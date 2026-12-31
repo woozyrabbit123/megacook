@@ -15,6 +15,7 @@ import pytest
 from megacook.privacy import (
     content_private,
     redact_messages,
+    redact_patterns,
     redaction_patterns,
     training_data_ok,
 )
@@ -125,3 +126,16 @@ def test_other_invisible_separators_do_not_hide_a_credential():
 def test_fullwidth_credential_is_still_blocked_after_nfkc():
     key = "\uff53\uff4b-ABCDEFGHIJKLMNOPQRSTU"  # fullwidth s k, ASCII dash
     assert training_data_ok(_body(key), CODE, CFG, "public") is False
+
+
+def test_obfuscated_key_in_a_string_the_raw_pass_partly_masked_is_redacted_whole():
+    """A raw substitution elsewhere in the string must not skip the folded check."""
+    key = "sk-" + "A1b2C3d4" + "\u200b" + "E5f6G7h8I9j0"
+    text = "key " + key + " and mail alice@example.com"
+    out = redact_patterns(text, redaction_patterns(None))
+    assert out == "[REDACTED]"
+
+
+def test_plain_string_is_masked_by_its_own_pattern_only():
+    out = redact_patterns("mail alice@example.com now", redaction_patterns(None))
+    assert out == "mail [REDACTED] now"

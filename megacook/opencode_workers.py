@@ -77,7 +77,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .private_fs import atomic_write_text, open_private_lock
+from .private_fs import atomic_write_text
 from .store import Store
 from .worker_checkpoint import (
     CheckpointError, CheckpointStore, VERSION, ZERO_TOKENS, current_owner,
@@ -87,6 +87,69 @@ from .worker_checkpoint import (
 log = logging.getLogger(__name__)
 
 PROVIDER = "opencode"
+
+
+class _ReentrantFileLock:
+    """Exclusive lock on a lock file: reentrant in a thread, flock across processes.
+
+    Queue mutations and the checkpoint transitions that decide claimability
+    (claim, recover, retry handoff, terminal save) all serialise on the queue
+    lock.  Holding the queue lock and then calling a helper that takes it
+    again (e.g. recover() -> _prepend_job()) must not self-deadlock: flock on
+    a second descriptor in the same process would block forever, so the
+    outermost acquisition owns the flock and inner ones just bump a depth.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fh = None
+
+    def __enter__(self):
+        self._rlock.acquire()
+        try:
+            if self._depth == 0:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(self.path, "a+")
+                try:
+                    os.chmod(self.path, 0o600)
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._fh = fh
+            self._depth += 1
+        except BaseException:
+            self._rlock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self._depth -= 1
+        if self._depth == 0 and self._fh is not None:
+            try:
+                fcntl.flock(self._fh, fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+        self._rlock.release()
+        return False
+
+
+_FILE_LOCKS: dict[str, _ReentrantFileLock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_lock(path) -> _ReentrantFileLock:
+    """The process-wide lock for one lock file (shared by every pool/store)."""
+    key = str(Path(path).expanduser().resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = _ReentrantFileLock(Path(key))
+            _FILE_LOCKS[key] = lock
+        return lock
 LOCAL_PREFIX = "opencode/"
 
 # The named free families first (Jarvis Calls 30 Dec: "DeepSeek Flash Free,
@@ -944,20 +1007,34 @@ class WorkerPool:
         """Backward-compatible alias for :func:`atomic_write_private`."""
         atomic_write_private(path, text)
 
+    def _queue_lock(self) -> _ReentrantFileLock:
+        """The queue lock every claim/recover/retry/terminal transition serialises on."""
+        return _file_lock(self.queue_file.with_suffix(self.queue_file.suffix + ".lock"))
+
+    @staticmethod
+    def _is_retry_delivery(job: dict) -> bool:
+        """True for a re-queued retry line (``settle_failure``), not a recovery.
+
+        A retry is a fresh generation: it gets its own full attempt budget and
+        must never inherit the failed attempt's checkpoint (attempts already
+        at ``max_attempts`` would make the retry loop execute zero attempts
+        and settle straight to dead-letter).
+        """
+        if not isinstance(job, dict) or job.get("_resume"):
+            return False
+        retries = job.get("_retries")
+        return isinstance(retries, int) and not isinstance(retries, bool) and retries > 0
+
     @staticmethod
     def _append_jsonl(path: Path, obj: dict) -> None:
         """Append one JSON line under an exclusive flock (shared by queue and dead-letter)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
-        with open_private_lock(lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                with WorkerPool._open_private_append(path) as fh:
-                    fh.write(json.dumps(obj) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        with _file_lock(lock_path):
+            with WorkerPool._open_private_append(path) as fh:
+                fh.write(json.dumps(obj) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
 
     def enqueue(self, job: dict) -> dict:
         """Append one job to the queue file (the pool's only writer)."""
@@ -995,64 +1072,63 @@ class WorkerPool:
         them.
         """
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
         job: dict | None = None
-        with open_private_lock(lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._queue_lock():
             try:
+                lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
+            except FileNotFoundError:
+                return None
+            index = None
+            raw = ""
+            for i, line in enumerate(lines):
+                if not line.strip():
+                    continue
                 try:
-                    lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
-                except FileNotFoundError:
-                    return None
-                index = None
-                raw = ""
-                for i, line in enumerate(lines):
-                    if not line.strip():
-                        continue
-                    try:
-                        candidate = json.loads(line)
-                    except ValueError:
-                        index, raw = i, line
-                        break
-                    if self._due(candidate):
-                        index, raw = i, line
-                        break
-                if index is None:
-                    return None
-                try:
-                    parsed = json.loads(raw)
+                    candidate = json.loads(line)
                 except ValueError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    job = parsed
-                    if parsed.get("id") is not None and not parsed.get("_checkpoint_error"):
-                        try:
-                            before = self.checkpoints.load_or_none(str(parsed["id"]))
-                            self.checkpoints.claim(parsed, self._owner())
-                            if before is not None and before.get("status") == "resumable":
-                                # Recovered job whose queue line predates recovery:
-                                # flag it so run_job continues the recorded session.
-                                job["_resume"] = True
-                        except CheckpointError as e:
-                            # Corrupt/unsupported checkpoint: already quarantined.
-                            # Fail the job loudly in run_job instead of silently
-                            # treating it as fresh and re-running the prompt.
-                            log.error("checkpoint for %s is unreadable; failing job: %s",
-                                      parsed.get("id"), e)
-                            job = {**parsed, "_checkpoint_error": str(e)}
-                        except Exception:  # noqa: BLE001 - never lose a claim to checkpoint I/O
-                            log.warning("could not write claim checkpoint for %s",
-                                        parsed.get("id"), exc_info=True)
-                lines.pop(index)
-                tmp = self.queue_file.with_name(
-                    f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                os.chmod(tmp, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write("".join(lines))
-                os.replace(tmp, self.queue_file)
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                    index, raw = i, line
+                    break
+                if self._due(candidate):
+                    index, raw = i, line
+                    break
+            if index is None:
+                return None
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                job = parsed
+                if parsed.get("id") is not None and not parsed.get("_checkpoint_error"):
+                    try:
+                        before = self.checkpoints.load_or_none(str(parsed["id"]))
+                        # A retry delivery always starts a fresh generation; only
+                        # a recovered (_resume) job carries its old checkpoint.
+                        retry_delivery = self._is_retry_delivery(parsed)
+                        self.checkpoints.claim(parsed, self._owner(), fresh=retry_delivery)
+                        if (before is not None and before.get("status") == "resumable"
+                                and not retry_delivery):
+                            # Recovered job whose queue line predates recovery:
+                            # flag it so run_job continues the recorded session.
+                            job["_resume"] = True
+                    except CheckpointError as e:
+                        # Corrupt/unsupported checkpoint: already quarantined.
+                        # Fail the job loudly in run_job instead of silently
+                        # treating it as fresh and re-running the prompt.
+                        log.error("checkpoint for %s is unreadable; failing job: %s",
+                                  parsed.get("id"), e)
+                        job = {**parsed, "_checkpoint_error": str(e)}
+                    except Exception:  # noqa: BLE001 - never lose a claim to checkpoint I/O
+                        log.warning("could not write claim checkpoint for %s",
+                                    parsed.get("id"), exc_info=True)
+            lines.pop(index)
+            tmp = self.queue_file.with_name(
+                f".{self.queue_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("".join(lines))
+            os.replace(tmp, self.queue_file)
         if job is not None:
             return job
         return {"id": uuid.uuid4().hex[:12], "_invalid": raw[:200]}
@@ -1098,9 +1174,11 @@ class WorkerPool:
         path = self.dead_letter_file
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(path.suffix + ".lock")
-        with open_private_lock(lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
+        # Lock order is always queue lock -> dead-letter lock (settle_failure
+        # parks while holding the queue lock), so requeue takes them the same
+        # way to avoid a cross-process deadlock.
+        with self._queue_lock():
+            with _file_lock(lock_path):
                 if not path.exists():
                     return None
                 entries = _read_dead_letter_entries(path)
@@ -1143,8 +1221,6 @@ class WorkerPool:
                         pass
                     raise
                 return job
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _park(self, job: dict, record: dict, job_id: str, reason: str, retries: int) -> None:
         attempts = []
@@ -1196,7 +1272,11 @@ class WorkerPool:
                 delay = min(self.backoff_max, self.retry_backoff * (2 ** (retry_no - 1)))
             if delay > 0:
                 retry_job["_not_before"] = self._clock() + delay
-            self._append_jsonl(self.queue_file, retry_job)
+            with self._queue_lock():
+                # run_job terminalises the failed attempt's checkpoint before
+                # calling this, under the same queue lock: no claim can see the
+                # retry line while the old checkpoint still says running.
+                self._append_jsonl(self.queue_file, retry_job)
             record["retries"] = retry_no
             record["requeued"] = True
             if delay > 0:
@@ -1288,56 +1368,46 @@ class WorkerPool:
     def _prepend_job(self, job: dict) -> bool:
         """Put one job at the head of the queue (never duplicate a job id)."""
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
-        with open_private_lock(lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._queue_lock():
             try:
+                lines = [line for line in
+                         self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
+                         if line.strip()]
+            except FileNotFoundError:
+                lines = []
+            for line in lines:
                 try:
-                    lines = [line for line in
-                             self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
-                             if line.strip()]
-                except FileNotFoundError:
-                    lines = []
-                for line in lines:
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict) and str(obj.get("id")) == str(job.get("id")):
-                        return False
-                lines.insert(0, json.dumps(job) + "\n")
-                self._atomic_write_private(self.queue_file, "".join(lines))
-                return True
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and str(obj.get("id")) == str(job.get("id")):
+                    return False
+            lines.insert(0, json.dumps(job) + "\n")
+            self._atomic_write_private(self.queue_file, "".join(lines))
+            return True
 
     def _replace_queued_job(self, job_id: str, replacement: dict) -> bool:
         """Replace an already-queued job line (same id) with ``replacement``."""
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.queue_file.with_suffix(self.queue_file.suffix + ".lock")
-        with open_private_lock(lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._queue_lock():
             try:
+                lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
+            except FileNotFoundError:
+                return False
+            found = False
+            for i, line in enumerate(lines):
                 try:
-                    lines = self.queue_file.read_text(encoding="utf-8").splitlines(keepends=True)
-                except FileNotFoundError:
-                    return False
-                found = False
-                for i, line in enumerate(lines):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict) and str(obj.get("id")) == str(job_id):
-                        lines[i] = json.dumps(replacement) + "\n"
-                        found = True
-                        break
-                if not found:
-                    return False
-                self._atomic_write_private(self.queue_file, "".join(lines))
-                return True
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and str(obj.get("id")) == str(job_id):
+                    lines[i] = json.dumps(replacement) + "\n"
+                    found = True
+                    break
+            if not found:
+                return False
+            self._atomic_write_private(self.queue_file, "".join(lines))
+            return True
 
     def recover(self) -> list[dict]:
         """Re-queue jobs left mid-run by a pool process that is no longer alive.
@@ -1349,40 +1419,47 @@ class WorkerPool:
         claim continues the same opencode session from the checkpoint instead
         of starting the task again.  Idempotent: only ``claimed``/``running``
         checkpoints are acted on and a job already queued is never duplicated.
+
+        The checkpoint is re-read under the queue lock before anything is
+        written: a claim landing after the directory snapshot has already
+        written its own checkpoint and popped the queue line, and acting on
+        the stale snapshot would re-prepend the spec and overwrite the live
+        claim's checkpoint (``status=resumable``, ``owner=dead``) so a third
+        pool claims and runs the same job alongside it.
         """
         recovered: list[dict] = []
         try:
             checkpoints = self.checkpoints.all_checkpoints()
         except OSError:  # pragma: no cover - defensive
             return recovered
-        queued = self._queued_job_ids()
-        for cp in checkpoints:
-            if cp.get("status") == "corrupt":
-                job_id = str(cp.get("job_id") or "")
+        for snapshot in checkpoints:
+            if snapshot.get("status") == "corrupt":
+                job_id = str(snapshot.get("job_id") or "")
                 if not job_id:
                     continue
-                error = (f"checkpoint corrupt/unsupported ({cp.get('error')}); "
+                error = (f"checkpoint corrupt/unsupported ({snapshot.get('error')}); "
                          "quarantined and refusing to re-run the prompt")
-                spec = self.checkpoints.load_job(job_id)
-                if not spec or not isinstance(spec.get("job"), dict):
-                    log.error("corrupt checkpoint for %s has no job spec; cannot fail it loudly",
-                              job_id)
-                    continue
-                job = dict(spec["job"])
-                job["id"] = job_id
-                job["_checkpoint_error"] = error
-                if job_id in queued:
-                    self._replace_queued_job(job_id, job)
-                else:
-                    self._prepend_job(job)
-                recovered.append(cp)
+                with self._queue_lock():
+                    spec = self.checkpoints.load_job(job_id)
+                    if not spec or not isinstance(spec.get("job"), dict):
+                        log.error("corrupt checkpoint for %s has no job spec; cannot fail it loudly",
+                                  job_id)
+                        continue
+                    job = dict(spec["job"])
+                    job["id"] = job_id
+                    job["_checkpoint_error"] = error
+                    if job_id in self._queued_job_ids():
+                        self._replace_queued_job(job_id, job)
+                    else:
+                        self._prepend_job(job)
+                recovered.append(snapshot)
                 continue
-            if cp.get("status") not in ("claimed", "running"):
+            if snapshot.get("status") not in ("claimed", "running"):
                 continue
-            job_id = str(cp.get("job_id") or "")
+            job_id = str(snapshot.get("job_id") or "")
             if not job_id:
                 continue
-            owner = cp.get("owner")
+            owner = snapshot.get("owner")
             if job_id in self._inflight and isinstance(owner, dict) \
                     and owner.get("instance") == self.instance_id:
                 continue  # this pool is running it right now
@@ -1390,39 +1467,85 @@ class WorkerPool:
                 continue  # another live pool process owns it
             # The pool that owned this job is gone; if its worker child is
             # somehow still running (non-sandbox mode), stop it before another
-            # worker resumes the same job in the same workdir.
-            if kill_recorded_process(cp.get("child_pid"), cp.get("child_start")):
+            # worker resumes the same job in the same workdir.  Done before
+            # taking the queue lock: waiting for the reaper must not block claims.
+            if kill_recorded_process(snapshot.get("child_pid"), snapshot.get("child_start")):
                 log.warning("killed orphaned worker child %s of job %s",
-                            cp.get("child_pid"), job_id)
+                            snapshot.get("child_pid"), job_id)
                 try:
                     deadline = time.monotonic() + 5.0
                     while time.monotonic() < deadline and same_process_alive(
-                            cp.get("child_pid"), cp.get("child_start")):
+                            snapshot.get("child_pid"), snapshot.get("child_start")):
                         time.sleep(0.05)
                 except Exception:  # noqa: BLE001 - best effort wait for the reaper
                     pass
-            if job_id in queued:
+            with self._queue_lock():
+                # Re-read the checkpoint under the queue lock: the snapshot
+                # above is only a cheap pre-filter.  A claim that landed in
+                # between is live and must not be clobbered.
+                try:
+                    cp = self.checkpoints.load_or_none(job_id)
+                except CheckpointError as e:
+                    log.error("checkpoint for %s became unreadable during recovery: %s",
+                              job_id, e)
+                    continue
+                if cp is None or cp.get("status") not in ("claimed", "running"):
+                    continue  # claimed, recovered or terminal since the snapshot
+                owner = cp.get("owner")
+                if job_id in self._inflight and isinstance(owner, dict) \
+                        and owner.get("instance") == self.instance_id:
+                    continue
+                if owner_alive(owner):
+                    continue  # a live pool claimed it after the snapshot
+                if job_id in self._queued_job_ids():
+                    recovered.append(self.checkpoints.save(
+                        {**cp, "status": "resumable", "heartbeat_at": time.time()}))
+                    continue
+                spec = self.checkpoints.load_job(job_id)
+                if not spec or not isinstance(spec.get("job"), dict):
+                    log.warning("checkpoint for %s has no job spec; cannot resume it", job_id)
+                    self.checkpoints.save({**cp, "status": "failed", "owner": None,
+                                           "error": "checkpoint job spec missing"})
+                    continue
+                job = dict(spec["job"])
+                job["id"] = job_id
+                job["_resume"] = True
+                self._prepend_job(job)
                 recovered.append(self.checkpoints.save(
                     {**cp, "status": "resumable", "heartbeat_at": time.time()}))
-                continue
-            spec = self.checkpoints.load_job(job_id)
-            if not spec or not isinstance(spec.get("job"), dict):
-                log.warning("checkpoint for %s has no job spec; cannot resume it", job_id)
-                self.checkpoints.save({**cp, "status": "failed", "owner": None,
-                                       "error": "checkpoint job spec missing"})
-                continue
-            job = dict(spec["job"])
-            job["id"] = job_id
-            job["_resume"] = True
-            self._prepend_job(job)
-            recovered.append(self.checkpoints.save(
-                {**cp, "status": "resumable", "heartbeat_at": time.time()}))
         if recovered:
             log.info("opencode pool recovered %d checkpointed job(s): %s",
                      len(recovered), ", ".join(str(c.get("job_id")) for c in recovered))
         return recovered
 
-    def _fail_checkpoint(self, job_id: str, error: str | None) -> None:
+    def _finalize_checkpoint_for_run(self, cp: dict, run_id: str, status: str) -> bool:
+        """Compare-and-set this run's terminal checkpoint (done/failed).
+
+        Writes only when the checkpoint on disk still carries ``run_id``: a
+        failed attempt hands its retry to the queue before this runs, and a
+        pool that claimed the retry may already own the checkpoint (fresh
+        generation, new run_id/owner).  A blind save from the stale snapshot
+        would mark the live retry ``failed``/``owner=None``; if that worker
+        then crashed, recover() would skip the terminal checkpoint and the job
+        would be stranded with an empty queue.
+        """
+        job_id = str(cp.get("job_id") or "")
+        if not job_id:
+            return False
+        with self._queue_lock():
+            try:
+                current = self.checkpoints.load_or_none(job_id)
+            except CheckpointError:
+                return False
+            if current is None or current.get("run_id") != run_id:
+                return False
+            self.checkpoints.save({**cp, "status": status, "owner": None,
+                                   "child_pid": None, "child_start": None,
+                                   "heartbeat_at": time.time()})
+            return True
+
+    def _fail_checkpoint(self, job_id: str, error: str | None, *,
+                         run_id: str | None = None) -> None:
         try:
             try:
                 cp = self.checkpoints.load_or_none(job_id)
@@ -1430,6 +1553,8 @@ class WorkerPool:
                 log.error("checkpoint for %s is unreadable while failing job: %s",
                           job_id, e)
                 cp = None
+            if run_id is not None and cp is not None and cp.get("run_id") != run_id:
+                return  # a retry claimant owns the checkpoint now
             if cp is not None and cp.get("status") not in ("done", "failed"):
                 self.checkpoints.save({**cp, "status": "failed", "error": error,
                                        "owner": None, "child_pid": None, "child_start": None})
@@ -1680,11 +1805,17 @@ class WorkerPool:
             }
         self.checkpoints.save_job(job_id, {k: v for k, v in job.items() if k != "_resume"},
                                   prompt=prompt)
-        cp = {**cp, "status": "running", "owner": self._owner(), "resume_count": resume_count,
+        # This run's identity: every terminal checkpoint write is a compare-and-
+        # swap on it, so a run that handed its retry to the queue can never
+        # overwrite the checkpoint of the pool that claimed the retry.
+        run_id = uuid.uuid4().hex
+        cp = {**cp, "status": "running", "owner": self._owner(), "run_id": run_id,
+              "resume_count": resume_count,
               "attempts": prior_attempts, "resumed": bool(resume_session),
               "heartbeat_at": time.time(), "error": None, "child_pid": None,
               "child_start": None}
-        self.checkpoints.save(cp)
+        with self._queue_lock():
+            self.checkpoints.save(cp)
 
         attempts: list[dict] = prior_attempts
         answer: str | None = None
@@ -1814,7 +1945,7 @@ class WorkerPool:
                 cp = {**cp, "attempts": list(attempts)}
                 self.checkpoints.save(cp)
         except BaseException as e:
-            self._fail_checkpoint(job_id, f"worker crashed: {e}")
+            self._fail_checkpoint(job_id, f"worker crashed: {e}", run_id=run_id)
             raise
         finally:
             with self._lock:
@@ -1849,16 +1980,30 @@ class WorkerPool:
             cp = {**cp, "answer": answer, "record": record, "status": "running"}
         else:
             cp = {**cp, "error": last_error, "status": "running", "record": record}
-        self.checkpoints.save(cp)
+        with self._queue_lock():
+            self.checkpoints.save(cp)
+        finalized = False
         try:
             if not success and settle:
-                self._settle_and_finish(job, record, tokens)
+                # Terminalise the failed attempt and hand the retry to the queue
+                # inside one queue-lock critical section.  claim_job() takes the
+                # same lock, so a pool claiming the retry always sees a terminal
+                # checkpoint and starts a fresh generation (attempts=0) instead
+                # of inheriting attempts == max_attempts and dead-lettering the
+                # retry without executing a single attempt.
+                with self._queue_lock():
+                    self._finalize_checkpoint_for_run(cp, run_id, "failed")
+                    finalized = True
+                    self._settle_and_finish(job, record, tokens)
             else:
                 self._finish(record, tokens)
+                self._finalize_checkpoint_for_run(cp, run_id, "done" if success else "failed")
+                finalized = True
         finally:
-            self.checkpoints.save({**cp, "status": "done" if success else "failed",
-                                   "owner": None, "child_pid": None, "child_start": None,
-                                   "heartbeat_at": time.time()})
+            if not finalized:
+                # Only write the terminal checkpoint if it still belongs to this
+                # run: after a retry handoff another pool may already own it.
+                self._finalize_checkpoint_for_run(cp, run_id, "done" if success else "failed")
         return record
 
     def _finish(self, record: dict, tokens: dict) -> None:

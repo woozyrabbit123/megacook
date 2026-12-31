@@ -343,14 +343,15 @@ class CheckpointStore:
             return None
         return data if isinstance(data, dict) else None
 
-    def claim(self, job: dict, owner: dict, *, now: float | None = None) -> dict:
+    def claim(self, job: dict, owner: dict, *, now: float | None = None,
+              fresh: bool = False) -> dict:
         """Record a claimed job before it leaves the queue.
 
         Called under the queue lock, *before* the queue line is rewritten, so
         a crash between claim and start still leaves a durable job spec.  An
         existing active/resumable checkpoint (a ``_resume`` delivery) keeps its
-        session and attempt history; a terminal or missing one starts a fresh
-        generation.
+        session and attempt history; a terminal, missing or ``fresh`` one (a
+        retry delivery: a new generation) starts a fresh attempt budget.
         """
         job_id = str(job.get("id"))
         now = time.time() if now is None else now
@@ -362,7 +363,7 @@ class CheckpointStore:
                 log.error("quarantined unreadable checkpoint for %s -> %s: %s",
                           job_id, dest, e)
                 raise CheckpointError(f"{e} (quarantined to {dest})") from e
-            if cp is None or cp.get("status") in TERMINAL_STATUSES:
+            if fresh or cp is None or cp.get("status") in TERMINAL_STATUSES:
                 cp = {
                     "version": VERSION, "job_id": job_id, "status": "claimed",
                     "prompt_sha256": None, "model": None, "workdir": None,

@@ -70,6 +70,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -941,21 +942,27 @@ class WorkerPool:
 
         Queue lines carry prompts, so the temp file must never be created with
         the process umask (0644 under the usual umask 022) and an existing
-        0600 queue must not be downgraded by the rename.
+        0600 queue must not be downgraded by the rename.  ``mkstemp`` creates a
+        fresh unpredictable name with ``O_CREAT|O_EXCL`` (no symlink or
+        pre-existing-file reuse) and 0600 from the start.
         """
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
         try:
-            os.fchmod(fd, 0o600)  # tighten a pre-existing temp file too
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fd = -1
                 fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)
         except BaseException:
             if fd >= 0:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
-                tmp.unlink()
+                os.unlink(tmp)
             except OSError:
                 pass
             raise

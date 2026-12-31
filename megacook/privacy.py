@@ -233,15 +233,22 @@ def _space_hiding(text: str) -> str:
     return "".join(out) if changed else text
 
 
-def fold_for_match(text, *, as_space: bool = False):
-    """NFKC + invisible-character strip + casefold, without altering word gaps."""
+def fold_for_match(text, *, as_space: bool = False, mark_camel: bool = False):
+    r"""NFKC + invisible-character strip + casefold, without altering word gaps.
+
+    ``mark_camel`` marks a lower->upper boundary with a sentinel no \s* can
+    cross, so a phrase pattern does not match across a camelCase identifier
+    ("universalCredit" is code, not "universal credit").  It is opt-in: token
+    patterns (keys, bearer tokens) must see the unbroken text.
+    """
     if not isinstance(text, str):
         text = _outbound_value_text(text)
     if as_space:
         text = _space_hiding(text)
     text = unicodedata.normalize("NFKC", text)
     text = _strip_invisible(text, as_space=as_space)
-    text = CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, text)
+    if mark_camel:
+        text = CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, text)
     return text.casefold()
 
 
@@ -255,7 +262,7 @@ def strip_invisible_nfkc(text, *, as_space: bool = False):
     return _strip_invisible(text, as_space=as_space)
 
 
-def normalise_for_match(text, *, as_space: bool = False):
+def normalise_for_match(text, *, as_space: bool = False, mark_camel: bool = False):
     """Canonical text for local-only matching.
 
     NFKC folds fullwidth forms, invisible characters are removed, casefold
@@ -263,7 +270,7 @@ def normalise_for_match(text, *, as_space: bool = False):
     space so "my  health", "my - health" and "my health" match alike.
     Both spellings of judgment/judgement are treated as the same word.
     """
-    text = fold_for_match(text, as_space=as_space)
+    text = fold_for_match(text, as_space=as_space, mark_camel=mark_camel)
     text = text.replace("judgement", "judgment")
     return MATCH_SEPARATOR_RE.sub(" ", text).strip()
 
@@ -273,20 +280,22 @@ def _term_in_variants(folded: str, variants) -> bool:
 
     A multi-word phrase split with two hiding characters ("fit<U+2800>no<U+0300>te")
     only appears in the compact reading, so its own folded form is compacted too.
-    Single-word terms are never compacted: they would match across word joins.
+    A single-word term is never matched against the compact reading: with every
+    space gone it would match across word joins ("Sam" inside "It's a mess").
     """
     if not folded:
         return False
-    if any(folded in variant for variant in variants):
+    joined, separated, compact = variants
+    if folded in joined or (separated and folded in separated):
         return True
     if " " in folded:
-        compact = folded.replace(" ", "")
-        if compact and any(compact in variant for variant in variants):
+        flat = folded.replace(" ", "")
+        if flat and compact and flat in compact:
             return True
     return False
 
 
-def _normalised_variants(text: str) -> tuple[str, ...]:
+def _normalised_variants(text: str, *, mark_camel: bool = True) -> tuple[str, str, str]:
     """normalise_for_match with hiding characters read as joiners AND separators.
 
     Removing them joins a token split inside a word ("medi<U+2800>cation",
@@ -297,16 +306,14 @@ def _normalised_variants(text: str) -> tuple[str, ...]:
     the phrase patterns allow their inter-word gaps to be absent.  ASCII text
     has no hiding characters and needs only the joined reading.
     """
-    joined = normalise_for_match(text)
+    joined = normalise_for_match(text, mark_camel=mark_camel)
     if isinstance(text, str) and text.isascii():
-        return (joined,)
-    variants = [joined]
-    separated = normalise_for_match(text, as_space=True)
+        return (joined, "", "")
+    separated = normalise_for_match(text, as_space=True, mark_camel=mark_camel)
     compact = re.sub(r"\s+", "", joined)
-    for variant in (separated, compact):
-        if variant and variant not in variants:
-            variants.append(variant)
-    return tuple(variants)
+    return (joined,
+            separated if separated != joined else "",
+            compact if compact != joined else "")
 
 
 def _is_text_content_part(part) -> bool:
@@ -546,8 +553,16 @@ def content_private(body, cfg) -> bool:
         compact = re.sub(r"\s+", "", fold_for_match(scan))
         if compact not in scans:
             scans.append(compact)
+    # A phrase pattern with \s* must not match across a camelCase identifier
+    # ("universalCredit"); token patterns (email, NI, postcode) must see the
+    # unbroken text, so each pattern gets the readings it can trust.
+    camel_scans = [fold_for_match(scan, mark_camel=True),
+                   normalise_for_match(scan, as_space=True, mark_camel=True)]
+    if not scan.isascii():
+        camel_scans.append(re.sub(r"\s+", "", camel_scans[0]))
     for pattern in patterns:
-        if any(re.search(pattern, s, re.I) for s in scans):
+        readings = camel_scans if "\\s*" in pattern else scans
+        if any(re.search(pattern, reading, re.I) for reading in readings):
             return True
     return False
 
@@ -573,6 +588,8 @@ def local_only_private(body, cfg) -> bool:
                 return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
     for normalised in _normalised_variants(scan):
+        if not normalised:
+            continue
         for pattern in LOCAL_ONLY_PATTERNS:
             if re.search(pattern, normalised, re.I):
                 return True
@@ -759,8 +776,16 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
         compact = re.sub(r"\s+", "", visible)
         if compact not in readings:
             readings.append(compact)
+    # A phrase pattern with \s* must not match across a camelCase identifier
+    # ("universalCredit"); token patterns (keys, bearer) must see the unbroken
+    # text, so each pattern gets the readings it can trust.
+    camel_readings = [CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, visible),
+                      CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, spaced).casefold()]
+    if not scan.isascii():
+        camel_readings.append(re.sub(r"\s+", "", camel_readings[0].casefold()))
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if any(re.search(pattern, reading) for reading in readings):
+        cand = camel_readings if "\\s*" in pattern else readings
+        if any(re.search(pattern, reading) for reading in cand):
             return False
     return True
 

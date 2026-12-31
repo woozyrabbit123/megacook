@@ -337,3 +337,26 @@ def test_possessive_phrase_scan_is_linear_on_a_long_token():
     start = time.monotonic()
     assert local_only_private(_body(text), CFG) is False
     assert time.monotonic() - start < 2.0
+
+
+# --- #214 review round 2 (Sentinel 18:29Z) ----------------------------------
+def test_camel_case_benefit_identifier_is_not_a_benefit_phrase():
+    """The raw scan must not match universalCredit through \\s*."""
+    text = "patientRecord = load(); universalCredit = None"
+    assert local_only_private(_body(text), CFG) is False
+    assert content_private(_body(text), CFG) is False
+    assert training_data_ok(_body(text), CODE, CFG, "public") is True
+    # the spaced phrase is still private
+    assert content_private(_body("universal credit"), CFG) is True
+
+
+def test_single_word_marker_does_not_match_across_word_joins():
+    """A private marker must not match the compact reading of unrelated text."""
+    cfg = {"security": {"private_markers": ["Sam"]}}
+    for text in ("It\u2019s a mess", "It's a mess"):
+        assert local_only_private(_body(text), cfg) is False, text
+        assert content_private(_body(text), cfg) is False, text
+        assert training_data_ok(_body(text), CODE, cfg, "public") is True, text
+    # the marker itself still matches, including with a hidden split
+    assert local_only_private(_body("Sam is here"), cfg) is True
+    assert local_only_private(_body("s\u2800am"), cfg) is True

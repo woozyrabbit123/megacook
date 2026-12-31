@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +28,7 @@ from megacook.opencode_workers import (
     read_dead_letter,
     resolve_models,
     run_worker,
+    sandbox_argv,
 )
 
 DISCOVERED = ["deepseek-v4.1-flash-free", "big-pickle", "flint-v1.1-free"]
@@ -535,3 +539,349 @@ def test_adapter_current_workers_edge_cases(tmp_path):
     assert adapter.current_workers() == 0
     adapter.set_workers(-2)
     assert json.loads((state / "opencode_workers.desired").read_text())["desired"] == 0
+
+
+def test_kill_group_falls_back_to_proc_kill(monkeypatch):
+    calls = []
+
+    class Proc:
+        pid = 424242
+
+        def kill(self):
+            calls.append("kill")
+
+    def no_such_group(pid, sig):
+        raise ProcessLookupError("gone")
+
+    monkeypatch.setattr(ow.os, "killpg", no_such_group)
+    ow._kill_group(Proc())
+    assert calls == ["kill"]
+
+
+def test_sandbox_argv_missing_binary_is_worker_error(tmp_path, monkeypatch):
+    from megacook.selfbuild import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_available", lambda bwrap="bwrap": True)
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(OpenCodeWorkerError, match="worker binary not found"):
+        sandbox_argv(str(tmp_path / "no-such-opencode"),
+                     [str(tmp_path / "no-such-opencode"), "run", "hi"],
+                     work, home=tmp_path / "home")
+
+
+def test_event_journal_rotation_failure_and_close_error(tmp_path, monkeypatch):
+    path = tmp_path / "events.log"
+    journal = _EventJournal(path, max_bytes=20)
+    journal.write("A" * 30 + "\n")
+
+    def busy_replace(src, dst):
+        raise OSError("busy")
+
+    monkeypatch.setattr(ow.os, "replace", busy_replace)
+    journal.write("BBBBB\n")
+    journal.close()
+    assert not (tmp_path / "events.log.1").exists()
+    text = path.read_text(encoding="utf-8")
+    assert "A" * 30 in text and "BBBBB" in text
+
+    journal2 = _EventJournal(tmp_path / "events2.log")
+    real_fh = journal2._fh
+
+    class BadClose:
+        def close(self):
+            raise OSError("close failed")
+
+    journal2._fh = BadClose()
+    journal2.close()
+    assert journal2._fh is None
+    real_fh.close()
+
+
+def test_run_worker_pump_read_error_is_handled(tmp_path, monkeypatch):
+    closed = []
+
+    class BrokenStream:
+        def readline(self):
+            raise OSError("stream closed")
+
+        def close(self):
+            closed.append(True)
+
+    class FakeProc:
+        pid = 12345
+
+        def __init__(self):
+            self.stdout = BrokenStream()
+            self.stderr = BrokenStream()
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    fake_subprocess = SimpleNamespace(
+        PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+        TimeoutExpired=subprocess.TimeoutExpired,
+        Popen=lambda *args, **kwargs: FakeProc(),
+    )
+    monkeypatch.setattr(ow, "subprocess", fake_subprocess)
+    result = run_worker("opencode/big-pickle", "hi", tmp_path / "work", sandbox=False)
+    assert result.success is False
+    assert result.rc == 0
+    assert result.error == "empty answer"
+    assert len(closed) == 2
+
+
+def test_run_worker_child_exits_cleanly_during_quota_grace(tmp_path):
+    body = (
+        "printf '%s\\n' '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"DONE_OK\"}}'\n"
+        "echo 'Free usage limit reached' >&2\n"
+        "sleep 0.15\n"
+        "exit 0\n"
+    )
+    binary = fake_bin(tmp_path, body)
+    result = run_worker("opencode/big-pickle", "hi", tmp_path / "work",
+                        opencode_bin=binary, sandbox=False, timeout=5)
+    assert result.success is True
+    assert result.text == "DONE_OK"
+    assert result.rate_limited is False
+
+
+def test_claim_job_checkpoint_failure_still_claims(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-cp", "prompt": "hello"})
+
+    def disk_error(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(pool.checkpoints, "claim", disk_error)
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-cp" and claimed["prompt"] == "hello"
+    assert WorkerPool._queued_ids(pool.queue_file) == set()
+
+
+def test_open_private_append_chmod_failure_closes_fd(tmp_path, monkeypatch):
+    path = tmp_path / "private.jsonl"
+    closed = []
+    real_close = os.close
+
+    def record_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    def deny_chmod(*args, **kwargs):
+        raise OSError("chmod denied")
+
+    monkeypatch.setattr(ow.os, "close", record_close)
+    monkeypatch.setattr(ow.os, "chmod", deny_chmod)
+    with pytest.raises(OSError, match="chmod denied"):
+        WorkerPool._open_private_append(path)
+    assert len(closed) == 1
+    assert path.exists()
+
+
+def test_queued_ids_handles_unreadable_and_bad_lines(tmp_path):
+    path = tmp_path / "queue.jsonl"
+    assert WorkerPool._queued_ids(path) == set()
+    directory = tmp_path / "queue-dir"
+    directory.mkdir()
+    assert WorkerPool._queued_ids(directory) == set()
+    path.write_text("\n{bad json\n" + json.dumps({"id": "good"}) + "\n"
+                    + json.dumps({"id": 7}) + "\n", encoding="utf-8")
+    assert WorkerPool._queued_ids(path) == {"good"}
+
+
+def write_dead_letter(pool, job_id="j1"):
+    pool.dead_letter_file.parent.mkdir(parents=True, exist_ok=True)
+    pool.dead_letter_file.write_text(
+        json.dumps({"job_id": job_id, "job": {"id": job_id, "prompt": "p"}, "retries": 1})
+        + "\n", encoding="utf-8")
+
+
+def tmp_litter(pool):
+    return list(pool.dead_letter_file.parent.glob(".*.tmp"))
+
+
+def test_requeue_dead_letter_closes_fd_and_preserves_entry_on_io_error(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    write_dead_letter(pool, "j1")
+    real_chmod = os.chmod
+
+    def chmod_tmp_fails(path, mode):
+        if str(path).endswith(".tmp"):
+            raise OSError("tmp chmod failed")
+        return real_chmod(path, mode)
+
+    monkeypatch.setattr(ow.os, "chmod", chmod_tmp_fails)
+    with pytest.raises(OSError, match="tmp chmod failed"):
+        pool.requeue_dead_letter("j1")
+    assert tmp_litter(pool) == []
+    entries = [json.loads(line) for line in pool.dead_letter_file.read_text().splitlines()]
+    assert [e["job_id"] for e in entries] == ["j1"]
+    assert WorkerPool._queued_ids(pool.queue_file) == set()
+
+
+def test_requeue_dead_letter_swallows_unlink_error(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    write_dead_letter(pool, "j1")
+    real_chmod = os.chmod
+    real_unlink = Path.unlink
+
+    def chmod_tmp_fails(path, mode):
+        if str(path).endswith(".tmp"):
+            raise OSError("tmp chmod failed")
+        return real_chmod(path, mode)
+
+    def unlink_tmp_fails(self):
+        if str(self).endswith(".tmp"):
+            raise OSError("unlink denied")
+        return real_unlink(self)
+
+    monkeypatch.setattr(ow.os, "chmod", chmod_tmp_fails)
+    monkeypatch.setattr(Path, "unlink", unlink_tmp_fails)
+    with pytest.raises(OSError, match="tmp chmod failed"):
+        pool.requeue_dead_letter("j1")
+    assert len(tmp_litter(pool)) == 1
+
+
+def test_prepend_and_replace_queue_edges(tmp_path, cfg):
+    pool = make_pool(cfg)
+    pool.queue_file.write_text("{bad json\n" + json.dumps({"id": "other", "prompt": "p"}) + "\n",
+                               encoding="utf-8")
+    assert pool._prepend_job({"id": "new", "prompt": "p"}) is True
+    lines = pool.queue_file.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[0])["id"] == "new"
+    assert lines[1] == "{bad json" and json.loads(lines[2])["id"] == "other"
+    assert pool._prepend_job({"id": "new", "prompt": "p"}) is False
+    assert len(pool.queue_file.read_text(encoding="utf-8").splitlines()) == 3
+
+    pool.queue_file.unlink()
+    assert pool._replace_queued_job("new", {"id": "new", "prompt": "x"}) is False
+
+    pool.queue_file.write_text("{bad json\n"
+                               + json.dumps({"id": "new", "prompt": "old"}) + "\n",
+                               encoding="utf-8")
+    assert pool._replace_queued_job("new", {"id": "new", "prompt": "new"}) is True
+    replaced = pool.queue_file.read_text(encoding="utf-8").splitlines()
+    assert replaced[0] == "{bad json"
+    assert json.loads(replaced[1])["prompt"] == "new"
+    assert pool._replace_queued_job("absent", {"id": "absent"}) is False
+
+
+def test_recover_skips_checkpoints_without_id_or_job_spec(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    cps = [
+        {"status": "corrupt", "job_id": ""},
+        {"status": "corrupt", "job_id": "no-spec"},
+        {"status": "claimed", "job_id": ""},
+    ]
+    monkeypatch.setattr(pool.checkpoints, "all_checkpoints", lambda: list(cps))
+    monkeypatch.setattr(pool.checkpoints, "load_job", lambda job_id: None)
+    assert pool.recover() == []
+    assert WorkerPool._queued_ids(pool.queue_file) == set()
+
+
+def test_recover_ignores_checkpoint_inflight_by_this_pool(tmp_path, cfg):
+    pool = make_pool(cfg)
+    job_id = "live-job"
+    pool.checkpoints.save({
+        "version": 1, "job_id": job_id, "status": "running", "created_at": 1.0,
+        "owner": {"pid": os.getpid(), "instance": pool.instance_id},
+    })
+    pool._inflight[job_id] = {"started": 0.0}
+    assert pool.recover() == []
+    assert WorkerPool._queued_ids(pool.queue_file) == set()
+    cp = pool.checkpoints.load_or_none(job_id)
+    assert cp["status"] == "running"
+
+
+def test_recover_marks_already_queued_orphan_resumable(tmp_path, cfg):
+    pool = make_pool(cfg)
+    job_id = "orphan-job"
+    pool.checkpoints.save_job(job_id, {"id": job_id, "prompt": "p"})
+    pool.checkpoints.save({
+        "version": 1, "job_id": job_id, "status": "running", "created_at": 1.0,
+        "owner": {"pid": 999999, "instance": "dead-pool"},
+        "child_pid": None, "child_start": None,
+    })
+    pool._append_jsonl(pool.queue_file, {"id": job_id, "prompt": "p"})
+    recovered = pool.recover()
+    assert len(recovered) == 1
+    assert recovered[0]["job_id"] == job_id and recovered[0]["status"] == "resumable"
+    assert pool.checkpoints.load_or_none(job_id)["status"] == "resumable"
+    assert len(pool.queue_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_recover_swallows_reaper_wait_error_and_requeues(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    job_id = "killed-child"
+    pool.checkpoints.save_job(job_id, {"id": job_id, "prompt": "p"})
+    pool.checkpoints.save({
+        "version": 1, "job_id": job_id, "status": "running", "created_at": 1.0,
+        "owner": {"pid": 999999, "instance": "dead-pool"},
+        "child_pid": 123456, "child_start": 1,
+    })
+    monkeypatch.setattr(ow, "kill_recorded_process", lambda pid, start: True)
+    monkeypatch.setattr(ow, "same_process_alive", lambda pid, start: True)
+
+    def failing_sleep(seconds):
+        raise RuntimeError("sleep failed")
+
+    fake_time = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=failing_sleep)
+    monkeypatch.setattr(ow, "time", fake_time)
+    recovered = pool.recover()
+    assert len(recovered) == 1
+    queued = [json.loads(line) for line in pool.queue_file.read_text(encoding="utf-8").splitlines()]
+    assert queued[0]["id"] == job_id and queued[0].get("_resume") is True
+
+
+def test_fail_checkpoint_swallows_io_error_and_recorded_detects(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    job_id = "io-job"
+    pool.checkpoints.save({"version": 1, "job_id": job_id, "status": "running",
+                           "created_at": 1.0})
+
+    def broken_load(jid):
+        raise RuntimeError("io error")
+
+    monkeypatch.setattr(pool.checkpoints, "load_or_none", broken_load)
+    pool._fail_checkpoint(job_id, "boom")
+    assert pool.checkpoints.load(job_id)["status"] == "running"
+
+    pool.jobs_file.parent.mkdir(parents=True, exist_ok=True)
+    pool.jobs_file.write_text("{bad json\n" + json.dumps({"job_id": "j1", "success": True}) + "\n",
+                              encoding="utf-8")
+    assert pool._recorded("j1") is True
+    assert pool._recorded("other") is False
+
+
+def test_fail_unresumable_swallows_checkpoint_save_error(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+
+    def broken_save(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(pool.checkpoints, "save", broken_save)
+    job = {"id": "u1", "prompt": "p"}
+    base = {"job_id": "u1", "model": "opencode/big-pickle", "success": False,
+            "started": pool._clock()}
+    record = pool._fail_unresumable(job, base, "missing session", None)
+    assert record["success"] is False
+    assert record["error"] == "missing session"
+    assert record["recovered_from_checkpoint"] is True
+    assert record["resume_count"] == 0
+
+
+def test_run_once_records_worker_crash(tmp_path, cfg, monkeypatch):
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "crash-job", "prompt": "p"})
+
+    def explode(job):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(pool, "_run_claimed", explode)
+    summary = pool.run_once(max_jobs=1, desired=1)
+    assert summary["ran"] == 1
+    assert summary["succeeded"] == 0

@@ -170,12 +170,21 @@ class JobStore:
         return job
 
     def all(self) -> list[dict]:
+        """Every readable job, oldest first; skips corrupt JSON and non-job files.
+
+        A job is a dict with a string ``id`` and a ``stage`` in ``STAGES``
+        (the same shape ``load`` requires), so stray lists/scalars or partial
+        dicts in ``jobs/`` cannot crash the sort or leak into listings.
+        """
         jobs = []
         for path in sorted(self.jobs_dir.glob("*.json")):
             try:
-                jobs.append(json.loads(path.read_text(encoding="utf-8")))
+                data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            if (isinstance(data, dict) and isinstance(data.get("id"), str)
+                    and data["id"] and data.get("stage") in STAGES):
+                jobs.append(data)
         jobs.sort(key=lambda j: (j.get("created_at") or "", j.get("id") or ""))
         return jobs
 

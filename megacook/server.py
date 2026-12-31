@@ -404,6 +404,17 @@ def make_server(router, port=None):
             try:
                 self.guard()
                 path = urlsplit(self.path).path
+                # Only chat completions is routed, plus the task-outcome and
+                # worker-node endpoints. Anything else (embeddings, rerank,
+                # audio, images, ...) has no handler and is refused outright
+                # here, before the body is read — never forwarded to a
+                # provider under public trust.
+                node_heartbeat = path.startswith("/v1/nodes/") and path.endswith("/heartbeat")
+                if path not in ("/v1/chat/completions", "/v1/megacook/task",
+                                "/v1/nodes/register") and not node_heartbeat:
+                    raise RequestError(404, "not found", "not_found")
+                if router.cfg_error and path == "/v1/chat/completions":
+                    raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                 if self.headers.get("Transfer-Encoding"):
                     raise RequestError(400, "transfer encoding is not supported")
                 ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -435,11 +446,9 @@ def make_server(router, port=None):
 
                 # Only chat completions is routed. Non-chat endpoints (embeddings,
                 # rerank, audio, images, ...) have no handler and are refused
-                # outright here — never forwarded to a provider under public trust.
+                # outright above — never forwarded to a provider under public trust.
                 if path != "/v1/chat/completions":
                     raise RequestError(404, "not found", "not_found")
-                if router.cfg_error:
-                    raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
                 selected, result = router.complete(
                     body,
                     headers=self.headers,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import json
 import logging
@@ -172,7 +174,7 @@ class Store:
                 recent_latency_sum REAL NOT NULL DEFAULT 0,
                 rl_streak INTEGER NOT NULL DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS nodes (
-                node_id TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL,
+                node_id TEXT PRIMARY KEY, name TEXT NOT NULL, token_digest TEXT NOT NULL,
                 addr TEXT, capabilities TEXT NOT NULL, registered_at REAL NOT NULL,
                 last_seen REAL NOT NULL)""")
         if not initialised:
@@ -809,6 +811,11 @@ class Store:
     # -- worker-node registry (additive scaling; registry only, no remote dispatch) --
 
     @staticmethod
+    def _token_digest(token):
+        """Node tokens are bearer credentials: only their SHA-256 is stored."""
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _node_row(row):
         caps = row["capabilities"]
         try:
@@ -829,13 +836,14 @@ class Store:
     def register_node(self, node_id, name, token, addr, capabilities):
         now = self.clock()
         caps = json.dumps(capabilities or {}, ensure_ascii=False, sort_keys=True)
+        digest = self._token_digest(token)
         with self.tx() as db:
-            db.execute("""INSERT INTO nodes(node_id,name,token,addr,capabilities,registered_at,last_seen)
+            db.execute("""INSERT INTO nodes(node_id,name,token_digest,addr,capabilities,registered_at,last_seen)
                 VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(node_id) DO UPDATE SET
-                    name=excluded.name, token=excluded.token, addr=excluded.addr,
+                    name=excluded.name, token_digest=excluded.token_digest, addr=excluded.addr,
                     capabilities=excluded.capabilities, last_seen=excluded.last_seen""",
-                       (node_id, name, token, addr, caps, now, now))
+                       (node_id, name, digest, addr, caps, now, now))
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         return self._node_row(row)
 
@@ -845,7 +853,7 @@ class Store:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
             if row is None:
                 return None, "unknown"
-            if row["token"] != token:
+            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
                 return None, "forbidden"
             db.execute("UPDATE nodes SET last_seen=? WHERE node_id=?", (now, node_id))
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
@@ -869,7 +877,7 @@ class Store:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
             if row is None:
                 return "unknown"
-            if row["token"] != token:
+            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
                 return "forbidden"
             db.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
         return "ok"

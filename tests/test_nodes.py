@@ -198,3 +198,23 @@ def test_node_join_heartbeat_loop_records_heartbeats(monkeypatch, capsys):
     # register + 2 heartbeats (sleep, heartbeat, sleep, heartbeat, sleep->interrupt)
     assert len([c for c in calls if c[1].endswith("/heartbeat")]) == 2
     assert sleeps == [5.0, 5.0, 5.0]
+
+
+def test_node_token_is_stored_only_as_a_digest(cfg, router, store, local_server):
+    """Node tokens are bearer credentials: the raw token appears once, in the
+    register response, and is never written to the database in plaintext."""
+    cfg["nodes"]["join_token"] = "secret-join"
+    status, body = call(local_server, "/v1/nodes/register", {"name": "n1", "capabilities": {}},
+                        headers={"Authorization": "Bearer secret-join"})
+    assert status == 200
+    token = body["node"]["token"]
+    assert token and len(token) >= 16
+    raw = store.path.read_bytes()
+    assert token.encode() not in raw
+    assert store._token_digest(token).encode() in raw  # only the sha256 digest is stored
+    listed = store.list_nodes()
+    assert listed and "token" not in listed[0] and "token_digest" not in listed[0]
+    # the returned token still authenticates the heartbeat
+    status, _ = call(local_server, f"/v1/nodes/{body['node']['node_id']}/heartbeat",
+                     {"node_token": token}, headers={"Authorization": "Bearer secret-join"})
+    assert status == 200

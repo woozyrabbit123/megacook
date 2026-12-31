@@ -127,7 +127,9 @@ execute commands on nodes and does **not** dispatch jobs to remote nodes.
   `Authorization: Bearer <token>`). If `join_token` is empty, registration is
   disabled (`403 nodes_disabled`).
 - The join response returns a per-node `node_token`; heartbeat and leave require
-  both the join token and that node token. Tokens are not logged.
+  both the join token and that node token. Only a SHA-256 digest of the node
+  token is stored (compared in constant time); the raw token is shown once, in
+  the join response, and is never logged.
 - A node is considered stale when its last heartbeat is older than
   `nodes.stale_after_seconds` (default 90s). Stale nodes remain listed but are
   reported as stale; they do not brick status/routing.

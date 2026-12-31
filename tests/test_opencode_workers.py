@@ -323,7 +323,9 @@ def make_pool(cfg, store=None, runner=None, clock=time.time, sleep=None):
 
 
 def test_pool_drains_queue_concurrently_and_records_usage(cfg, store):
-    runner = FakeRunner(tokens=30, sleep=0.05)
+    # 3 workers must be in flight at once: rendezvous in the runner instead of
+    # relying on sleep(0.05) beating thread startup (it lost on 2-vCPU CI, peak 2).
+    runner = FakeRunner(tokens=30, gate=threading.Barrier(3))
     pool = make_pool(cfg, store, runner)
     for i in range(6):
         pool.enqueue({"id": f"job-{i}", "prompt": f"prompt {i}"})

@@ -222,11 +222,17 @@ def _additions_report(provider_rows: list, gpu: dict) -> list:
             now = f"connected: {len(devs)} GPU(s): {name}" + (f" ({mem} MiB)" if mem else "")
         else:
             now = "connected: NVIDIA driver present (nvidia-smi not found; device details unavailable)"
-        unlock = f"unlocks local model sized to VRAM ({local['note']})"
+        if local["recommended"]:
+            unlock = f"unlocks local model sized to VRAM ({local['note']})"
+            gpu_status = "ok"
+        else:
+            unlock = f"connected but unlocks no local model tier ({local['note']})"
+            gpu_status = "warn"
     else:
         now = "none (cloud free tiers only)"
         unlock = "walk-up: a GPU unlocks local models sized to VRAM"
-    gpu_item = {"name": "gpu", "status": "ok" if gpu.get("available") else "info",
+        gpu_status = "info"
+    gpu_item = {"name": "gpu", "status": gpu_status,
                 "connected_now": now, "unlocks": unlock}
 
     # Free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet; never print values)
@@ -257,7 +263,6 @@ def _additions_report(provider_rows: list, gpu: dict) -> list:
                  "unlocks": "another machine -> worker node (not yet wired)"}
 
     # Local CPU/RAM / worker plan from existing resource detection
-    resource_note = "local CPU/RAM -> current worker plan from resource detection"
     try:
         from .resources import detect as detect_resources, plan as resource_plan
         facts = detect_resources()
@@ -297,7 +302,8 @@ def _local_model_for_gpu(gpu: dict) -> dict:
     if not gpu.get("available") or vram is None:
         if gpu.get("available"):
             return {"recommended": False, "tier": None, "max_params_b": None,
-                    "vram_mb": None, "note": "NVIDIA GPU detected but VRAM unknown; local model sized to VRAM"}
+                    "vram_mb": None,
+                    "note": "NVIDIA GPU detected but VRAM unknown: cannot size a local model tier"}
         return {"recommended": False, "tier": None, "max_params_b": None,
                 "vram_mb": None,
                 "note": "no GPU detected: walk-up: a GPU unlocks local models sized to VRAM"}
@@ -331,7 +337,7 @@ def _default_template_zero_cost() -> dict:
         "paid_enabled": paid_enabled,
         "non_allowlisted_enabled": non_allowlisted,
         "providers_configured": len(providers),
-        "detail": ("default template loads with zero provider keys and no paid provider enabled"
+        "detail": ("default template loads with zero provider keys required and no paid provider enabled"
                    if not paid_enabled and not non_allowlisted
                    else "default template is not £0-valid"),
     }
@@ -343,13 +349,18 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
     enabled_not_allowed = [r["name"] for r in provider_rows
                            if r["enabled"] and not r["allowed"] and not r["paid_blocked"]]
     local = _local_model_for_gpu(gpu)
-    local_available = bool(gpu.get("available"))
-    # A local model is only a £0 lane when a GPU is actually present.
+    local_available = bool(local["recommended"])
+    # A local model is only a £0 lane when a GPU is present AND fits a local tier.
     free_lane = bool(routable_free) or local_available
     requires_paid = bool(paid_enabled) or bool(enabled_not_allowed)
 
     if requires_paid:
-        reason = "paid provider enabled (refused): " + ", ".join(paid_enabled or enabled_not_allowed)
+        parts = []
+        if paid_enabled:
+            parts.append("paid provider enabled (refused): " + ", ".join(paid_enabled))
+        if enabled_not_allowed:
+            parts.append("non-allowlisted provider enabled (refused): " + ", ".join(enabled_not_allowed))
+        reason = "; ".join(parts)
         verdict = "FAIL"
         status = "fail"
     elif free_lane:
@@ -363,7 +374,10 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
         verdict = "READY"
         status = "ok"
     else:
-        reason = "no free key yet — megacook starts and queues"
+        if gpu.get("available"):
+            reason = f"GPU present but fits no local model tier ({local['note']}); no free key yet - megacook starts and queues"
+        else:
+            reason = "no free key yet — megacook starts and queues"
         verdict = "WARN"
         status = "warn"
 

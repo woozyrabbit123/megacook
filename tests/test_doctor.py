@@ -505,6 +505,68 @@ def test_zero_cost_ready_with_local_gpu_only(tmp_path):
     assert "local GPU" in z["reason"]
 
 
+def test_zero_cost_warn_on_gpu_below_local_tier(tmp_path):
+    # A GPU that fits no local tier is NOT a £0 lane: 2048 MiB -> WARN, never READY.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": "nvidia-smi",
+                           "devices": [{"name": "Small GPU", "memory": "2048", "driver": "999.1"}]})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["status"] == "warn"
+    assert z["ready"] is False
+    assert z["local_model_available"] is False
+    assert z["requires_paid"] is False
+    assert "no local model tier" in z["reason"]
+    row = _rows(report, "zero_cost.mode")[0]
+    assert row["status"] == "warn"
+    gpu = next(a for a in report["additions"] if a["name"] == "gpu")
+    assert gpu["status"] == "warn"
+    assert "no local model tier" in gpu["unlocks"]
+    assert "unlocks local model sized to VRAM" not in gpu["unlocks"]
+
+
+def test_zero_cost_warn_on_driver_only_gpu_unknown_vram(tmp_path):
+    # Driver present but no devices / VRAM unknown -> no local tier -> WARN, never READY.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": None, "devices": []})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["ready"] is False
+    assert z["local_model_available"] is False
+    assert "no local model tier" in z["reason"]
+    gpu = next(a for a in report["additions"] if a["name"] == "gpu")
+    assert "unlocks local model sized to VRAM" not in gpu["unlocks"]
+    assert "no local model tier" in gpu["unlocks"]
+
+
+def test_zero_cost_small_gpu_with_free_key_still_ready_via_key(tmp_path):
+    # A sub-tier GPU does not block READY when a free key lane exists.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "gsk-test-value-1234"},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": "nvidia-smi",
+                           "devices": [{"name": "Small GPU", "memory": "2048", "driver": "999.1"}]})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: READY"
+    assert z["local_model_available"] is False
+    assert "groq" in z["reason"]
+    assert "local GPU also available" not in z["reason"]
+
+
+def test_zero_cost_non_allowlisted_provider_reason_not_mislabeled_paid(tmp_path):
+    text = _template_text() + "\n[providers.mystery]\nenabled = true\n"
+    path = _write_config(tmp_path, text)
+    report = doctor.run_doctor(config_file=str(path), env={},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: FAIL"
+    assert z["paid_providers_enabled"] == []
+    assert "non-allowlisted provider enabled (refused): mystery" in z["reason"]
+    assert "paid provider enabled" not in z["reason"]
+
+
 def test_additions_block_content(tmp_path):
     report = doctor.run_doctor(
         config_file=str(DEFAULT_TEMPLATE),

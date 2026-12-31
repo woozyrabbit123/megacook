@@ -1158,14 +1158,30 @@ class WorkerPool:
         """
         try:
             if before is not None:
-                self.checkpoints.save(before, touch=False)
+                # The restore must be as durable as the claim it undoes: a
+                # resumable checkpoint is not terminal, so save()'s default
+                # would skip fsync and a power cut could keep the claimed copy.
+                self.checkpoints.save(before, touch=False, durable=True)
             else:
+                path = self.checkpoints.checkpoint_path(job_id)
                 try:
-                    self.checkpoints.checkpoint_path(job_id).unlink()
+                    path.unlink()
                 except FileNotFoundError:
                     pass
-        except OSError:
+                else:
+                    # Unlink is a directory change too; without the dir fsync a
+                    # power cut could bring the fresh claim checkpoint back.
+                    self._fsync_dir(path.parent)
+        except Exception:  # noqa: BLE001 - a failed rollback must not mask the queue error
             log.warning("could not roll back claim checkpoint for %s", job_id, exc_info=True)
+
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     # -- dead-letter -------------------------------------------------------
 

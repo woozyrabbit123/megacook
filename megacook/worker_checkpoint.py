@@ -206,9 +206,10 @@ def _atomic_write(path: Path, text: str, *, durable: bool = False) -> None:
     """Write ``text`` so readers see either the old or the new file, never half.
 
     Flush + ``os.replace`` is enough to survive a killed process (the page
-    cache outlives it); ``durable=True`` adds fsync for terminal checkpoints
-    and anything that must survive a power cut.  Event-level rewrites skip
-    fsync so checkpointing never slows the worker itself down.
+    cache outlives it); ``durable=True`` adds fsync for terminal checkpoints,
+    the claim checkpoint and the job spec — anything that must survive a power
+    cut.  Event-level rewrites skip fsync so checkpointing never slows the
+    worker itself down.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -324,8 +325,13 @@ class CheckpointStore:
                           json.dumps(record, indent=1, sort_keys=True), durable=bool(durable))
         return record
 
-    def save_job(self, job_id: str, job: dict, prompt: str | None = None) -> dict:
-        """Store the immutable job spec (and resolved prompt) for a crash resume."""
+    def save_job(self, job_id: str, job: dict, prompt: str | None = None,
+                 *, durable: bool = True) -> dict:
+        """Store the immutable job spec (and resolved prompt) for a crash resume.
+
+        Durable by default: the spec is what ``recover()`` re-queues after a
+        crash, so it has to be on disk before the claim it belongs to.
+        """
         existing = self.load_job(job_id) or {}
         payload = {
             "job_id": job_id,
@@ -333,7 +339,8 @@ class CheckpointStore:
             "prompt": prompt if prompt is not None else existing.get("prompt"),
         }
         with self._lock:
-            _atomic_write(self.job_path(job_id), json.dumps(payload, indent=1))
+            _atomic_write(self.job_path(job_id), json.dumps(payload, indent=1),
+                          durable=durable)
         return payload
 
     def load_job(self, job_id: str) -> dict | None:
@@ -347,8 +354,10 @@ class CheckpointStore:
               fresh: bool = False) -> dict:
         """Record a claimed job before it leaves the queue.
 
-        Called under the queue lock, *before* the queue line is rewritten, so
-        a crash between claim and start still leaves a durable job spec.  An
+        Called under the queue lock, *before* the queue line is rewritten, and
+        written durably: the dequeue that follows is fsynced too, so a
+        non-durable claim would let a power cut after the dequeue leave neither
+        a queue line nor a checkpoint on disk (the job would vanish).  An
         existing active/resumable checkpoint (a ``_resume`` delivery) keeps its
         session and attempt history; a terminal, missing or ``fresh`` one (a
         retry delivery: a new generation) starts a fresh attempt budget.
@@ -382,7 +391,7 @@ class CheckpointStore:
                     cp["status"] = "claimed"
             cp["updated_at"] = now
             _atomic_write(self.checkpoint_path(job_id),
-                          json.dumps(cp, indent=1, sort_keys=True))
+                          json.dumps(cp, indent=1, sort_keys=True), durable=True)
             return cp
 
     def _job_id_from_spec(self, checkpoint_path: Path) -> str | None:

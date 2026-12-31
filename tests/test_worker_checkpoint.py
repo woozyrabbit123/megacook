@@ -994,3 +994,149 @@ def test_failed_queue_rewrite_removes_fresh_claim_checkpoint(tmp_path, monkeypat
     assert pool.checkpoints.load_or_none("j-fresh") is None
     claimed = pool.claim_job()
     assert claimed["id"] == "j-fresh"
+
+
+def _spy_fsync_replace(events):
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def spy_fsync(fd):
+        events.append(("fsync", _fsync_kind(fd)))
+        return real_fsync(fd)
+
+    def spy_replace(src, dst):
+        events.append(("replace", str(dst)))
+        return real_replace(src, dst)
+
+    return spy_fsync, spy_replace
+
+
+def test_claim_checkpoint_is_durable_before_queue_rewrite(tmp_path, monkeypatch):
+    """A power cut after the durable dequeue must still find the claim on disk."""
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-durable", "prompt": "hello"})
+
+    events: list[tuple[str, str]] = []
+    spy_fsync, spy_replace = _spy_fsync_replace(events)
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+    claimed = pool.claim_job()
+    assert claimed["id"] == "j-durable"
+
+    spec = str(pool.checkpoints.job_path("j-durable"))
+    ckpt = str(pool.checkpoints.checkpoint_path("j-durable"))
+    queue = str(pool.queue_file)
+    si = [i for i, e in enumerate(events) if e == ("replace", spec)]
+    ci = [i for i, e in enumerate(events) if e == ("replace", ckpt)]
+    qi = [i for i, e in enumerate(events) if e == ("replace", queue)]
+    assert len(si) == 1 and len(ci) == 1 and len(qi) == 1, events
+    assert si[0] < ci[0] < qi[0]
+    # job spec: file fsynced before its replace
+    assert ("fsync", "file") in events[:si[0]]
+    # claim checkpoint: file fsynced before replace, parent dir fsynced after,
+    # all before the queue line is durably removed
+    assert ("fsync", "file") in events[si[0] + 1:ci[0]]
+    assert ("fsync", "dir") in events[ci[0] + 1:qi[0]]
+    # the dequeue itself stays durable
+    assert ("fsync", "file") in events[ci[0] + 1:qi[0]]
+    assert ("fsync", "dir") in events[qi[0] + 1:]
+
+
+def test_failed_queue_rewrite_durably_restores_resumable_checkpoint(tmp_path, monkeypatch):
+    """The rollback of a non-terminal checkpoint must be fsynced like the claim."""
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    job = {"id": "j-rb", "prompt": "do it", "workdir": str(tmp_path / "w")}
+    cp = pool.checkpoints.claim(job, dead_owner())
+    pool.checkpoints.save({**cp, "status": "resumable", "session_id": "ses_ABC", "steps": 2})
+    pool.enqueue(dict(job))
+
+    events: list[tuple[str, str]] = []
+    spy_fsync, _ = _spy_fsync_replace(events)
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    real_replace = os.replace
+
+    def enospc(src, dst):
+        events.append(("replace", str(dst)))
+        if str(dst) == str(pool.queue_file):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", enospc)
+    with pytest.raises(OSError):
+        pool.claim_job()
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    ckpt = str(pool.checkpoints.checkpoint_path("j-rb"))
+    ci = [i for i, e in enumerate(events) if e == ("replace", ckpt)]
+    assert len(ci) == 2, events  # the claim, then the restore
+    assert ("fsync", "file") in events[ci[0] + 1:ci[1]]
+    assert ("fsync", "dir") in events[ci[1] + 1:]
+    restored = pool.checkpoints.load("j-rb")
+    assert restored["status"] == "resumable" and restored["session_id"] == "ses_ABC"
+
+
+def test_failed_queue_rewrite_fsyncs_dir_after_unlink(tmp_path, monkeypatch):
+    """Removing a fresh claim checkpoint must fsync the directory, not just unlink."""
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    pool.enqueue({"id": "j-unlink", "prompt": "hello"})
+
+    events: list[tuple[str, str]] = []
+    real_fsync, real_unlink = os.fsync, os.unlink
+
+    def spy_fsync(fd):
+        events.append(("fsync", _fsync_kind(fd)))
+        return real_fsync(fd)
+
+    def spy_unlink(path, *a, **k):
+        events.append(("unlink", str(path)))
+        return real_unlink(path, *a, **k)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "unlink", spy_unlink)
+    real_replace = os.replace
+
+    def enospc(src, dst):
+        if str(dst) == str(pool.queue_file):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", enospc)
+    with pytest.raises(OSError):
+        pool.claim_job()
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    ckpt = str(pool.checkpoints.checkpoint_path("j-unlink"))
+    ui = [i for i, e in enumerate(events) if e == ("unlink", ckpt)]
+    assert ui, events
+    assert ("fsync", "dir") in events[ui[0] + 1:]
+    assert pool.checkpoints.load_or_none("j-unlink") is None
+
+
+def test_failed_rollback_does_not_mask_queue_write_error(tmp_path, monkeypatch):
+    """A non-OSError raised while rolling back must not replace the original error."""
+    cfg = pool_cfg(tmp_path, tmp_path / "unused-bin")
+    pool = make_pool(cfg)
+    job = {"id": "j-mask", "prompt": "do it", "workdir": str(tmp_path / "w")}
+    cp = pool.checkpoints.claim(job, dead_owner())
+    pool.checkpoints.save({**cp, "status": "resumable", "session_id": "ses_ABC"})
+    pool.enqueue(dict(job))
+
+    def boom(*a, **k):
+        raise RuntimeError("rollback save blew up")
+
+    monkeypatch.setattr(pool.checkpoints, "save", boom)
+    real_replace = os.replace
+
+    def enospc(src, dst):
+        if str(dst) == str(pool.queue_file):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", enospc)
+    with pytest.raises(OSError) as excinfo:
+        pool.claim_job()
+    assert excinfo.value.errno == 28
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert pool.queue_depth() == 1

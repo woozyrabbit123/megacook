@@ -36,8 +36,8 @@ PHONE_NUMBER_PATTERN = (
 MEDICAL_CONTEXT_PATTERN = (
     r"\b(?:medical\s*record|universal\s*credit|personal\s*independence\s*payment|housing\s*benefit)\b"
     r"|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)"
-    r"\s*(?:[a-z'-]+\s*){0,2}(?:diagnosis|prescription)\b"
-    r"|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the patient)\b"
+    r"(?:\s+(?:[a-z'-]{1,20}\s+){0,2}|\s*)(?:diagnosis|prescription)\b"
+    r"|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the\s*patient)\b"
 )
 DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
@@ -74,7 +74,7 @@ TECHNICAL_FOLLOWER = (
     # status got worse", "my health test results", "my medical tests" are
     # personal disclosures and must stay local-only; a service phrase is already
     # covered by endpoint/check/probe/monitor/metric.
-    r"(?!\s*(?:[a-z'-]+\s*){0,1}(?:check|checks|endpoint|endpoints|probe|"
+    r"(?!\s*(?:[a-z'-]{1,20}\s+)?(?:check|checks|endpoint|endpoints|probe|"
     r"monitor|metric|metrics|api|field|fields|column|columns|schema|"
     r"object|objects|model|models|class|dataset|datasets|example|"
     r"examples|fixture|mock|parser|validator|variable|statement|flag|lookup|"
@@ -153,6 +153,12 @@ MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 # "sk-<U+2800>ABC...") while treating it as a space keeps a gap between words
 # ("my<U+2800>health").  Callers that match phrases scan both variants.
 BRAILLE_BLANK = "\u2800"
+# A camelCase boundary is a word boundary in source code, not a hidden word
+# gap: "myHealth" is an identifier, not "my health".  Matching runs on folded
+# text, where case is gone, so the boundary is marked with a character no
+# pattern can cross before casefolding.
+CAMEL_BOUNDARY = "\x00"
+CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
@@ -235,6 +241,7 @@ def fold_for_match(text, *, as_space: bool = False):
         text = _space_hiding(text)
     text = unicodedata.normalize("NFKC", text)
     text = _strip_invisible(text, as_space=as_space)
+    text = CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, text)
     return text.casefold()
 
 

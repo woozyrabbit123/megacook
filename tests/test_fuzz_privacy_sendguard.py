@@ -290,3 +290,50 @@ def test_mixed_role_splitter_does_not_flag_software_health_text():
     assert local_only_private(_body("my\u2800h\u0300ealth endpoint returns 500"), CFG) is False
     assert local_only_private(_body("my\u2800c\u0300ondition variable is None"), CFG) is False
     assert local_only_private(_body("my server\u2800h\u0300ealth check"), CFG) is False
+
+
+# --- #214 review regressions (Lovable, 17:56Z) ------------------------------
+# 1. camelCase identifiers are code, not a hidden word gap: "myHealth" is not
+#    "my health".  2. The possessive must be a whole word: "mypy diagnosis" and
+#    "history prescription" are code, not a personal diagnosis.
+# 3. The technical-follower guard must not fire on a word that merely ends in a
+#    technical noun: "my health postcode" / "my medical barcode" stay private.
+# 4. The possessive pattern must stay linear on long tokens.
+@pytest.mark.parametrize("text", [
+    "myHealth", "const myHealth = true;", "the myHealth flag",
+    "hisCondition", "ourMedicalRecord", "theirTreatmentPlan",
+])
+def test_camel_case_identifiers_are_not_personal_health_phrases(text):
+    assert local_only_private(_body(text), CFG) is False
+    assert content_private(_body(text), CFG) is False
+    assert training_data_ok(_body(text), CODE, CFG, "public") is True
+
+
+@pytest.mark.parametrize("text", [
+    "mypy diagnosis", "mypy prescription", "history diagnosis",
+    "history prescription", "mypy: no prescription",
+])
+def test_possessive_prefix_does_not_match_inside_a_longer_word(text):
+    assert local_only_private(_body(text), CFG) is False
+    assert content_private(_body(text), CFG) is False
+
+
+@pytest.mark.parametrize("text", [
+    "my health postcode", "my medical barcode", "her condition postcode",
+])
+def test_technical_follower_does_not_fire_on_a_word_ending_in_a_noun(text):
+    assert local_only_private(_body(text), CFG) is True
+
+
+def test_technical_follower_still_clears_software_phrases():
+    for text in ("my health check", "my health status check", "my health endpoint",
+                 "my condition variable is None"):
+        assert local_only_private(_body(text), CFG) is False, text
+
+
+def test_possessive_phrase_scan_is_linear_on_a_long_token():
+    import time
+    text = "my " + "a" * 32000
+    start = time.monotonic()
+    assert local_only_private(_body(text), CFG) is False
+    assert time.monotonic() - start < 2.0

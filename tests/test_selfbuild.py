@@ -936,9 +936,16 @@ def test_watchdog_thread_ticks_until_stopped(tmp_path):
     heart = tmp_path / "service.heartbeat"
     wd = Watchdog(interval=0.05, notify_fn=seen.append, heartbeat_path=heart)
     wd.start()
-    time.sleep(0.25)
-    wd.stop()
-    wd.join(timeout=2)
+    try:
+        # Wait for two ticks on a deadline instead of a fixed 0.25s sleep: a
+        # starved container can delay the watchdog thread past 0.25s and red
+        # the whole suite on a healthy implementation.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and seen.count("WATCHDOG=1") < 2:
+            time.sleep(0.02)
+    finally:
+        wd.stop()
+        wd.join(timeout=2)
     assert seen.count("WATCHDOG=1") >= 2
     assert heart.exists() and "T" in heart.read_text()  # cross-process liveness
 

@@ -30,6 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..privacy import kill_switch_any
 from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
 from .sandbox import SANDBOX_PATH, bwrap_argv, sandbox_available
 from .worker import WorkerError
@@ -469,6 +470,9 @@ def _say(cfg: BuildConfig, msg: str) -> None:
 
 def run_rounds(job: dict, store: JobStore, cfg: BuildConfig, worker) -> bool:
     """Worker rounds until tests pass, or the job parks.  True when built."""
+    if kill_switch_any():
+        park(job, store, "kill switch is active: refusing another worker round")
+        return False
     wt = Path(job["worktree"])
     if job.get("max_rounds") is None:
         job["max_rounds"] = cfg.max_rounds
@@ -844,6 +848,9 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
             dry_run: bool = False) -> dict:
     """Drive one job from its checkpoint to PR (or park it with a reason)."""
     if job.get("status") in ("done", "parked", "failed", "dry-run"):
+        return job
+    if kill_switch_any():
+        park(job, store, "kill switch is active: refusing to run this job")
         return job
     try:
         if job["stage"] == "queued":

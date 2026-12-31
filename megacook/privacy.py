@@ -961,6 +961,20 @@ def redact_value(value, terms, patterns=None):
     return _redact_structured(value, clean)
 
 
+USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
+
+
+def kill_switch_any(cfg=None) -> bool:
+    """True when the kill switch is on: env, configured, user or system path.
+
+    Use at outbound/worker entry points that do not already run behind the
+    router or SendGuard.  Fails closed like :func:`kill_switch_on`.
+    """
+    if kill_switch_on(cfg or {}):
+        return True
+    return kill_switch_active(USER_KILL_SWITCH)
+
+
 def kill_switch_on(cfg) -> bool:
     path = (cfg.get("security") or {}).get("kill_switch_path")
     env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()

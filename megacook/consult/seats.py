@@ -196,6 +196,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 screens_dir: Path | str | None = None, rounds: int = 1,
                 ledger_path: Path | str | None = None) -> dict:
     """Run one consult end to end (or a side-effect-free plan when ``dry_run``)."""
+    guard.check_kill_switch()
     home_path = Path(home).expanduser() if home else state_home()
     if isinstance(seats, str) or seats is None:
         seat_list = parse_seats(seats)

@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..privacy import kill_switch_any
 from . import MAX_PACK_CHARS
 from .errors import PolicyRefusal, UsageError
 
@@ -149,6 +150,12 @@ def check_pack_size(text: str, limit: int = MAX_PACK_CHARS) -> None:
 def check_pack(text: str, limit: int = MAX_PACK_CHARS, source: str = "") -> None:
     check_pack_size(text, limit)
     check_text(text, source)
+
+
+def check_kill_switch() -> None:
+    """Refuse to open or drive any consult while the kill switch is on."""
+    if kill_switch_any():
+        raise PolicyRefusal("kill switch is active: refusing to contact any chatbot")
 
 
 def guard_path(path: str | Path) -> None:

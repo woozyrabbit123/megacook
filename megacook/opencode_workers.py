@@ -77,6 +77,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .privacy import kill_switch_any
 from .private_fs import atomic_write_text
 from .store import Store
 from .worker_checkpoint import (
@@ -658,6 +659,10 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     ``$HOME`` and a cleared environment; if bwrap is unavailable the job fails
     closed instead of running with the host home directory readable.
     """
+    if kill_switch_any():
+        return WorkerResult(model=model, success=False, rc=None, seconds=0.0,
+                            error="kill switch is active: refusing to run a worker",
+                            started=time.time())
     if not model.startswith(LOCAL_PREFIX) or "/" in model[len(LOCAL_PREFIX):]:
         raise OpenCodeWorkerError(f"model {model!r} is not an 'opencode/<id>' Zen free model id")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -2242,6 +2247,12 @@ class WorkerPool:
         Stops early when a rate-limit backoff is active and nothing is in
         flight; remaining jobs stay in the queue for the next tick.
         """
+        if kill_switch_any(self.cfg):
+            self._load_state()
+            summary = self.summary()
+            summary.update(ran=0, succeeded=0, requeued=0, parked=0, recovered=0,
+                           blocked="kill switch is active")
+            return summary
         self._load_state()
         self.models
         recovered = self.recover()

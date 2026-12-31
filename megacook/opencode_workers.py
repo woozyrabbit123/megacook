@@ -955,6 +955,11 @@ class WorkerPool:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)  # persist the rename itself
+            finally:
+                os.close(dir_fd)
         except BaseException:
             if fd >= 0:
                 try:

@@ -58,15 +58,21 @@ The installer writes an empty key file at `~/.config/megacook/env` (mode 0600). 
 
 ```ini
 OPENROUTER_API_KEY=
-NOUS_API_KEY=            # stays blocked: Nous is refused by the router regardless
+# stays blocked: Nous is refused by the router regardless
+NOUS_API_KEY=
 GROQ_API_KEY=
 CLOUDFLARE_API_TOKEN=
 CLOUDFLARE_ACCOUNT_ID=
 GEMINI_API_KEY=
-NVIDIA_API_KEY=          # ships disabled
+# ships disabled
+NVIDIA_API_KEY=
 MEGACOOK_HEARTBEAT_SECRET=
-COHERE_API_KEY=          # ships disabled
-ZAI_API_KEY=             # ships disabled
+# ships disabled
+COHERE_API_KEY=
+# ships disabled
+ZAI_API_KEY=
+# ships disabled
+OPENCODE_GO_API_KEY=
 ```
 
 Never commit or upload this file. megacook reads it at startup for values not already in the environment. A provider whose key is absent is skipped — never listed, never routed. The installer prints which providers are ready and which are still waiting for a key; it never prints a key value.

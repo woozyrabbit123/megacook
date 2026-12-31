@@ -77,7 +77,7 @@ TECHNICAL_FOLLOWER = (
     r"table|query|index|handler|config|json|yaml|csv|calculator|code|script|"
     r"scripts|repo|commit|commits|branch|patch|patches|diff|diffs|build|"
     r"builds|request|requests|response|responses|errors?|exceptions?|bugs?|"
-    r"regressions?|tokens?)\b)"
+    r"regressions?|tokens?|regex|regexes)\b)"
 )
 # Signals that keep a request on security.private_providers even after masking.
 # Health and benefits documents must never reach a public provider, masked or
@@ -140,7 +140,7 @@ ISO_TIMESTAMP_RE = re.compile(
 # a privacy pattern ("my\u200b health", "my\u00ad health"). Strip them before any
 # privacy match, and fold fullwidth/compatibility forms with NFKC.
 INVISIBLE_MATCH_CHARS_RE = re.compile("[\u00ad\u200b-\u200d\ufeff]")
-MATCH_SEPARATOR_RE = re.compile("[\s\-\u2010-\u2015\u2212]+")
+MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
@@ -170,7 +170,14 @@ def _is_text_content_part(part) -> bool:
     if isinstance(part, str):
         return True
     if isinstance(part, dict):
-        return part.get("type") in TEXT_PART_TYPES and isinstance(part.get("text"), str)
+        if not isinstance(part.get("text"), str):
+            return False
+        part_type = part.get("type")
+        if part_type is None:
+            # The legacy dict-content shape {"text": "..."} is plain text; any
+            # extra key (image_url, audio, ...) makes it a non-text part.
+            return set(part) == {"text"}
+        return part_type in TEXT_PART_TYPES
     return False
 
 
@@ -188,6 +195,8 @@ def non_text_content_private(body) -> bool:
         return False
     for msg in messages:
         if not isinstance(msg, dict):
+            if isinstance(msg, str):
+                continue
             return True
         content = msg.get("content")
         if content is None or isinstance(content, str):
@@ -196,8 +205,8 @@ def non_text_content_private(body) -> bool:
             if any(not _is_text_content_part(part) for part in content):
                 return True
             continue
-        # A dict, number or other non-string content object.
-        return True
+        if not _is_text_content_part(content):
+            return True
     return False
 
 

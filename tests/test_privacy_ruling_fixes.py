@@ -155,7 +155,8 @@ def test_generic_health_and_benefits_stay_local_only(cfg, router, upstream):
     groq_only(cfg)
     for text in ("my health has been bad all week", "my benefits claim was refused",
                  "her medication was increased", "my mental health is worse this week",
-                 "my court date is Tuesday"):
+                 "my court date is Tuesday", "my gp said the referral is next week",
+                 "my treatment plan changed"):
         with pytest.raises(RequestError) as e:
             router.complete({"model": GROQ, "messages": [{"role": "user", "content": text}]})
         assert e.value.code == "private_provider_required"
@@ -174,6 +175,10 @@ def test_generic_health_and_benefits_stay_local_only(cfg, router, upstream):
     "write a small claims calculator example",
     "explain the criminal record lookup API",
     "what does the tribunal award dataset contain",
+    "this condition is flaky under load",
+    "review my treatment of errors in the parser",
+    "my treatment of regex bugs",
+    "my gps tracker battery is low",
 ])
 def test_software_health_and_legal_text_is_not_private(cfg, router, upstream, text):
     groq_only(cfg)
@@ -194,3 +199,120 @@ def test_classifier_failure_refuses_cleanly(cfg, router, upstream, monkeypatch):
     assert e.value.status == 500
     assert e.value.code == "masker_failed"
     assert upstream.calls == []
+
+
+@pytest.mark.parametrize("content", [
+    [{"type": "image_url", "image_url": {"url": "https://example.invalid/cat.png"}}],
+    [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}],
+    [{"arbitrary": "object"}],
+    {"arbitrary": "dict-content"},
+])
+def test_non_text_content_parts_are_local_only(cfg, router, upstream, content):
+    groq_only(cfg)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ,
+                         "messages": [{"role": "user", "content": content}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+def test_plain_text_parts_still_route_public(cfg, router, upstream):
+    groq_only(cfg)
+    selected, _ = router.complete({
+        "model": GROQ,
+        "messages": [{"role": "user",
+                      "content": [{"type": "text", "text": "hello there"}]}],
+    })
+    assert selected.startswith("groq/")
+
+
+@pytest.mark.parametrize("path", ["/v1/embeddings", "/v1/rerank"])
+def test_non_chat_routes_are_refused(cfg, router, upstream, path):
+    groq_only(cfg)
+    server = make_server(router, port=0)
+    thread = threading.Thread(target=server.serve_forever,
+                              kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps({"model": "m", "input": "hello"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        assert e.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+    assert upstream.calls == []
+
+
+def test_local_only_reads_pre_masking_copy(cfg, router, upstream, monkeypatch):
+    """A marker inside an email that masking removes still forces private."""
+    from megacook.privacy import redact_messages, redaction_patterns
+
+    groq_only(cfg)
+    cfg["security"]["private_markers"] = ["alice@example.com"]
+    messages = [{"role": "user", "content": "contact alice@example.com please"}]
+    redacted = redact_messages(messages, [], redaction_patterns(None))
+    assert "alice@example.com" not in json.dumps(redacted)
+
+    real_redact = router_mod.redact_messages
+
+    def mutating(messages, terms, patterns=None):
+        out = real_redact(messages, terms, patterns=patterns)
+        if isinstance(messages, list):
+            messages.clear()
+        return out
+
+    monkeypatch.setattr(router_mod, "redact_messages", mutating)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ,
+                         "messages": [{"role": "user",
+                                       "content": "contact alice@example.com please"}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    "my  health has been bad",
+    "\uff4d\uff59 \uff48\uff45\uff41\uff4c\uff54\uff48",  # fullwidth "my health"
+    "my\u200b health has been bad",
+    "my\u00ad health has been bad",
+    "m\u200by health has been bad",
+    "my-health has been bad",
+    "my court judgement is next week",
+    "my court judgment is next week",
+])
+def test_matching_bypasses_are_normalised(cfg, router, upstream, text):
+    groq_only(cfg)
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": GROQ,
+                         "messages": [{"role": "user", "content": text}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+def test_private_routing_with_no_private_provider_refuses(cfg, router, upstream):
+    cfg["security"]["private_providers"] = []
+    cfg["security"]["redact_denylist"] = []
+    with pytest.raises(RequestError) as e:
+        router.complete({"model": "auto",
+                         "messages": [{"role": "user", "content": "my health has been bad"}]})
+    assert e.value.code == "private_provider_required"
+    assert upstream.calls == []
+
+
+def test_private_provider_failure_never_falls_through_to_public(cfg, router, upstream):
+    cfg["security"]["private_providers"] = ["groq"]
+    cfg["security"]["redact_denylist"] = []
+    upstream.responses["groq"] = [{"status": 500}] * 200
+    with pytest.raises(RequestError):
+        router.complete({"model": GROQ,
+                         "messages": [{"role": "user", "content": "my health has been bad"}]})
+    assert upstream.calls
+    assert {call["provider"] for call in upstream.calls} == {"groq"}

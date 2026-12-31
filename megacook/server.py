@@ -241,6 +241,9 @@ def make_server(router, port=None):
             try:
                 self.guard()
                 path = urlsplit(self.path).path
+                # Only chat completions is routed. Non-chat endpoints (embeddings,
+                # rerank, audio, images, ...) have no handler and are refused
+                # outright here — never forwarded to a provider under public trust.
                 if path not in ("/v1/chat/completions", "/v1/megacook/task"):
                     raise RequestError(404, "not found", "not_found")
                 if router.cfg_error and path == "/v1/chat/completions":

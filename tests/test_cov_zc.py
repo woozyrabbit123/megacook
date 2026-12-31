@@ -3,6 +3,9 @@ import base64
 import io
 import json
 import os
+import runpy
+import sys
+import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -604,3 +607,174 @@ def test_main_dispatch_remaining_commands(zcenv, monkeypatch, capsys):
     assert zc.cmd_handoff(str(d), ["line", "one"], bot_arg="atlas") == 0
     assert zc.cmd_review(str(d), "did", "failed", "improve", bot_arg="atlas") == 0
     assert jl(d / "claims.jsonl")[-1]["item"] == "cli-item"
+
+
+def test_ed_helpers_and_registered_key_edges(zcenv, monkeypatch):
+    d, _ = zcenv
+    d.mkdir(parents=True, exist_ok=True)
+    assert zc._ed_add(zc._B, zc._B) == zc._ed_mul(zc._B, 2)
+    with monkeypatch.context() as m:
+        # Defensive guard only: real _ed_xrecover always returns x < P.
+        m.setattr(zc, "_ed_xrecover", lambda y: zc._P + 1)
+        assert zc._ed_decode(b"\x01" + b"\x00" * 31) is None
+    assert zc._valid_pub(b"\xff" * 32) is False
+    bad_point = b"\x02" + b"\x00" * 31
+    assert zc._ed_decode(bad_point) is None
+    assert zc.ed_verify(bad_point, b"msg", zc.ed_sign(bytes.fromhex("16" * 32), b"msg")) is False
+    with pytest.raises(zc.Usage) as ex:
+        zc._clean_text("note", "\ud800")
+    assert ex.value.code == 2
+    with pytest.raises(zc.Usage) as ex:
+        zc._clean_text("note", "")
+    assert ex.value.code == 2
+
+    seed = bytes.fromhex("11" * 32)
+    pub = zc.ed_public(seed)
+    fp = zc._fingerprint(pub)
+    old_seed = bytes.fromhex("12" * 32)
+    old_pub = zc.ed_public(old_seed)
+    old_fp = zc._fingerprint(old_pub)
+    unbacked = bytes.fromhex("13" * 32)
+    unbacked_fp = zc._fingerprint(zc.ed_public(unbacked))
+    bigz_seed = bytes.fromhex("14" * 32)
+    bigz_pub = zc.ed_public(bigz_seed)
+    bigz_fp = zc._fingerprint(bigz_pub)
+    bigz_old_seed = bytes.fromhex("15" * 32)
+    bigz_old_pub = zc.ed_public(bigz_old_seed)
+    bigz_old_fp = zc._fingerprint(bigz_old_pub)
+    board = {
+        "schema": 1,
+        "bots": {},
+        "keys": {
+            "atlas": {
+                "fingerprint": fp,
+                "pub": zc._pub_b64(pub),
+                "retired": [
+                    "legacy-fp",
+                    42,
+                    {"fingerprint": old_fp, "pub": None},
+                    {"fingerprint": unbacked_fp, "pub": None},
+                    {"fingerprint": zc._fingerprint(old_pub), "pub": zc._pub_b64(old_pub)},
+                ],
+            },
+            "bigz": {
+                "fingerprint": bigz_fp,
+                "pub": zc._pub_b64(bigz_pub),
+                "retired": [{"fingerprint": bigz_old_fp, "pub": zc._pub_b64(bigz_old_pub)}],
+            },
+        },
+    }
+    (d / "board.json").write_text(json.dumps(board))
+    keys = zc._registered_keys(d, "atlas")
+    assert keys[fp] == pub
+    assert keys[old_fp] == old_pub
+    assert unbacked_fp not in keys and "legacy-fp" not in keys
+    assert zc._key_registered_other_bot(d, "atlas", bigz_old_fp) is True
+
+    board["keys"] = {"atlas": {"fingerprint": "abcd"}}
+    (d / "board.json").write_text(json.dumps(board))
+    assert zc._current_pub(d, "atlas") is None
+    assert zc._fingerprint_matches_file(d, "atlas", "abcd") is None
+
+
+def test_seal_local_unregistered_bad_ts_and_verify_canonical(zcenv, capsys):
+    d, _ = zcenv
+    keydir = os.environ["ZC_KEY_DIR"]
+    os.makedirs(keydir, exist_ok=True)
+    seed = bytes.fromhex("22" * 32)
+    with open(os.path.join(keydir, "atlas.ed25519"), "w") as fh:
+        fh.write(seed.hex() + "\n")
+    assert zc.main(["--dir", str(d), "--bot", "atlas", "event", "bootstrap unsigned"]) == 0
+    entry = jl(d / "timeline.jsonl")[-1]
+    assert entry["bot"] == "atlas" and "sig" not in entry
+    with pytest.raises(zc.Usage) as ex:
+        zc._as_ts("not-a-timestamp")
+    assert ex.value.code == 2
+
+    os.remove(os.path.join(keydir, "atlas.ed25519"))
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    fp = zc._fingerprint(zc.ed_public(_seed("atlas")))
+    capsys.readouterr()
+    assert zc.main(["--dir", str(d), "--bot", "atlas", "sign", "event", "valid"]) == 0
+    signed = json.loads(capsys.readouterr().out)
+    assert zc._verify_entry(d, signed) == "signed-ok"
+    tampered = dict(signed)
+    tampered["text"] = "tampered"
+    assert zc._verify_entry(d, tampered) == "BAD-SIG"
+    bad = zc._verify_entry(d, {
+        "ts": isot(T0), "bot": "atlas", "kind": "event", "text": "x",
+        "key": fp, "sig": _b64(b"\x00" * 64), "x": object(),
+    })
+    assert bad == "BAD-SIG"
+    with open(os.path.join(keydir, "atlas.ed25519"), "w") as fh:
+        fh.write((bytes.fromhex("33" * 32)).hex() + "\n")
+    assert zc.main(["--dir", str(d), "sign", "--bot", "atlas", "event", "bad key"]) == 2
+
+
+def test_register_and_rotate_extra_rejections(zcenv, monkeypatch):
+    d, _ = zcenv
+    seed_a = bytes.fromhex("44" * 32)
+    pub_a = zc.ed_public(seed_a)
+    fp_a = zc._fingerprint(pub_a)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "board.json").write_text(json.dumps({
+        "schema": 1, "bots": {},
+        "keys": {"atlas": {"retired": [{"fingerprint": fp_a, "pub": zc._pub_b64(pub_a)}]}},
+    }))
+    sig = _b64(zc.ed_sign(seed_a, zc._registration_message("atlas", fp_a).encode()))
+    assert zc.main(["--dir", str(d), "register-key", "atlas", pub_a.hex(), "--sig", sig]) == 12
+
+    d2 = d.parent / "rot"
+    assert zc.main(["--dir", str(d2), "keygen", "sentinel"]) == 0
+    assert zc.main(["--dir", str(d2), "rotate-key", "sentinel", "--new-pub", "ff" * 32]) == 2
+    with open(os.path.join(os.environ["ZC_KEY_DIR"], "sentinel.ed25519")) as fh:
+        seed_s = bytes.fromhex(fh.read().strip())
+    with monkeypatch.context() as m:
+        m.setattr(zc.os, "urandom", lambda n: seed_s)
+        assert zc.main(["--dir", str(d2), "rotate-key", "sentinel"]) == 12
+
+
+def test_open_claims_null_and_sign_mismatch(zcenv, monkeypatch):
+    d, _ = zcenv
+    claims = [
+        {"ts": "bad", "bot": "atlas", "item": "bad", "status": "claimed", "note": ""},
+        {"ts": isot(T0 - timedelta(hours=49)), "bot": "atlas", "item": "old",
+         "status": "claimed", "note": ""},
+        {"ts": isot(T0), "bot": "atlas", "item": "new", "status": "claimed", "note": ""},
+    ]
+    assert [c["item"] for c in zc._open_claims(claims, T0)] == ["new"]
+    with zc._null() as val:
+        assert val is None
+    with monkeypatch.context() as m:
+        m.setattr(zc, "_bot_from", lambda value=None: "sentinel")
+        with pytest.raises(zc.Usage) as ex:
+            zc.cmd_sign(str(d), ["active", "atlas"])
+    assert ex.value.code == 2
+
+
+def test_verify_flag_oserror_parser_sign_and_main_fallbacks(zcenv, monkeypatch, capsys,
+                                                          tmp_path):
+    d, _ = zcenv
+    d.mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as m:
+        m.setattr(zc, "_flag_verify",
+                  lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
+        assert zc.cmd_verify(str(d)) == 0
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    capsys.readouterr()
+    assert zc.main(["--dir=" + str(d), "--bot", "atlas", "sign", "event", "via parser"]) == 0
+    signed = json.loads(capsys.readouterr().out)
+    assert signed["bot"] == "atlas" and signed["kind"] == "event"
+
+    class Parser:
+        def parse_args(self, raw):
+            return types.SimpleNamespace(cmd="unknown-cmd", dir=str(d))
+
+    with monkeypatch.context() as m:
+        m.setattr(zc, "_build_parser", lambda: Parser())
+        assert zc.main(["whatever"]) == 2
+    with monkeypatch.context() as m:
+        m.setattr(sys, "argv", ["zc", "--dir", str(tmp_path / "nope"), "brief"])
+        with pytest.raises(SystemExit) as ex:
+            runpy.run_module("megacook.zc", run_name="__main__")
+    assert ex.value.code == 0

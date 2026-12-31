@@ -234,3 +234,33 @@ hardcoded one.
 ```bash
 megacook opencode models
 ```
+
+## megacook vibe plan
+
+`megacook vibe plan "<request>"` turns a plain request into intake, spec.md and a
+task DAG. `--out` sets the run directory (default: state dir `/vibe/<run-id>`)
+and `--run-id` sets the run id (default: derived from time and request).
+
+```bash
+megacook vibe plan "add a retry loop to the fetch worker"
+```
+
+## megacook vibe check
+
+`megacook vibe check <dir>` verifies that spec.md acceptance checks map to tests
+and that the DAG waves have no file conflicts. The argument is the vibe run
+directory to check.
+
+```bash
+megacook vibe check ~/.local/state/megacook/vibe/<run-id>
+```
+
+## megacook remote-queue
+
+`megacook remote-queue` is a shared lease-based queue for workers on several
+rigs, with the subcommands `serve`, `submit`, `status`, `job` and `work`. Run
+`megacook remote-queue --help` for the details of each.
+
+```bash
+megacook remote-queue status
+```

@@ -205,3 +205,32 @@ temporary directory and check it, and `megacook restore` for a real restore.
 ```bash
 megacook backup
 ```
+
+## megacook router
+
+`megacook router` runs the local OpenAI-compatible router. It takes no
+subcommand-specific flags; the global `--config` option selects the
+configuration file (default: `/etc/megacook/config.toml`).
+
+```bash
+megacook --config ~/.config/megacook/config.toml router
+```
+
+## megacook usage
+
+`megacook usage` shows token usage per model. `--json` prints the usage report
+as JSON instead of a table.
+
+```bash
+megacook usage --json
+```
+
+## megacook opencode models
+
+`megacook opencode models` lists the live `opencode/*` Zen free models the
+adapter can use. It takes no arguments and reads the live list rather than a
+hardcoded one.
+
+```bash
+megacook opencode models
+```

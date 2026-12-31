@@ -43,7 +43,8 @@ def make_worker(store, out_dir, log=None):
 
 @pytest.mark.parametrize("bad_id", [
     "../escaped", "..", ".", "a/b", "a\\b", "/etc/passwd", "j/../x",
-    "..foo", "foo..bar", "-leading", "_leading", "with space", "j\nid", "a\x00b",
+    "..foo", "foo..bar", "-leading", "_leading", "with space", "j\nid",
+    "j-safe\n", "a\x00b",
 ])
 def test_enqueue_rejects_unsafe_job_ids(tmp_path, bad_id):
     store = QueueStore(tmp_path / "queue.json")

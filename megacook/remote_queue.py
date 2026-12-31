@@ -78,7 +78,7 @@ MAX_TEXT_FIELD = 256
 HISTORY_LIMIT = 24
 JOB_STATES = ("pending", "leased", "done", "failed")
 OUTCOMES = ("done", "failed")
-JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class QueueError(RuntimeError):
@@ -112,7 +112,7 @@ def _text(value, field, limit=MAX_TEXT_FIELD, allow_empty=False):
 def _job_id(value):
     """A job id is one safe path component: no separators or '..' traversal."""
     value = _text(value, "id", limit=128)
-    if not JOB_ID_RE.match(value) or ".." in value:
+    if not JOB_ID_RE.fullmatch(value) or ".." in value:
         raise QueueError(
             "bad_request",
             "id must be 1-128 chars of letters, digits, '.', '_' or '-' and "
@@ -789,7 +789,7 @@ class RemoteQueueWorker:
         os.makedirs(self.out_dir, exist_ok=True)
         out_root = os.path.realpath(self.out_dir)
         job_id = str(record["job_id"])
-        if not JOB_ID_RE.match(job_id) or ".." in job_id:
+        if not JOB_ID_RE.fullmatch(job_id) or ".." in job_id:
             raise ValueError("refusing to write record with unsafe job id %r" % job_id)
         name = "%s.json" % job_id
         resolved = os.path.realpath(os.path.join(out_root, name))
@@ -818,6 +818,7 @@ class RemoteQueueWorker:
                     pass
                 raise
             try:
+                # Best-effort durability for the rename; records are outputs.
                 os.fsync(dir_fd)
             except OSError:
                 pass

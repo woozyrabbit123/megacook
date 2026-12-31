@@ -47,6 +47,36 @@ def test_surface_items_accept_pairs_and_dicts_and_reject_junk():
             ledger.validate_row(_row(surfaces=[missing]))
 
 
+def test_validate_row_defaults_rounds_and_coerces_the_count():
+    assert ledger.validate_row(_row(rounds=None))["rounds"] == 1
+    assert ledger.validate_row(_row(rounds=0))["rounds"] == 1
+    assert ledger.validate_row(_row(rounds="3"))["rounds"] == 3
+    assert ledger.validate_row(_row(rounds=2))["rounds"] == 2
+
+
+def test_append_row_refuses_an_invalid_row_and_writes_nothing(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    with pytest.raises(UsageError, match="result must be one of"):
+        ledger.append_row(_row(id="c1", result="maybe"), path=path)
+    with pytest.raises(UsageError, match="requires verified=true"):
+        ledger.append_row(_row(id="c1", result="verified-change", verified=False), path=path)
+    with pytest.raises(UsageError, match="verified=true only fits"):
+        ledger.append_row(_row(id="c1", result="unresolved", verified=True), path=path)
+    assert not path.exists()
+
+
+def test_record_outcome_updates_the_last_matching_row_when_ids_repeat(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    ledger.append_row(_row(id="c1", question="first ask"), path=path)
+    ledger.append_row(_row(id="c1", question="second ask"), path=path)
+    ledger.append_row(_row(id="c2", question="other"), path=path)
+    updated = ledger.record_outcome("c1", result="rejected", note="no effect", path=path)
+    assert updated["question"] == "second ask" and updated["note"] == "no effect"
+    rows = ledger.load_rows(path)
+    assert [r["result"] for r in rows] == ["unresolved", "rejected", "unresolved"]
+    assert rows[0]["note"] == "" and rows[1]["note"] == "no effect"
+
+
 def test_validate_row_defaults_changed_and_hit_for_and_wraps_a_single_hit():
     clean = ledger.validate_row(_row(changed=None, hit_for=None))
     assert clean["changed"] == [] and clean["hit_for"] == []

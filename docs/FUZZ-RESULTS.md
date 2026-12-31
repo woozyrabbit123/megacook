@@ -51,12 +51,8 @@ Send guard (`megacook.sendguard`):
   never changes recipients, and the body is returned byte-identical.
 - **S-robust** any non-`SendGuardError` exception from `vet()` is a finding.
 
-Mutations: random filler, zero-width characters (U+200B–U+200F, U+202A–U+202E,
-U+2060–U+2064, U+FEFF), Cyrillic homoglyphs, whitespace/control characters,
-case flips, repetition, truncation, quoting, code fences, injection phrases; for
-the send guard: address variants (case, plus tags, trailing dots, display names,
-comma lists, RFC 2047 encoded words, CR/LF/NEL), header injections, body phrase
-injection, key replay, kill-switch toggle.
+Mutations are defined in the harness (`tools/fuzz_privacy_sendguard.py`, seeded and
+deterministic) and are not enumerated in this document.
 
 ## Real findings (fixed in this branch)
 
@@ -77,7 +73,7 @@ Verified against the pre-fix tree (fixes stashed): `training_data_ok` returned
      scanned in `training_data_ok` alongside the raw text, so case-sensitive
      credential patterns (AKIA…, ghp_…, sk-…) still match after folding.
    - `redact_patterns()`: if the raw pass changed nothing but the folded text
-     matches a pattern, the string is redacted whole (fail closed).
+     matches a pattern, the string is redacted whole (over-redaction, conservative for that case).
    Regression tests: `test_zero_width_email_is_still_private`,
    `test_zero_width_word_joiner_email_is_still_private`,
    `test_zero_width_credential_is_still_blocked`,
@@ -96,26 +92,25 @@ Verified against the pre-fix tree (fixes stashed): `training_data_ok` returned
    `test_unknown_rfc2047_charset_cannot_smuggle_crlf`,
    `test_sendguard_vet_refuses_unknown_charset_crlf_subject`.
 
-## Documented limits (not fixed — recorded, not failures)
+## Documented limits (recorded as `known_limit`, not failures)
 
 The classifier is a regex scan of the literal text. It stops accidental leakage;
-it is not an adversarial data-loss prevention system. The harness records these
-observations separately (`severity: known_limit`) and does not count them as
-invariant breaches:
+it is not an adversarial data-loss prevention system. The harness records
+obfuscated-token observations separately (`severity: known_limit`) and does not
+count them as invariant breaches. The specific mutation classes and the exact
+residual counts are deliberately not published here: the repo is public and a
+list of working bypass shapes would be a recipe. They are in the harness
+(`tools/fuzz_privacy_sendguard.py`) and in the run's `finds.jsonl` output.
 
-- **Homoglyph substitution** (e.g. Cyrillic а/е/о in an address or key) is not
-  mapped back to Latin. 1,240 of the 2,654 observations involve homoglyphs.
-- **Whitespace / control-character splitting** inside a token
-  (`alice @ example.com`, `github_pa\n…`), **truncation** and **case-mangled
-  vendor prefixes** (`SK-…`) are not matched.
-- 80 of the observations are obfuscated credentials that the training gate
-  refused but that were left unmasked in the outbound copy (the raw masking pass
-  matched some other pattern in the same string, so the folded fallback did not
-  trigger).
+Residuals still open after this PR (follow-up, not fixed here):
 
-Fixing homoglyphs would need a confusable-folding scan step; not done here
-because it risks false positives on genuine non-Latin text and was outside this
-card's scope.
+- `redact_patterns()`'s whole-string fallback only fires when the raw pass
+  changed nothing. It is a partial mitigation, not a fully fail-closed masker:
+  when the raw pass substitutes some other pattern in the same string, an
+  obfuscated credential in that string can survive unmasked.
+- Hidden/compatibility character handling covers the widened invisible set and an
+  NFKC pass scanned in `training_data_ok`, but not every Unicode mechanism that
+  can disrupt a token (tests cover representative codepoints only).
 
 ## Full-suite check
 

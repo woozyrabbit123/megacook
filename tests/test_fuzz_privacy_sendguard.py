@@ -115,3 +115,13 @@ def test_sendguard_vet_accepts_plain_owner_send(tmp_path):
     v = guard.vet({"to": OWNER, "subject": "hello", "body": "hi"}, "k-plain")
     assert v.to == (OWNER,)
     assert v.subject == "hello"
+
+def test_other_invisible_separators_do_not_hide_a_credential():
+    for zw in ("\u200e", "\u200f", "\u202e", "\ufeff"):
+        key = "sk-ABCDEFGHIJKLMNO" + zw + "PQRSTU"
+        assert training_data_ok(_body(key), CODE, CFG, "public") is False
+
+
+def test_fullwidth_credential_is_still_blocked_after_nfkc():
+    key = "\uff53\uff4b-ABCDEFGHIJKLMNOPQRSTU"  # fullwidth s k, ASCII dash
+    assert training_data_ok(_body(key), CODE, CFG, "public") is False

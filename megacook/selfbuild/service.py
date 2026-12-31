@@ -141,7 +141,15 @@ class SelfbuildService:
         active = self.store.active()
         if active:
             return active[0]
-        requests = sorted(self.inbox.glob("*.request"), key=lambda p: (p.stat().st_mtime, p.name))
+        stamped: list[tuple[float, str, Path]] = []
+        for p in self.inbox.glob("*.request"):
+            try:
+                stamped.append((p.stat().st_mtime, p.name, p))
+            except OSError:
+                # The request vanished between glob and stat; skip it.
+                continue
+        stamped.sort(key=lambda item: (item[0], item[1]))
+        requests = [p for _mtime, _name, p in stamped]
         for req in requests:
             try:
                 text = req.read_text(encoding="utf-8")

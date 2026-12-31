@@ -350,15 +350,18 @@ class Store:
                 cur["day_failures"] += 1
                 cur["last_failure"] = now
             if isinstance(usage, dict):
-                added = 0
+                vals = {}
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     try:
                         v = int(usage.get(k) or 0)
                     except (TypeError, ValueError):
                         v = 0
-                    cur[k] += max(0, v)
-                    if k == "total_tokens":
-                        added = max(0, v)
+                    vals[k] = max(0, v)
+                    cur[k] += vals[k]
+                added = vals["total_tokens"]
+                if added == 0:
+                    # Some providers report only prompt/completion tokens.
+                    added = vals["prompt_tokens"] + vals["completion_tokens"]
                 cur["day_total_tokens"] += added
         if rate_limit:
             cur["rate_limits"] += 1

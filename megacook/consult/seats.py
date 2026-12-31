@@ -257,82 +257,84 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
     drv = driver or CDPDriver()
     drv.health()
 
-    run_dir = home_path / "runs" / cid
-    run_dir.mkdir(parents=True, exist_ok=True)
-    scr_dir = Path(screens_dir).expanduser() if screens_dir else run_dir
-    scr_dir.mkdir(parents=True, exist_ok=True)
-    _write_text(run_dir / "question.md", f"# {item or cid}\n\n{question}\n")
-    for entry in plan:
-        _write_text(run_dir / f"prompt-{entry['seat'].surface}.md", entry["prompt"])
-
-    started = time.time()
-    results: dict[str, dict] = {}
-    result_lock = threading.Lock()
-
-    def work(entry: dict) -> None:
-        seat = entry["seat"]
-        surface = seat.surface
-        out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
-        tab = None
-        try:
-            tab = drv.ensure_tab(surface)
-            sent_at = limiter.record(surface)
-            out["sent_at"] = ledger.utc_now(sent_at)
-            answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
-                                             entry["end_marker"],
-                                             answer_timeout=answer_timeout, poll=poll)
-            out.update(answer)
-            if answer.get("text"):
-                _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")
-            if tab is not None and not answer.get("status") == "not-sent":
-                try:
-                    shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
-                    out["screenshot"] = shot
-                except Exception as exc:  # noqa: BLE001
-                    out["screenshot_error"] = str(exc)
-        except PolicyRefusal:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            out.setdefault("detail", f"{type(exc).__name__}: {exc}")
-            out["status"] = "error"
-            if tab is not None:
-                try:
-                    shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
-                    out["screenshot"] = shot
-                except Exception:  # noqa: BLE001
-                    pass
-        finally:
-            with result_lock:
-                results[surface] = out
-
+    # Hold the run lock before touching run_dir: a second concurrent consult
+    # must be refused before it can overwrite an in-flight run's files.
     with _RunLock(home_path):
+        run_dir = home_path / "runs" / cid
+        run_dir.mkdir(parents=True, exist_ok=True)
+        scr_dir = Path(screens_dir).expanduser() if screens_dir else run_dir
+        scr_dir.mkdir(parents=True, exist_ok=True)
+        _write_text(run_dir / "question.md", f"# {item or cid}\n\n{question}\n")
+        for entry in plan:
+            _write_text(run_dir / f"prompt-{entry['seat'].surface}.md", entry["prompt"])
+
+        started = time.time()
+        results: dict[str, dict] = {}
+        result_lock = threading.Lock()
+
+        def work(entry: dict) -> None:
+            seat = entry["seat"]
+            surface = seat.surface
+            out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
+            tab = None
+            try:
+                tab = drv.ensure_tab(surface)
+                sent_at = limiter.record(surface)
+                out["sent_at"] = ledger.utc_now(sent_at)
+                answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
+                                                 entry["end_marker"],
+                                                 answer_timeout=answer_timeout, poll=poll)
+                out.update(answer)
+                if answer.get("text"):
+                    _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")
+                if tab is not None and not answer.get("status") == "not-sent":
+                    try:
+                        shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
+                        out["screenshot"] = shot
+                    except Exception as exc:  # noqa: BLE001
+                        out["screenshot_error"] = str(exc)
+            except PolicyRefusal:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                out.setdefault("detail", f"{type(exc).__name__}: {exc}")
+                out["status"] = "error"
+                if tab is not None:
+                    try:
+                        shot = screens.save_png(tab, scr_dir / f"screen-{surface}.png")
+                        out["screenshot"] = shot
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                with result_lock:
+                    results[surface] = out
+
         with ThreadPoolExecutor(max_workers=len(allowed_plan)) as pool:
             list(pool.map(work, allowed_plan))
 
-    # rate-limited seats never touched a browser
-    for entry in plan:
-        surface = entry["seat"].surface
-        if surface not in results:
-            results[surface] = {
-                "surface": surface, "role": entry["seat"].role, "status": "rate-limited",
-                "text": "", "detail": rate_checks[surface]["reason"],
-                "retry_after_seconds": rate_checks[surface]["retry_after_seconds"],
-            }
+        # rate-limited seats never touched a browser
+        for entry in plan:
+            surface = entry["seat"].surface
+            if surface not in results:
+                results[surface] = {
+                    "surface": surface, "role": entry["seat"].role, "status": "rate-limited",
+                    "text": "", "detail": rate_checks[surface]["reason"],
+                    "retry_after_seconds": rate_checks[surface]["retry_after_seconds"],
+                }
 
-    ordered = [results[e["seat"].surface] for e in plan]
-    participated = [r for r in ordered if r.get("status") in ("answered", "sent-not-yet")]
-    run = {
-        "id": cid, "ts": ledger.utc_now(started), "item": item or "",
-        "question": question, "rounds": rounds,
-        "context_files": [{"path": p, "chars": len(t)} for p, t in ctx],
-        "pack_chars": len(pack),
-        "seats": [e["seat"].as_dict() for e in plan],
-        "results": ordered,
-        "run_dir": str(run_dir),
-        "screens_dir": str(scr_dir),
-        "sent": bool(participated),
-    }
-    _write_text(run_dir / "run.json", json.dumps(run, indent=2, ensure_ascii=False) + "\n")
+        ordered = [results[e["seat"].surface] for e in plan]
+        participated = [r for r in ordered if r.get("status") in ("answered", "sent-not-yet")]
+        run = {
+            "id": cid, "ts": ledger.utc_now(started), "item": item or "",
+            "question": question, "rounds": rounds,
+            "context_files": [{"path": p, "chars": len(t)} for p, t in ctx],
+            "pack_chars": len(pack),
+            "seats": [e["seat"].as_dict() for e in plan],
+            "results": ordered,
+            "run_dir": str(run_dir),
+            "screens_dir": str(scr_dir),
+            "sent": bool(participated),
+        }
+        _write_text(run_dir / "run.json", json.dumps(run, indent=2, ensure_ascii=False) + "\n")
 
     if not participated:
         statuses = ", ".join(f"{r['surface']}={r['status']}" for r in ordered)

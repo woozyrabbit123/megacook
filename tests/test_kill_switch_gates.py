@@ -7,7 +7,7 @@ from megacook.consult.errors import PolicyRefusal
 from megacook.consult.seats import run_consult
 from megacook.opencode_workers import WorkerPool, run_worker
 from megacook.selfbuild.checkpoint import JobStore
-from megacook.selfbuild.runner import BuildConfig, run_job
+from megacook.selfbuild.runner import BuildConfig, run_job, run_rounds
 
 
 @pytest.mark.parametrize("via", ["env", "user-file"])
@@ -64,3 +64,37 @@ def test_consult_refuses_when_kill_switch_on(tmp_path, monkeypatch):
         run_consult(question="Is this allowed?", seats="propose:perplexity,attack:grok",
                     dry_run=True, home=tmp_path / "consult-home", consult_id="kill001")
     assert not (tmp_path / "consult-home").exists()
+
+
+def test_selfbuild_run_job_honours_configured_kill_switch_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # empty home: no user switch
+    kill = tmp_path / "switch-dir" / "kill-switch"      # only the configured path exists
+    kill.parent.mkdir(parents=True)
+    kill.write_text("stop\n")
+    repo = tmp_path / "repo"
+    store = JobStore(tmp_path / "state")
+    job = store.create("Make a small change", repo=repo, base="main", base_branch="main")
+    cfg = BuildConfig(repo=repo, work_root=tmp_path / "worktrees",
+                      kill_switch_path=str(kill))
+    out = run_job(job, store, cfg, None)
+    assert out["status"] == "parked"
+    assert "kill switch" in out["parked_reason"]
+    assert not repo.exists()
+
+
+def test_selfbuild_run_rounds_honours_configured_kill_switch_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    kill = tmp_path / "switch-dir" / "kill-switch"
+    kill.parent.mkdir(parents=True)
+    kill.write_text("stop\n")
+    repo = tmp_path / "repo"
+    store = JobStore(tmp_path / "state")
+    job = store.create("Make a small change", repo=repo, base="main", base_branch="main")
+    job["worktree"] = str(tmp_path / "wt")
+    cfg = BuildConfig(repo=repo, work_root=tmp_path / "worktrees",
+                      kill_switch_path=str(kill))
+    assert run_rounds(job, store, cfg, None) is False
+    assert job["status"] == "parked"
+    assert "kill switch" in job["parked_reason"]

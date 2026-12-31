@@ -69,6 +69,8 @@ def add_build_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-pr", action="store_true", help="commit only: do not push or open a PR")
     p.add_argument("--no-draft", action="store_true", help="open the PR ready-for-review instead of draft")
     p.add_argument("--gh-bin", default="gh")
+    p.add_argument("--kill-switch-path", default=None,
+                   help="also honour this kill-switch file (the configured security.kill_switch_path)")
     p.add_argument("--json", action="store_true", help="print one JSON object to stdout")
 
 
@@ -114,7 +116,7 @@ def config_from_args(args) -> BuildConfig:
         allow_missing_gates=args.allow_missing_gates,
         fork_remote=args.fork_remote, fork_owner=args.fork_owner,
         pr_repo=pr_repo, pr_draft=not getattr(args, "no_draft", False),
-        gh_bin=args.gh_bin,
+        gh_bin=args.gh_bin, kill_switch_path=getattr(args, "kill_switch_path", None),
     )
     if not getattr(args, "json", False):
         cfg.notify = lambda msg: print(f"[selfbuild] {msg}", file=sys.stderr, flush=True)

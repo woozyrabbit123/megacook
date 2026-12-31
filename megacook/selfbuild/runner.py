@@ -68,6 +68,7 @@ class BuildConfig:
     git_email: str = "selfbuild@localhost"
     max_artifact_chars: int = 20000    # cap on the diff handed to the security gate
     notify = None                      # callable(str) for progress lines
+    kill_switch_path: str | None = None  # security.kill_switch_path to honour (None: defaults only)
 
 
 def default_secgate_cmd() -> tuple:
@@ -468,9 +469,17 @@ def _say(cfg: BuildConfig, msg: str) -> None:
             pass
 
 
+def _kill_switch_active(cfg: BuildConfig | None) -> bool:
+    """Kill-switch check that honours a configured path when one is given."""
+    path = getattr(cfg, "kill_switch_path", None)
+    if path:
+        return kill_switch_any({"security": {"kill_switch_path": path}})
+    return kill_switch_any()
+
+
 def run_rounds(job: dict, store: JobStore, cfg: BuildConfig, worker) -> bool:
     """Worker rounds until tests pass, or the job parks.  True when built."""
-    if kill_switch_any():
+    if _kill_switch_active(cfg):
         park(job, store, "kill switch is active: refusing another worker round")
         return False
     wt = Path(job["worktree"])
@@ -849,7 +858,7 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
     """Drive one job from its checkpoint to PR (or park it with a reason)."""
     if job.get("status") in ("done", "parked", "failed", "dry-run"):
         return job
-    if kill_switch_any():
+    if _kill_switch_active(cfg):
         park(job, store, "kill switch is active: refusing to run this job")
         return job
     try:

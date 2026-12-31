@@ -1,7 +1,6 @@
 """Behavioural coverage for megacook.doctor edge cases and diagnostics."""
 from __future__ import annotations
 
-import json
 import tomllib
 
 from megacook import doctor

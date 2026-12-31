@@ -164,8 +164,52 @@ def test_selfbuild_sandbox_hides_real_home_env(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
-def test_selfbuild_sandbox_masks_other_homes_and_system_dirs(tmp_path, monkeypatch):
-    """Canaries outside tmp_path and outside $HOME are hidden by the blanket masks."""
+def test_selfbuild_sandbox_masks_real_home_when_run_home_is_elsewhere(tmp_path, monkeypatch):
+    """With a rig-like /home, a sibling home (the real user's) is masked.
+
+    The run's own home is a fake directory under tmp_path, so the real home
+    directory is a sibling: bwrap_argv must mask it per child directory and the
+    canary inside it must be unreadable, while the workdir control stays readable.
+    """
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "canary-env-key")
+    home, creds = _fake_home(tmp_path)
+    real_home = Path.home()
+    if not real_home.is_dir() or str(real_home) == str(home.resolve()):
+        pytest.skip("no separate real home directory to use as a sibling")
+    if str(real_home) in str(tmp_path):
+        pytest.skip("tmp_path is inside the real home; cannot use it as sibling")
+    fd, canary = tempfile.mkstemp(prefix=".megacook-sibling-canary-", dir=str(real_home))
+    try:
+        os.write(fd, b"SIBLING-CANARY\n")
+        os.close(fd)
+        work = tmp_path / "work"
+        work.mkdir()
+        probe, control = _install_probe(work)
+        probe_creds = [*map(str, creds), canary]
+        # Negative control: unsandboxed, every canary including the sibling one is readable.
+        proc = subprocess.run(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            cwd=str(work), capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert len([ln for ln in proc.stdout.splitlines() if ln.startswith("LEAK ")]) == len(probe_creds)
+
+        res = sandbox.run_sandboxed(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            workdir=work, home=home, timeout=60,
+        )
+        assert res.returncode == 0, res.stderr
+        _assert_blocked(res.stdout, len(probe_creds))
+    finally:
+        try:
+            os.unlink(canary)
+        except FileNotFoundError:
+            pass
+
+
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
+def test_selfbuild_sandbox_masks_var_tmp_and_megacook_system_dirs(tmp_path, monkeypatch):
+    """/var/tmp canaries are hidden by the blanket mask, not by a home mask."""
     if not os.access("/var/tmp", os.W_OK):
         pytest.skip("/var/tmp is not writable")
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "canary-env-key")
@@ -181,7 +225,6 @@ def test_selfbuild_sandbox_masks_other_homes_and_system_dirs(tmp_path, monkeypat
         work.mkdir()
         probe, control = _install_probe(work)
         probe_creds = [*map(str, tmp_creds), *map(str, other_creds)]
-        # Negative control: unsandboxed, every canary is readable.
         proc = subprocess.run(
             [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
             cwd=str(work), capture_output=True, text=True, timeout=30,

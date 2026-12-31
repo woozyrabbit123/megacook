@@ -275,6 +275,21 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     if Path("/etc/megacook").exists():
         assert _has_flag(argv, "--tmpfs", "/etc/megacook")
     assert _has_flag(argv, "--bind", str(work))
+    # Mount ordering: every mask above must come before the explicit worktree
+    # bind, because a later bwrap mount is what wins at the same path.
+    def _pos(*flag):
+        for i, part in enumerate(argv):
+            if [part, *argv[i + 1:i + len(flag)]] == list(flag):
+                return i
+        return -1
+
+    bind_pos = _pos("--bind", str(work))
+    assert bind_pos > _pos("--tmpfs", "/tmp")
+    assert bind_pos > _pos("--tmpfs", "/var/tmp")
+    for sibling in sorted(Path("/home").iterdir()) if Path("/home").is_dir() else []:
+        if sibling.is_dir() and sibling != Path("/home/someone"):
+            assert bind_pos > _pos("--tmpfs", str(sibling)), sibling
+    assert _pos("--ro-bind", "/", "/") == 1
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv
     assert "--unshare-net" not in argv  # the model API needs the network
     assert "--setenv" in argv and "HOME" in argv
@@ -455,7 +470,12 @@ def test_command_worker_runs_inside_sandbox(tmp_path):
         "print('done')\n",
         encoding="utf-8",
     )
-    w = CommandWorker([sys.executable, str(script)], sandbox=True, home=home, timeout=60)
+    # The worker binary must live outside the masked home (the sandbox masks
+    # sibling homes and only re-binds the binary, not its stdlib tree), so use
+    # the system python here rather than this suite's venv under $HOME.
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else shutil.which("python3")
+    assert py
+    w = CommandWorker([py, str(script)], sandbox=True, home=home, timeout=60)
     res = w.run_with_failover("p", workdir=work)
     assert res.ok, res.error
     assert res.sandboxed is True

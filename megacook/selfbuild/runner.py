@@ -579,11 +579,18 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
             if len(diff) > cfg.max_artifact_chars:
                 # Never hand the security gate a silently truncated diff: it would
                 # scan only the first N characters and miss whatever follows.
+                # A stale patch from an earlier run must not outlive this refusal.
+                try:
+                    patch.unlink()
+                except FileNotFoundError:
+                    pass
                 results["secgate"] = {
                     "ok": False, "rc": None, "missing": False, "verdict": "oversize",
                     "error": (f"diff is {len(diff)} chars, over the "
                               f"{cfg.max_artifact_chars}-char security-gate limit"),
                 }
+                store.event(job, "gate_oversize", gate="secgate", chars=len(diff),
+                            limit=cfg.max_artifact_chars)
                 continue
             atomic_write_text(patch, diff)
             template = cfg.secgate_cmd or default_secgate_cmd()

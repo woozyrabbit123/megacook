@@ -255,7 +255,7 @@ def test_run_gates_unknown_gate_parks_job(repo, tmp_path):
     assert job["stage"] == "built"
 
 
-def test_run_gates_all_pass_stages_gated_and_caps_patch(repo, tmp_path):
+def test_run_gates_all_pass_stages_gated_and_writes_full_patch(repo, tmp_path):
     (repo / "calc.py").write_text("x" * 100, encoding="utf-8")
     store, job = prep_job(tmp_path, repo, stage="built")
     secgate_log = repo / "secgate.argv"
@@ -287,6 +287,9 @@ def test_run_gates_all_pass_stages_gated_and_caps_patch(repo, tmp_path):
 def test_run_gates_oversized_diff_parks_instead_of_truncating(repo, tmp_path):
     (repo / "calc.py").write_text("x" * 100, encoding="utf-8")
     store, job = prep_job(tmp_path, repo, stage="built")
+    # a patch file left over from an earlier run must not survive the refusal
+    stale = store.jobs_dir / f"{job['id']}.diff"
+    stale.write_text("stale earlier diff", encoding="utf-8")
     ran = repo / "secgate.ran"
     secgate = write_exec(tmp_path / "secgate", f"#!/bin/sh\ntouch {ran}\nexit 0\n")
     cfg = make_cfg(repo, tmp_path, gates=("secgate",),
@@ -302,6 +305,8 @@ def test_run_gates_oversized_diff_parks_instead_of_truncating(repo, tmp_path):
     row = job["gates"]["secgate"]
     assert row["ok"] is False and row["verdict"] == "oversize"
     assert "over the 20-char security-gate limit" in row["error"]
+    oversize = [e for e in job["events"] if e.get("kind") == "gate_oversize"]
+    assert oversize and oversize[-1]["gate"] == "secgate" and oversize[-1]["limit"] == 20
 
 
 def test_run_gates_diff_exactly_at_limit_is_scanned(repo, tmp_path):

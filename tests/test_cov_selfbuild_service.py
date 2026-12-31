@@ -263,7 +263,9 @@ def test_run_sends_stopping_and_reraises_unexpected_error(tmp_path, monkeypatch)
     assert seen.count("STOPPING=1") >= 1
 
 
-def test_run_swallows_notify_failure_while_reraising_original_failure(tmp_path, monkeypatch):
+def test_run_notify_failure_during_stopping_is_swallowed_and_notify_error_propagates(
+        tmp_path, monkeypatch):
+    """service.py lets a failing first STOPPING notify replace the original loop error."""
     cfg = make_cfg(tmp_path)
     stop_attempts = []
 
@@ -278,4 +280,5 @@ def test_run_swallows_notify_failure_while_reraising_original_failure(tmp_path, 
     monkeypatch.setattr(svc, "next_job", lambda: (_ for _ in ()).throw(ValueError("original")))
     with pytest.raises(RuntimeError, match="notify socket gone"):
         svc.run()
+    # First STOPPING comes from the inner finally, the second from the outer handler.
     assert len(stop_attempts) == 2

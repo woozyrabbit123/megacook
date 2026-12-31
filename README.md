@@ -167,7 +167,8 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
 No card, no paid key, no top-up. The shipped configuration enables only the built-in
 free providers (openrouter, groq, cloudflare, gemini) and refuses every paid provider
 such as nous. Every model must be declared `free = true`, and OpenRouter model IDs must
-end in `:free`.
+end in `:free` — except OpenRouter's own auto free router, `openrouter/free` (exact id
+only; it must also be declared `training = true` with `no_personal_context = true`).
 
 **With zero keys** (no provider key in the environment and no `~/.config/megacook/env`)
 the configuration still validates and the router starts, but a request has nothing to

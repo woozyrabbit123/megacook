@@ -153,3 +153,30 @@ def test_plain_text_is_unchanged_by_the_format_strip():
     assert local_only_private(_body("our health endpoint returns 500"), CFG) is False
     assert redact_patterns("mail alice@example.com now",
                            redaction_patterns(None)) == "mail [REDACTED] now"
+
+
+# A raw pass that already substituted a visible prefix (sk- + 24 chars, ghp_ +
+# 30 chars) used to leave a hidden suffix with no pattern left to find, because
+# the folded re-scan was skipped once the raw pass had changed the string.
+def test_partial_raw_mask_does_not_hide_a_zero_width_suffix_of_a_key():
+    text = "sk-" + "a" * 24 + "\u200b" + "SECRETSUFFIXabcdef1234"
+    assert redact_patterns(text, redaction_patterns(None)) == "[REDACTED]"
+
+
+def test_partial_raw_mask_does_not_hide_a_zero_width_suffix_next_to_an_email():
+    text = ("sk-" + "a" * 24 + "\u200b" + "SECRETSUFFIXabcdef1234"
+            + " mail me@example.com")
+    assert redact_patterns(text, redaction_patterns(None)) == "[REDACTED]"
+
+
+def test_partial_raw_mask_does_not_hide_a_zero_width_suffix_of_a_ghp_token():
+    text = "ghp_" + "A" * 30 + "\u200b" + "ZZZZZZ"
+    assert redact_patterns(text, redaction_patterns(None)) == "[REDACTED]"
+
+
+def test_partial_raw_mask_fix_does_not_widen_plain_redaction():
+    # Control: with no invisible character the folded re-scan must not fire, so
+    # a plain secret is masked in place and the rest of the string survives.
+    out = redact_patterns("key sk-" + "a" * 24 + " and mail me@example.com",
+                          redaction_patterns(None))
+    assert out == "key [REDACTED] and mail [REDACTED]"

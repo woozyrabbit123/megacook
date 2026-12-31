@@ -293,16 +293,9 @@ daily = 200
 # OpenCode Go Plus (flat subscription; OPENCODE_GO_API_KEY in ~/.config/megacook/env).
 # Verified base endpoint https://opencode.ai/zen/go/v1. The router sends its own
 # User-Agent: megacook/<ver> (+opencode-go) and a stable x-opencode-session header
-# per conversation (a missing header is HTTP 400). Only the five verified Go Plus
-# model ids are accepted; a paid Zen-only id is refused by the allowlist in config.py.
-# beam-contributor and iceman-contributor-free TRAIN on request data (training = true):
-# they only ever receive a labelled public request (x-megacook-content-source:
-# code|technical|public_doc) that passes the credential / ID / address / bank /
-# health hard filter in privacy.TRAINING_BLOCK_PATTERNS. They are limited-time: a
-# 400/404 model-not-found answer marks only that model unavailable for an hour
-# (MODEL_UNAVAILABLE_TTL_SECONDS), never the provider.
-# The provider is no_personal_context because it carries training-enabled models;
-# it can never be listed in security.private_providers. Keep max_concurrency <= 3 to
+# Only the two verified non-training Go Plus model ids are accepted; a paid
+# Zen-only id and training-enabled contributor ids are refused by the allowlist.
+# The provider stays no_personal_context = true. Keep max_concurrency <= 3 to
 # stay inside the Go allowance; back off at 80% usage and ring at 90%.
 # Ships disabled: set enabled = true (and add OPENCODE_GO_API_KEY to ~/.config/megacook/env) to use it.
 [providers.opencode-go]
@@ -317,14 +310,6 @@ reset_timezone = "UTC"
 reset_time = "00:00"
 
 [[providers.opencode-go.models]]
-id = "muse-ember-1.1"
-free = true
-rpm = 4
-daily = 100
-min_output_tokens = 512     # reasoning model: tiny caps return null content
-max_output_tokens = 2048
-
-[[providers.opencode-go.models]]
 id = "hy4-flash"
 free = true
 rpm = 4
@@ -335,20 +320,6 @@ id = "deepseek-v4.1-flash"
 free = true
 rpm = 4
 daily = 100
-
-[[providers.opencode-go.models]]
-id = "beam-contributor"
-free = true
-rpm = 4
-daily = 100
-training = true
-
-[[providers.opencode-go.models]]
-id = "iceman-contributor-free"
-free = true
-rpm = 4
-daily = 100
-training = true
 
 [routing]
 enabled = true

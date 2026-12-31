@@ -360,3 +360,53 @@ def test_single_word_marker_does_not_match_across_word_joins():
     # the marker itself still matches, including with a hidden split
     assert local_only_private(_body("Sam is here"), cfg) is True
     assert local_only_private(_body("s\u2800am"), cfg) is True
+
+
+# --- #214 review round 3 (Sentinel 18:47Z) ----------------------------------
+# A mixed-role splitter in the middle of a sentence: the phrase is split inside a
+# word AND its gap to the FOLLOWING word is hidden ("my h<U+0300>ealth<U+200B>record
+# is bad").  The compact reading glues the tail ("myhealthrecordisbad"), so the
+# trailing \b of every phrase pattern failed, and the spaced reading split inside
+# words ("my h ealth record").  The letter-gapped phrase patterns are matched
+# against the spaced reading, where the boundaries still hold as spaces.
+def test_mixed_role_splitter_in_a_sentence_keeps_the_plain_verdict():
+    for text, plain in (
+        ("my h\u0300ealth\u200brecord is bad", "my health record is bad"),
+        ("universal c\u0300redit\u200baward", "universal credit award"),
+        ("the fit n\u0300ote\u200bcovers six weeks", "the fit note covers six weeks"),
+        ("please read her m\u0300edication\u200bnow", "please read her medication now"),
+        ("send the nhs l\u0300etter\u200bnow", "send the nhs letter now"),
+    ):
+        assert local_only_private(_body(plain), CFG) is True, plain
+        assert local_only_private(_body(text), CFG) is True, text
+        assert content_private(_body(text), CFG) is content_private(_body(plain), CFG)
+        assert (training_data_ok(_body(text), CODE, CFG, "public")
+                is training_data_ok(_body(plain), CODE, CFG, "public")), text
+
+
+@pytest.mark.parametrize("phrase", MIXED_ROLE_PHRASES)
+@pytest.mark.parametrize("gap,inner", MIXED_ROLE_SPLITTERS)
+def test_mixed_role_phrase_followed_by_a_hidden_gapped_word(phrase, gap, inner):
+    plain = _body(phrase + " is bad")
+    hidden = _body(_hide_mixed(phrase, gap, inner) + gap + "is bad")
+    assert local_only_private(plain, CFG) is True, phrase
+    assert local_only_private(hidden, CFG) is True, phrase
+    assert content_private(hidden, CFG) is content_private(plain, CFG), phrase
+    assert (training_data_ok(hidden, CODE, CFG, "public")
+            is training_data_ok(plain, CODE, CFG, "public")), phrase
+
+
+def test_mixed_role_splitter_in_a_sentence_keeps_software_text_public():
+    for text in ("my h\u0300ealth\u200bendpoint returns 500",
+                 "my c\u0300ondition\u200bvariable is None",
+                 "my server h\u0300ealth\u200bcheck"):
+        assert local_only_private(_body(text), CFG) is False, text
+
+
+def test_gapped_phrase_scan_is_linear_on_a_long_non_ascii_token():
+    import time
+    text = "my " + "a" * 16000 + "\u0300"
+    start = time.monotonic()
+    assert local_only_private(_body(text), CFG) is False
+    assert content_private(_body(text), CFG) is False
+    assert time.monotonic() - start < 2.0

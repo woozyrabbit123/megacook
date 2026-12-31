@@ -86,33 +86,44 @@ TECHNICAL_FOLLOWER = (
 # Signals that keep a request on security.private_providers even after masking.
 # Health and benefits documents must never reach a public provider, masked or
 # not: masking is lossy, and [REDACTED] does not make a medical record public.
-LOCAL_ONLY_PATTERNS = (
-    MEDICAL_CONTEXT_PATTERN,
+# Health and benefits documents, by name.  Shared by the local-only gate and the
+# training filter so the two lists cannot drift apart.
+HEALTH_BENEFITS_DOCUMENT_PATTERN = (
     r"(?i)\b(?:fit\s*note|sick\s*note|benefit\s*letter|benefits\s*award|benefit\s*award|"
     r"disability\s*living\s*allowance|attendance\s*allowance|personal\s*independence\s*payment|"
     r"universal\s*credit|housing\s*benefit|patient\s*record|nhs\s*letter|"
     # Category, not just named schemes: other benefits/health paperwork.
     r"work\s*capability\s*assessment|benefit\s*claim|benefits\s*claim|benefits\s*decision|"
     r"dwp\s*letter|jobseeker'?s?\s*allowance|medical\s*report|medical\s*evidence|"
-    r"sick\s*pay|statutory\s*sick\s*pay)\b",
-    # Possessive personal health statements ("my health", "her medication",
-    # "his condition") stay local-only. Only a short list of modifiers may sit
-    # between the possessive and the health word, so software text such as
-    # "my server health check" or "my condition variable is None" stays public.
+    r"sick\s*pay|statutory\s*sick\s*pay)\b"
+)
+# Possessive personal health statements ("my health", "her medication", "his
+# condition") stay local-only. Only a short list of modifiers may sit between the
+# possessive and the health word, so software text such as "my server health
+# check" or "my condition variable is None" stays public.
+LOCAL_ONLY_PERSONAL_PATTERN = (
     r"(?i)\b(?:my|his|her|their|our|your)\s*"
     r"(?:(?:own|mental|physical|general|current|overall|recent|daily|new|"
     r"old|bad|chronic|ongoing)\s*)?"
     r"(?:health|medical|illness|disability|condition|medication|meds|symptoms?|"
     r"treatment|diagnosis|prescription|hospital|gp|doctor|surgery)\b"
-    + TECHNICAL_FOLLOWER,
-    # Legal matters: representation, proceedings and records, with the same
-    # technical-follower guard so "court date field" and "criminal record
-    # lookup API" stay public.
+    + TECHNICAL_FOLLOWER
+)
+# Legal matters: representation, proceedings and records, with the same
+# technical-follower guard so "court date field" and "criminal record lookup API"
+# stay public.
+LOCAL_ONLY_LEGAL_PATTERN = (
     r"(?i)\b(?:solicitor|barrister|tribunal|court\s*(?:date|hearing|order|"
     r"summons|judg(?:e)?\s?ment|bail)|legal\s*aid|legal\s*advice|small\s*claims|"
     r"criminal\s*record|dbs\s*check|police\s*caution|restraining\s*order|"
     r"custody\s*dispute|child\s*arrangement)\b"
-    + TECHNICAL_FOLLOWER,
+    + TECHNICAL_FOLLOWER
+)
+LOCAL_ONLY_PATTERNS = (
+    MEDICAL_CONTEXT_PATTERN,
+    HEALTH_BENEFITS_DOCUMENT_PATTERN,
+    LOCAL_ONLY_PERSONAL_PATTERN,
+    LOCAL_ONLY_LEGAL_PATTERN,
 )
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
 # A deployed config still lists them under security.private_patterns, so they are
@@ -231,6 +242,78 @@ def _space_hiding(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out) if changed else text
+
+
+def _letter_gapped(source: str) -> str:
+    r"""Copy of a regex source where literal words allow spaces between letters.
+
+    On the spaced reading every hiding character has become a space, so a phrase
+    with one hiding character inside a word and another between words
+    ("my h<U+0300>ealth<U+200B>record") reads as "my h ealth record".  A phrase
+    pattern matches that reading only if a space may sit between the letters of
+    a word.  Regex syntax (escapes, character classes, group prefixes,
+    quantifiers) is copied through untouched, so \b anchors, (?i) flags and the
+    technical-follower lookahead keep their meaning.
+    """
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            out.append(source[i:i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and source[j] == "^":
+                j += 1
+            if j < n and source[j] == "]":
+                j += 1
+            while j < n and source[j] != "]":
+                if source[j] == "\\":
+                    j += 1
+                j += 1
+            out.append(source[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "(" and source.startswith("(?", i):
+            j = i + 2
+            while j < n and source[j] not in ":)=!<":
+                j += 1
+            while j < n and source[j] in ":=!<":
+                j += 1
+            out.append(source[i:j])
+            i = j
+            continue
+        if ch == "{":
+            j = source.find("}", i)
+            if j != -1:
+                out.append(source[i:j + 1])
+                i = j + 1
+                continue
+        if ch.isascii() and ch.isalpha() and ch.islower():
+            j = i
+            while (j < n and source[j].isascii() and source[j].isalpha()
+                   and source[j].islower()):
+                j += 1
+            out.append("\\s*".join(source[i:j]))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# Phrase patterns (words, not tokens) and their letter-gapped copies.  The gapped
+# copy is only ever matched against the spaced reading, where hiding characters
+# have become spaces; \b anchors still hold there because the gaps stay as spaces.
+GAPPED_PHRASE_PATTERNS = {
+    MEDICAL_CONTEXT_PATTERN: _letter_gapped(MEDICAL_CONTEXT_PATTERN),
+    HEALTH_BENEFITS_DOCUMENT_PATTERN: _letter_gapped(HEALTH_BENEFITS_DOCUMENT_PATTERN),
+    LOCAL_ONLY_PERSONAL_PATTERN: _letter_gapped(LOCAL_ONLY_PERSONAL_PATTERN),
+    LOCAL_ONLY_LEGAL_PATTERN: _letter_gapped(LOCAL_ONLY_LEGAL_PATTERN),
+}
 
 
 def fold_for_match(text, *, as_space: bool = False, mark_camel: bool = False):
@@ -564,6 +647,13 @@ def content_private(body, cfg) -> bool:
         readings = camel_scans if "\\s*" in pattern else scans
         if any(re.search(pattern, reading, re.I) for reading in readings):
             return True
+        # Mixed-role splitters leave a phrase glued to the next word in every
+        # reading above ("my healthrecord is bad"); on the spaced reading it
+        # reads "my h ealth record is bad", which the letter-gapped copy of the
+        # phrase pattern matches with its word boundaries intact.
+        gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+        if gapped and not scan.isascii() and re.search(gapped, camel_scans[1], re.I):
+            return True
     return False
 
 
@@ -587,11 +677,21 @@ def local_only_private(body, cfg) -> bool:
             if _term_in_variants(folded_marker, normalised_variants):
                 return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
-    for normalised in _normalised_variants(scan):
+    variants = _normalised_variants(scan)
+    for normalised in variants:
         if not normalised:
             continue
         for pattern in LOCAL_ONLY_PATTERNS:
             if re.search(pattern, normalised, re.I):
+                return True
+    if not scan.isascii() and variants[1]:
+        # Mixed-role splitters ("my h<U+0300>ealth<U+200B>record is bad") glue the
+        # phrase to the next word in every reading; on the spaced reading the
+        # phrase is "my h ealth record is bad", so the letter-gapped copy of the
+        # phrase patterns matches it with its word boundaries intact.
+        for pattern in LOCAL_ONLY_PATTERNS:
+            gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+            if gapped and re.search(gapped, variants[1], re.I):
                 return True
     return False
 
@@ -623,9 +723,7 @@ TRAINING_BLOCK_PATTERNS = CREDENTIAL_PATTERNS + (
     r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Cl|Way|Court|Ct|"
     r"Place|Pl|Terrace|Crescent|Cres|Gardens|Grove|Hill)\b",
     # Health / benefits documents.
-    r"(?i)\b(?:fit\s*note|sick\s*note|benefit\s*letter|benefits\s*award|benefit\s*award|"
-    r"disability\s*living\s*allowance|attendance\s*allowance|personal\s*independence\s*payment|"
-    r"universal\s*credit|housing\s*benefit|patient\s*record|nhs\s*letter)\b",
+    HEALTH_BENEFITS_DOCUMENT_PATTERN,
 )
 
 
@@ -786,6 +884,9 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
     for pattern in TRAINING_BLOCK_PATTERNS:
         cand = camel_readings if "\\s*" in pattern else readings
         if any(re.search(pattern, reading) for reading in cand):
+            return False
+        gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+        if gapped and not scan.isascii() and re.search(gapped, camel_readings[1]):
             return False
     return True
 

@@ -172,9 +172,10 @@ class JobStore:
     def all(self) -> list[dict]:
         """Every readable job, oldest first; skips corrupt JSON and non-job files.
 
-        A job is a dict with a string ``id`` and a ``stage`` in ``STAGES``
-        (the same shape ``load`` requires), so stray lists/scalars or partial
-        dicts in ``jobs/`` cannot crash the sort or leak into listings.
+        A job is a dict whose string ``id`` matches its filename and whose
+        ``stage`` is in ``STAGES`` (the same shape ``load`` requires), so stray
+        lists/scalars or partial dicts in ``jobs/`` cannot crash the sort or
+        leak into listings.
         """
         jobs = []
         for path in sorted(self.jobs_dir.glob("*.json")):
@@ -183,9 +184,9 @@ class JobStore:
             except (OSError, ValueError):
                 continue
             if (isinstance(data, dict) and isinstance(data.get("id"), str)
-                    and data["id"] and data.get("stage") in STAGES):
+                    and data["id"] == path.stem and data.get("stage") in STAGES):
                 jobs.append(data)
-        jobs.sort(key=lambda j: (j.get("created_at") or "", j.get("id") or ""))
+        jobs.sort(key=lambda j: (str(j.get("created_at") or ""), j.get("id") or ""))
         return jobs
 
     def find_by_request(self, request: str) -> dict | None:

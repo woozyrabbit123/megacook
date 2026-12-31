@@ -33,6 +33,8 @@ def test_all_active_and_read_status_skip_non_job_json(tmp_path):
     write_raw(store, "sb-int-id", {"id": 7, "stage": "queued", "status": "active"})
     write_raw(store, "sb-bad-stage", {"id": "sb-bad-stage", "stage": "bogus",
                                       "status": "active"})
+    write_raw(store, "sb-mismatch", {"id": "sb-other", "stage": "queued",
+                                     "status": "active"})
     # Existing behaviour: corrupt JSON is still skipped.
     store.path("sb-corrupt").write_text("{not valid json", encoding="utf-8")
 
@@ -44,3 +46,16 @@ def test_all_active_and_read_status_skip_non_job_json(tmp_path):
 
     status = read_status(store)
     assert [j["id"] for j in status["jobs"]] == [early["id"], late["id"]]
+
+
+def test_all_tolerates_non_string_created_at(tmp_path):
+    store = make_store(tmp_path)
+    good = store.create("Normal job", now="2026-01-01T00:00:00Z")
+    odd = store.path("sb-odd")
+    odd.write_text(json.dumps({"id": "sb-odd", "stage": "queued",
+                               "status": "active", "created_at": 123}),
+                   encoding="utf-8")
+
+    jobs = store.all()
+
+    assert [j["id"] for j in jobs] == ["sb-odd", good["id"]]

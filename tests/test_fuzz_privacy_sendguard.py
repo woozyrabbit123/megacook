@@ -222,3 +222,71 @@ def test_accented_letters_do_not_become_word_breaks():
     # ordinary accented prose is not read as a split phrase or a hidden token.
     assert local_only_private(_body("café note"), CFG) is False
     assert training_data_ok(_body("café note about the deploy"), CODE, CFG, "public") is True
+
+
+# A phrase hidden with two splitters at once -- one standing in for the word
+# gap, one inside a word ("fit<U+2800>no<U+0300>te") -- matched neither the
+# joined reading ("fitnote") nor the spaced one ("fit no te"), so both gates
+# let it through.  The compact reading (hiding characters AND whitespace both
+# removed) is scanned now, and the multi-word health/benefits/legal phrase
+# patterns allow their inter-word gaps to be absent.
+MIXED_ROLE_PHRASES = [
+    "fit note", "sick note", "benefit letter", "benefits award", "benefit award",
+    "disability living allowance", "attendance allowance",
+    "personal independence payment", "universal credit", "housing benefit",
+    "patient record", "nhs letter", "work capability assessment",
+    "benefit claim", "benefits claim", "benefits decision", "dwp letter",
+    "jobseeker's allowance", "medical report", "medical evidence", "sick pay",
+    "statutory sick pay",
+    "my health", "my medication", "my diagnosis", "my prescription",
+    "my medical", "her condition", "his symptoms", "their treatment",
+    "legal aid", "legal advice", "small claims", "criminal record",
+    "dbs check", "police caution", "restraining order", "custody dispute",
+    "child arrangement", "court hearing",
+]
+MIXED_ROLE_SPLITTERS = [("\u2800", "\u0300"), ("\u0300", "\u2800"),
+                        ("\U000E0100", "\u2800"), ("\u200b", "\u0300")]
+
+
+def _hide_mixed(phrase, gap, inner):
+    """Split every word gap with `gap` and split each later word with `inner`."""
+    words = phrase.split(" ")
+    return words[0] + "".join(gap + w[0] + inner + w[1:] for w in words[1:])
+
+
+@pytest.mark.parametrize("phrase", MIXED_ROLE_PHRASES)
+@pytest.mark.parametrize("gap,inner", MIXED_ROLE_SPLITTERS)
+def test_mixed_role_splitters_keep_the_plain_verdict(phrase, gap, inner):
+    plain = _body(phrase)
+    hidden = _body(_hide_mixed(phrase, gap, inner))
+    assert local_only_private(plain, CFG) is True
+    assert local_only_private(hidden, CFG) is True
+    assert content_private(hidden, CFG) is content_private(plain, CFG)
+    assert (training_data_ok(hidden, CODE, CFG, "public")
+            is training_data_ok(plain, CODE, CFG, "public"))
+
+
+def test_mixed_role_splitter_cannot_hide_a_blocked_document_phrase():
+    # The exact shapes from the post-merge review of #213.
+    for text in ("fit\u2800no\u0300te", "universal\u2800cre\u0300dit award",
+                 "nhs\u2800le\u0300tter"):
+        assert training_data_ok(_body(text), CODE, CFG, "public") is False
+        assert local_only_private(_body(text), CFG) is True
+
+
+def test_mixed_role_splitter_cannot_hide_a_personal_health_statement():
+    for text, plain in (("my\u0300h\u0300ealth has been bad", "my health has been bad"),
+                        ("my\u2800diag\u0300nosis", "my diagnosis"),
+                        ("my\u2800medi\u2800cation", "my medication")):
+        assert local_only_private(_body(text), CFG) is True
+        assert content_private(_body(text), CFG) is content_private(_body(plain), CFG)
+        assert (training_data_ok(_body(text), CODE, CFG, "public")
+                is training_data_ok(_body(plain), CODE, CFG, "public"))
+
+
+def test_mixed_role_splitter_does_not_flag_software_health_text():
+    # The technical-follower guard must survive the compact reading too, or
+    # every hidden "health endpoint" would be wrongly held back.
+    assert local_only_private(_body("my\u2800h\u0300ealth endpoint returns 500"), CFG) is False
+    assert local_only_private(_body("my\u2800c\u0300ondition variable is None"), CFG) is False
+    assert local_only_private(_body("my server\u2800h\u0300ealth check"), CFG) is False

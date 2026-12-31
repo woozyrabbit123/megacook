@@ -34,10 +34,10 @@ PHONE_NUMBER_PATTERN = (
 # only count with personal or clinical context: "my diagnosis", "the GP's
 # prescription", "diagnosis for her".
 MEDICAL_CONTEXT_PATTERN = (
-    r"\b(?:medical record|universal credit|personal independence payment|housing benefit)\b"
+    r"\b(?:medical\s*record|universal\s*credit|personal\s*independence\s*payment|housing\s*benefit)\b"
     r"|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)"
-    r"\s+(?:[a-z'-]+\s+){0,2}(?:diagnosis|prescription)\b"
-    r"|\b(?:diagnosis|prescription)\s+(?:of|for)\s+(?:me|him|her|them|my|his|their|your|the patient)\b"
+    r"\s*(?:[a-z'-]+\s*){0,2}(?:diagnosis|prescription)\b"
+    r"|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the patient)\b"
 )
 DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
@@ -74,7 +74,7 @@ TECHNICAL_FOLLOWER = (
     # status got worse", "my health test results", "my medical tests" are
     # personal disclosures and must stay local-only; a service phrase is already
     # covered by endpoint/check/probe/monitor/metric.
-    r"(?!\s*(?:[a-z'-]+\s+){0,1}(?:check|checks|endpoint|endpoints|probe|"
+    r"(?!\s*(?:[a-z'-]+\s*){0,1}(?:check|checks|endpoint|endpoints|probe|"
     r"monitor|metric|metrics|api|field|fields|column|columns|schema|"
     r"object|objects|model|models|class|dataset|datasets|example|"
     r"examples|fixture|mock|parser|validator|variable|statement|flag|lookup|"
@@ -88,30 +88,30 @@ TECHNICAL_FOLLOWER = (
 # not: masking is lossy, and [REDACTED] does not make a medical record public.
 LOCAL_ONLY_PATTERNS = (
     MEDICAL_CONTEXT_PATTERN,
-    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
-    r"disability living allowance|attendance allowance|personal independence payment|"
-    r"universal credit|housing benefit|patient record|nhs letter|"
+    r"(?i)\b(?:fit\s*note|sick\s*note|benefit\s*letter|benefits\s*award|benefit\s*award|"
+    r"disability\s*living\s*allowance|attendance\s*allowance|personal\s*independence\s*payment|"
+    r"universal\s*credit|housing\s*benefit|patient\s*record|nhs\s*letter|"
     # Category, not just named schemes: other benefits/health paperwork.
-    r"work capability assessment|benefit claim|benefits claim|benefits decision|"
-    r"dwp letter|jobseeker'?s? allowance|medical report|medical evidence|"
-    r"sick pay|statutory sick pay)\b",
+    r"work\s*capability\s*assessment|benefit\s*claim|benefits\s*claim|benefits\s*decision|"
+    r"dwp\s*letter|jobseeker'?s?\s*allowance|medical\s*report|medical\s*evidence|"
+    r"sick\s*pay|statutory\s*sick\s*pay)\b",
     # Possessive personal health statements ("my health", "her medication",
     # "his condition") stay local-only. Only a short list of modifiers may sit
     # between the possessive and the health word, so software text such as
     # "my server health check" or "my condition variable is None" stays public.
-    r"(?i)\b(?:my|his|her|their|our|your)\s+"
+    r"(?i)\b(?:my|his|her|their|our|your)\s*"
     r"(?:(?:own|mental|physical|general|current|overall|recent|daily|new|"
-    r"old|bad|chronic|ongoing)\s+)?"
+    r"old|bad|chronic|ongoing)\s*)?"
     r"(?:health|medical|illness|disability|condition|medication|meds|symptoms?|"
     r"treatment|diagnosis|prescription|hospital|gp|doctor|surgery)\b"
     + TECHNICAL_FOLLOWER,
     # Legal matters: representation, proceedings and records, with the same
     # technical-follower guard so "court date field" and "criminal record
     # lookup API" stay public.
-    r"(?i)\b(?:solicitor|barrister|tribunal|court\s+(?:date|hearing|order|"
-    r"summons|judg(?:e)?\s?ment|bail)|legal aid|legal advice|small claims|"
-    r"criminal record|dbs check|police caution|restraining order|"
-    r"custody dispute|child arrangement)\b"
+    r"(?i)\b(?:solicitor|barrister|tribunal|court\s*(?:date|hearing|order|"
+    r"summons|judg(?:e)?\s?ment|bail)|legal\s*aid|legal\s*advice|small\s*claims|"
+    r"criminal\s*record|dbs\s*check|police\s*caution|restraining\s*order|"
+    r"custody\s*dispute|child\s*arrangement)\b"
     + TECHNICAL_FOLLOWER,
 )
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
@@ -261,21 +261,45 @@ def normalise_for_match(text, *, as_space: bool = False):
     return MATCH_SEPARATOR_RE.sub(" ", text).strip()
 
 
+def _term_in_variants(folded: str, variants) -> bool:
+    """True when a folded term is in any reading, compacting multi-word terms.
+
+    A multi-word phrase split with two hiding characters ("fit<U+2800>no<U+0300>te")
+    only appears in the compact reading, so its own folded form is compacted too.
+    Single-word terms are never compacted: they would match across word joins.
+    """
+    if not folded:
+        return False
+    if any(folded in variant for variant in variants):
+        return True
+    if " " in folded:
+        compact = folded.replace(" ", "")
+        if compact and any(compact in variant for variant in variants):
+            return True
+    return False
+
+
 def _normalised_variants(text: str) -> tuple[str, ...]:
     """normalise_for_match with hiding characters read as joiners AND separators.
 
     Removing them joins a token split inside a word ("medi<U+2800>cation",
     "sk-<U+0300>ABC"); spacing them keeps the gap between words ("my<U+2800>health",
-    "fit<U+0300>note").  One reading alone hides the other's match, so both
-    are scanned.  ASCII text has no hiding characters and needs only one.
+    "fit<U+0300>note").  A phrase that uses hiding characters in BOTH roles
+    ("fit<U+2800>no<U+0300>te") matches neither reading, so the compact reading
+    (hiding characters and whitespace both removed: "fitnote") is scanned too;
+    the phrase patterns allow their inter-word gaps to be absent.  ASCII text
+    has no hiding characters and needs only the joined reading.
     """
     joined = normalise_for_match(text)
     if isinstance(text, str) and text.isascii():
         return (joined,)
+    variants = [joined]
     separated = normalise_for_match(text, as_space=True)
-    if separated == joined:
-        return (joined,)
-    return (joined, separated)
+    compact = re.sub(r"\s+", "", joined)
+    for variant in (separated, compact):
+        if variant and variant not in variants:
+            variants.append(variant)
+    return tuple(variants)
 
 
 def _is_text_content_part(part) -> bool:
@@ -498,16 +522,12 @@ def content_private(body, cfg) -> bool:
         return True
     for term in terms:
         folded = normalise_for_match(term)
-        if term.lower() in lowered or (
-            folded and any(folded in variant for variant in normalised_variants)
-        ):
+        if term.lower() in lowered or _term_in_variants(folded, normalised_variants):
             return True
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded = normalise_for_match(marker)
-            if marker.lower() in lowered or (
-                folded and any(folded in variant for variant in normalised_variants)
-            ):
+            if marker.lower() in lowered or _term_in_variants(folded, normalised_variants):
                 return True
     patterns = effective_private_patterns(sec.get("private_patterns"))
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
@@ -515,6 +535,10 @@ def content_private(body, cfg) -> bool:
     spaced = normalise_for_match(scan, as_space=True)
     if spaced not in scans:
         scans.append(spaced)
+    if not scan.isascii():
+        compact = re.sub(r"\s+", "", fold_for_match(scan))
+        if compact not in scans:
+            scans.append(compact)
     for pattern in patterns:
         if any(re.search(pattern, s, re.I) for s in scans):
             return True
@@ -538,9 +562,7 @@ def local_only_private(body, cfg) -> bool:
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded_marker = normalise_for_match(marker)
-            if folded_marker and any(
-                folded_marker in variant for variant in normalised_variants
-            ):
+            if _term_in_variants(folded_marker, normalised_variants):
                 return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
     for normalised in _normalised_variants(scan):
@@ -577,9 +599,9 @@ TRAINING_BLOCK_PATTERNS = CREDENTIAL_PATTERNS + (
     r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Cl|Way|Court|Ct|"
     r"Place|Pl|Terrace|Crescent|Cres|Gardens|Grove|Hill)\b",
     # Health / benefits documents.
-    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
-    r"disability living allowance|attendance allowance|personal independence payment|"
-    r"universal credit|housing benefit|patient record|nhs letter)\b",
+    r"(?i)\b(?:fit\s*note|sick\s*note|benefit\s*letter|benefits\s*award|benefit\s*award|"
+    r"disability\s*living\s*allowance|attendance\s*allowance|personal\s*independence\s*payment|"
+    r"universal\s*credit|housing\s*benefit|patient\s*record|nhs\s*letter)\b",
 )
 
 
@@ -722,12 +744,16 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
     # keeps its gap ("fit<U+0300>note").
     visible = strip_invisible_nfkc(scan)
     spaced = re.sub(r"\s+", " ", strip_invisible_nfkc(scan, as_space=True))
+    readings = [scan, visible, spaced]
+    if not scan.isascii():
+        # Mixed-role splitters ("fit<U+2800>no<U+0300>te") only match when the
+        # hiding characters and the whitespace are both gone; the phrase
+        # patterns have optional inter-word gaps so they match here too.
+        compact = re.sub(r"\s+", "", visible)
+        if compact not in readings:
+            readings.append(compact)
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if (
-            re.search(pattern, scan)
-            or re.search(pattern, visible)
-            or re.search(pattern, spaced)
-        ):
+        if any(re.search(pattern, reading) for reading in readings):
             return False
     return True
 

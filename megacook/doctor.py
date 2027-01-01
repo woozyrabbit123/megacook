@@ -753,12 +753,13 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None,
         if not str(merged.get(k, "")).strip():
             merged[k] = v
 
-    cpath = config_path(config_file, env=base_env)
+    cpath = None
     cfg = None
     raw = None
     config_error = None
     source = "file"
     try:
+        cpath = config_path(config_file, env=base_env)
         cfg = load(cpath)
     except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permission errors
         config_error = f"{type(e).__name__}: {e}"
@@ -989,7 +990,7 @@ def collect_secrets(config_file=None, env=None, env_file=None) -> list:
     envfile = load_env_file(env_file)
     names = _secret_names({})
     try:
-        with open(config_path(config_file), "rb") as fh:
+        with open(config_path(config_file, env=base_env), "rb") as fh:
             raw = tomllib.load(fh)
         providers = raw.get("providers") if isinstance(raw, dict) else {}
         if isinstance(providers, dict):

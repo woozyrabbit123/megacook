@@ -56,6 +56,7 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 import os
 import re
 import socket
@@ -77,6 +78,14 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_PROMPT_BYTES = 32 * 1024
 MAX_ANSWER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 256 * 1024
+# Client-side reply caps.  Legitimate queue replies are one job record
+# (32 KiB prompt + 64 KiB answer) or a status list of small rows, and LLM
+# answers are truncated to MAX_ANSWER_BYTES downstream, so 8 MiB is generous
+# headroom that still stops a broken/hostile endpoint OOMing the client with
+# an endless or Content-Length-lying body.  Error bodies only ever surface a
+# short message, so they get a much smaller cap.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_ERROR_BYTES = 64 * 1024
 MAX_TEXT_FIELD = 256
 HISTORY_LIMIT = 24
 JOB_STATES = ("pending", "leased", "done", "failed")
@@ -657,6 +666,85 @@ class QueueHTTPServer(http.server.ThreadingHTTPServer):
 
 
 # --------------------------------------------------------------------- client
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: urllib copies the Authorization header to the
+    redirect target, so following one would hand the queue/LLM bearer token
+    (and, on a re-POST, the prompt) to whatever host the 30x names.
+    Returning None makes urllib raise HTTPError for the 30x instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _validate_http_url(url, field):
+    """Return (url, parsed) for a usable http(s) base URL, else ValueError.
+
+    The default urllib opener also speaks file:/ftp:/data:, so without this
+    a mistyped or planted base URL reads local files as queue replies.
+    Userinfo is refused (it would be echoed in errors/logs and is never
+    needed: auth is the bearer token), as are query/fragment (paths are
+    appended to the base).  The URL itself is never echoed in the error.
+    Plain http to a non-loopback host stays allowed: the standalone queue
+    is a multi-rig service with no TLS of its own, and the operator chose
+    that URL explicitly.
+    """
+    if not isinstance(url, str) or not url or url != url.strip() \
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url) or "\\" in url:
+        raise ValueError("%s must be an http(s) URL" % field)
+    url = url.rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        parsed.port  # raises ValueError for a bad/out-of-range port
+    except ValueError:
+        raise ValueError("%s must be an http(s) URL" % field) from None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname \
+            or parsed.username is not None or parsed.password is not None \
+            or parsed.query or parsed.fragment:
+        raise ValueError(
+            "%s must be an http(s) URL with a host and no credentials, "
+            "query or fragment" % field)
+    return url, parsed
+
+
+def _validate_token(token, field):
+    """Bearer tokens go in a header verbatim: whitespace/control/non-ASCII
+    would be header injection, and http.client's rejection echoes the token
+    into its error message.  Refuse early, without echoing it."""
+    token = token or ""
+    if not isinstance(token, str) \
+            or any(not 33 <= ord(c) <= 126 for c in token):
+        raise ValueError(
+            "%s must be printable ASCII without whitespace" % field)
+    return token
+
+
+def _declared_length(resp):
+    """The single Content-Length a reply declares, or None if it declares
+    none.  Raises ValueError on duplicate/conflicting/non-numeric values.
+    Needed because resp.read(n) silently returns a short body when the
+    peer closes early, so a Content-Length lie must be checked by hand."""
+    headers = getattr(resp, "headers", None)
+    values = headers.get_all("Content-Length") if headers is not None else None
+    if not values:
+        return None
+    cleaned = {str(v).strip() for v in values}
+    if len(cleaned) != 1:
+        raise ValueError("conflicting Content-Length headers")
+    value = cleaned.pop()
+    if not value.isdigit():
+        raise ValueError("invalid Content-Length header")
+    return int(value)
+
+
+def _validate_seconds(value, field, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or not 0 < value <= maximum:
+        raise ValueError(
+            "%s must be a finite number of seconds between 0 and %g"
+            % (field, maximum))
+    return float(value)
+
+
 class QueueClientError(RuntimeError):
     def __init__(self, status, message, payload=None):
         super().__init__(message)
@@ -668,12 +756,19 @@ class QueueClient:
     """Talks to the shared queue over HTTP (/queue/* below the given base URL)."""
 
     def __init__(self, base_url, token="", timeout=15.0):
-        self.base_url = str(base_url).rstrip("/")
-        self.token = token or ""
-        self.timeout = float(timeout)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.base_url, _ = _validate_http_url(base_url, "queue url")
+        self.token = _validate_token(token, "queue token")
+        self.timeout = _validate_seconds(timeout, "queue timeout", 3600)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
 
     def request(self, method, path, body=None, timeout=None):
+        if timeout is not None:
+            timeout = _validate_seconds(timeout, "queue timeout", 3600)
+        if not isinstance(path, str) or not path.startswith("/") \
+                or any(ord(c) <= 32 or ord(c) == 127 for c in path) \
+                or "\\" in path:
+            raise ValueError("queue request path must be a plain /path")
         url = self.base_url + PREFIX + path
         headers = {"Accept": "application/json"}
         data = None
@@ -684,19 +779,53 @@ class QueueClient:
             headers["Authorization"] = "Bearer " + self.token
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
-                raw = resp.read()
-                return json.loads(raw or b"{}")
+            with self._opener.open(
+                    req, timeout=self.timeout if timeout is None else timeout) as resp:
+                declared = _declared_length(resp)
+                if declared is not None and declared > MAX_RESPONSE_BYTES:
+                    raise QueueClientError(0, "queue response too large")
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if declared is not None and len(raw) != declared:
+                    raise QueueClientError(0, "queue response truncated")
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            # Includes refused redirects: the target is never contacted and
+            # the token never leaves for it.  Error bodies are capped too,
+            # and only a short message is ever surfaced.
             try:
-                payload = json.loads(raw or b"{}")
-            except ValueError:
-                payload = {"message": raw[:200].decode("utf-8", "replace")}
-            message = payload.get("message") or payload.get("error") or str(exc)
-            raise QueueClientError(exc.code, message, payload)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise QueueClientError(0, "queue unreachable: %s" % exc)
+                raw = exc.read(MAX_ERROR_BYTES + 1)
+            except (OSError, http.client.HTTPException):
+                raw = b""
+            payload = {}
+            if len(raw) <= MAX_ERROR_BYTES:
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except (ValueError, RecursionError):
+                    parsed = {"message": raw[:200].decode("utf-8", "replace")}
+                if isinstance(parsed, dict):
+                    payload = parsed
+            message = payload.get("message") or payload.get("error") \
+                or "HTTP %d" % exc.code
+            if not isinstance(message, str):
+                message = "HTTP %d" % exc.code
+            payload = {k: (v[:500] if isinstance(v, str) else v)
+                       for k, v in payload.items()}
+            raise QueueClientError(exc.code, message[:500], payload) from None
+        except (urllib.error.URLError, OSError, ValueError,
+                http.client.HTTPException) as exc:
+            # Truncated/Content-Length-lying bodies and garbage status lines
+            # surface as http.client errors, not OSError: fail closed as a
+            # queue error instead of crashing the caller raw.
+            raise QueueClientError(
+                0, "queue unreachable: %s" % str(exc)[:500]) from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise QueueClientError(0, "queue response too large")
+        try:
+            data = json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
+            raise QueueClientError(0, "queue response is not valid JSON") from None
+        if not isinstance(data, dict):
+            raise QueueClientError(0, "queue response is not a JSON object")
+        return data
 
     def status(self):
         return self.request("GET", "/status")
@@ -759,28 +888,24 @@ class RemoteQueueWorker:
         self.client = client
         self.node = node
         self.worker_id = worker_id
-        self.llm_url = str(llm_url).rstrip("/")
-        parsed = urllib.parse.urlsplit(self.llm_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("llm_url must be an http(s) URL, got %r" % (llm_url,))
+        self.llm_url, parsed = _validate_http_url(llm_url, "llm_url")
         # Job prompts are untrusted text: do not send them off-box unless the
         # operator explicitly opted in (--allow-remote-llm).
         if not allow_remote_llm and parsed.hostname.lower() not in LOOPBACK_HOSTS:
             raise ValueError(
-                "llm_url %r is not loopback; posting prompt text off-box needs "
-                "explicit operator approval (pass --allow-remote-llm)" % (self.llm_url,))
+                "llm_url is not loopback; posting prompt text off-box needs "
+                "explicit operator approval (pass --allow-remote-llm)")
         self.allow_remote_llm = bool(allow_remote_llm)
-        self.llm_token = llm_token or ""
+        self.llm_token = _validate_token(llm_token, "llm token")
         self.model = model or "auto"
         self.cap = max(1, int(cap))
         self.accept_models = list(accept_models) if accept_models else None
-        self.llm_timeout = float(llm_timeout)
-        if not (self.llm_timeout > 0) or self.llm_timeout != self.llm_timeout:
-            raise ValueError("llm_timeout must be a positive number of seconds")
-        self.poll_seconds = float(poll_seconds)
+        self.llm_timeout = _validate_seconds(llm_timeout, "llm_timeout", 86400)
+        self.poll_seconds = _validate_seconds(poll_seconds, "poll_seconds", 3600)
         self.out_dir = out_dir
         self.log = log
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
 
     def _say(self, event, **fields):
         if self.log:
@@ -817,7 +942,8 @@ class RemoteQueueWorker:
                 return self.do_open(https_conn, req)
 
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _HTTPHandler(), _HTTPSHandler())
+            urllib.request.ProxyHandler({}), _NoRedirect(),
+            _HTTPHandler(), _HTTPSHandler())
 
     def _chat(self, job):
         model = job.get("model") or self.model
@@ -853,7 +979,13 @@ class RemoteQueueWorker:
             return deadline - time.monotonic()
 
         def _read_bounded(resp):
+            # Bounded in bytes as well as time: a fast endpoint must not be
+            # able to OOM the worker inside the deadline.
+            declared = _declared_length(resp)
+            if declared is not None and declared > MAX_RESPONSE_BYTES:
+                raise RuntimeError("llm response too large")
             chunks = []
+            total = 0
             while True:
                 left = _remaining()
                 for sock in list(sockets):
@@ -865,7 +997,12 @@ class RemoteQueueWorker:
                 # deadline is re-checked even on a trickling response.
                 chunk = resp.read1(65536)
                 if not chunk:
+                    if declared is not None and total != declared:
+                        raise RuntimeError("llm response truncated")
                     return b"".join(chunks)
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise RuntimeError("llm response too large")
                 chunks.append(chunk)
 
         timer = threading.Timer(self.llm_timeout, _expire)
@@ -875,30 +1012,54 @@ class RemoteQueueWorker:
             with opener.open(req, timeout=self.llm_timeout) as resp:
                 data = json.loads(_read_bounded(resp) or b"{}")
         except urllib.error.HTTPError as exc:
-            raw = exc.read()[:300].decode("utf-8", "replace")
-            raise RuntimeError("llm HTTP %d: %s" % (exc.code, raw))
-        except LlmWallClockTimeout:
+            # Includes refused redirects.  Only a short prefix of the error
+            # body is read/surfaced, never the whole (unbounded) body.
+            try:
+                raw = exc.read(4096)[:300].decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException):
+                raw = ""
+            raise RuntimeError("llm HTTP %d: %s" % (exc.code, raw)) from None
+        except (LlmWallClockTimeout, RuntimeError):
             raise
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, RecursionError,
+                http.client.HTTPException) as exc:
             if expired.is_set() or time.monotonic() >= deadline:
                 raise _timeout() from exc
-            raise RuntimeError("llm call failed: %s" % exc)
+            raise RuntimeError(
+                "llm call failed: %s" % str(exc)[:500]) from None
         finally:
             timer.cancel()
+        if not isinstance(data, dict):
+            raise RuntimeError("llm response has no choices[0].message.content")
         try:
             answer = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise RuntimeError("llm response has no choices[0].message.content")
+            raise RuntimeError(
+                "llm response has no choices[0].message.content") from None
         if not isinstance(answer, str):
             answer = json.dumps(answer)
         usage = data.get("usage") or {}
-        reported_model = data.get("model") or model
+        if not isinstance(usage, dict):
+            raise RuntimeError("llm response usage is not an object")
+
+        def _count(value):
+            if value is None:
+                return 0
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or not 0 <= value < 2 ** 63:
+                raise RuntimeError("llm response usage count is invalid")
+            return int(value)
+
+        reported_model = data.get("model")
+        if not isinstance(reported_model, str) or not reported_model:
+            reported_model = model
         provider = data.get("provider")
-        if not provider:
-            provider = reported_model.split("/", 1)[0] if "/" in reported_model else "unknown"
+        if not isinstance(provider, str) or not provider:
+            provider = reported_model.split("/", 1)[0] \
+                if "/" in reported_model else "unknown"
         return {"answer": answer, "model": reported_model, "provider": provider,
-                "tokens_in": int(usage.get("prompt_tokens") or 0),
-                "tokens_out": int(usage.get("completion_tokens") or 0)}
+                "tokens_in": _count(usage.get("prompt_tokens")),
+                "tokens_out": _count(usage.get("completion_tokens"))}
 
     def _heartbeat_loop(self, lease_id, interval, stop, state):
         while not stop.wait(interval):

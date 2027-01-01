@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .hooks import MAX_HOOK_TIMEOUT_SECONDS
 from .local_models import normalise_section as _normalise_local_models
 from .privacy import DEFAULT_PRIVATE_PATTERNS
 
@@ -736,7 +737,7 @@ def validate(cfg: dict) -> dict:
         _peer_url(h["peer_url"])
         _int(h, "interval_seconds", 1)
         _int(h, "max_skew_seconds", 1)
-        _int(h, "hook_timeout_seconds", 1)
+        _int(h, "hook_timeout_seconds", 1, int(MAX_HOOK_TIMEOUT_SECONDS))
         for key in ("miss_threshold", "down_threshold"):
             if isinstance(h.get(key), bool) or not isinstance(h.get(key), int) or h[key] < 3:
                 raise ConfigError(f"heartbeat.{key} must be an integer >= 3")
@@ -762,6 +763,9 @@ def validate(cfg: dict) -> dict:
         alert = cfg["alert"]
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
+        if alert["timeout_seconds"] > MAX_HOOK_TIMEOUT_SECONDS:
+            raise ConfigError(
+                f"alert.timeout_seconds must be <= {MAX_HOOK_TIMEOUT_SECONDS:g}")
 
         nodes = cfg.setdefault("nodes", {})
         if not isinstance(nodes, dict):

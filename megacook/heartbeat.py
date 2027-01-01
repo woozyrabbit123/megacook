@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from .alert import clear_alert, raise_alert
 from .config import state_dir
-from .hooks import run_command, secret_names
+from .hooks import run_command, secret_names, valid_hook_timeout
 from .private_fs import atomic_write_text
 from .sendguard import reserve_external_send
 
@@ -402,8 +402,14 @@ class Heartbeat:
                     f"peer {peer} missed heartbeats; marked down", env=self.env, clock=self.clock)
         extra = {"MEGACOOK_PEER_ID": peer, "MEGACOOK_PEER_STATUS": "down"}
         hide = secret_names(self.cfg)
-        timeout = self.h["hook_timeout_seconds"]
+        timeout = self.h.get("hook_timeout_seconds")
         command = self.h.get("on_peer_down") or ""
+        if command and not valid_hook_timeout(timeout):
+            # Skip before the sendguard reservation: an over-cap timeout
+            # must not burn the incident's one external send.
+            log.error("heartbeat hook_timeout_seconds %r is invalid; "
+                      "on_peer_down hook skipped", timeout)
+            command = ""
         if command:
             try:
                 key = self._reserve_hook("on-peer-down")
@@ -446,6 +452,12 @@ class Heartbeat:
             return
         peer_role = self.last_peer_status or {}
         if peer_role.get("takeover_priority") == "primary" or peer_role.get("takeover_enabled"):
+            return
+        if not valid_hook_timeout(self.h.get("hook_timeout_seconds")):
+            # Skip before the sendguard reservation (see _on_down); do not
+            # mark takeover done for a hook that never ran.
+            log.error("heartbeat hook_timeout_seconds %r is invalid; "
+                      "takeover hook skipped", self.h.get("hook_timeout_seconds"))
             return
         extra = {"MEGACOOK_PEER_ID": self.h["peer_id"], "MEGACOOK_PEER_STATUS": "down"}
         try:

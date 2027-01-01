@@ -1,0 +1,30 @@
+{
+  "id": "x04-deserialize-validation",
+  "kind": "fix",
+  "title": "Fix deserialize validation and id counter",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Bug report: reloading saved state is unsafe. `deserialize(text)` crashes with a raw SyntaxError on corrupt JSON, silently accepts malformed state, and resets the id counter (`nextId`) to 1 so newly added habits collide with existing ids. Fix `src/habits.js`: export `class InvalidStateError extends Error`; `deserialize` must throw `InvalidStateError` for invalid JSON, a missing or non-array `habits`, invalid habit entries (missing or non-string id/name, non-array ticks, invalid tick dates), duplicate habit ids, and a missing or invalid `nextId`; on success return a validated state preserving `nextId` with ticks deduped and sorted. Keep the exported API and the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "x04-rejects-malformed-json", "desc": "deserialize rejects malformed JSON with InvalidStateError", "tests": ["x04: deserialize rejects malformed JSON with InvalidStateError"] },
+    { "id": "x04-rejects-missing-habits", "desc": "deserialize rejects a state without a habits array", "tests": ["x04: deserialize rejects a state without a habits array with InvalidStateError"] },
+    { "id": "x04-rejects-duplicate-ids", "desc": "deserialize rejects duplicate habit ids", "tests": ["x04: deserialize rejects duplicate habit ids with InvalidStateError"] },
+    { "id": "x04-rejects-bad-tick-date", "desc": "deserialize rejects an invalid tick date", "tests": ["x04: deserialize rejects an invalid tick date with InvalidStateError"] },
+    { "id": "x04-preserves-next-id", "desc": "round-trip preserves nextId so ids never collide", "tests": ["x04: deserialize round-trip preserves nextId so the next added habit gets a fresh id"] },
+    { "id": "x04-dedupes-sorted-ticks", "desc": "deserialize dedupes and sorts ticks", "tests": ["x04: deserialize dedupes and sorts ticks"] }
+  ],
+  "regression": { "id": "x04-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "nextid-reset",
+        "file": "src/habits.js",
+        "replace": [
+          ["return { habits, nextId: parsed.nextId };", "return { habits, nextId: 1 }; /* mutant: counter lost */"]
+        ],
+        "expect_fail": ["x04-preserves-next-id"]
+      }
+    ]
+  }
+}

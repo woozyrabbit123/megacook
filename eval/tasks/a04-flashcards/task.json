@@ -1,0 +1,21 @@
+{
+  "id": "a04-flashcards",
+  "kind": "app",
+  "title": "Flashcards",
+  "fixture": null,
+  "prompt": "Build a flashcards app as a single static web page: write `index.html` (inline CSS/JS is fine; no build step, no external network resources, no CDN, no frameworks). It must let the user add cards with a front and a back (`card-front`, `card-back`, `card-add`; reject a blank front or back) and list them as `card-item` elements inside `card-list` showing front and back; a quiz started with `quiz-start` walks the deck in order, shows the current front in `quiz-question`, keeps `quiz-answer` empty until `quiz-reveal` is clicked (then it shows the back), clears the answer again for each next card, and grades the current card via `quiz-right` or `quiz-wrong` before advancing; after the last card is graded `quiz-score` shows the final result as `<correct> / <total>` (for example `1 / 2`). Persist the deck in localStorage so it survives reload. Must render cleanly at 1280x800 and 390px wide with zero console errors.",
+  "grader": { "type": "node-run", "script": "grade/run.mjs" },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "always-right",
+        "file": "index.html",
+        "replace": [
+          ["if (known) quiz.correct += 1;", "quiz.correct += 1; /* mutant: every card scored right */"]
+        ],
+        "expect_fail": ["a04-flashcards-grading-advances-and-scores"]
+      }
+    ]
+  }
+}

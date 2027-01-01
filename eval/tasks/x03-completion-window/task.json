@@ -1,0 +1,28 @@
+{
+  "id": "x03-completion-window",
+  "kind": "fix",
+  "title": "Fix completionRate window",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Bug report: `completionRate(ticks, today, days)` uses the wrong window: it starts at yesterday and includes the day before the window instead of ending today. Fix `src/habits.js` so the window is `days` calendar days ending on `today` inclusive (default 7; `days = 1` means only today), counting a day when it has at least one tick. Keep the exported API and the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "x03-counts-today", "desc": "completionRate counts today in the window", "tests": ["x03: completionRate counts today in the window"] },
+    { "id": "x03-excludes-before-window", "desc": "completionRate excludes the day before the window", "tests": ["x03: completionRate excludes the day before the window"] },
+    { "id": "x03-full-window-one", "desc": "a fully ticked window including today scores 1.0", "tests": ["x03: completionRate for a fully ticked window including today is 1.0"] },
+    { "id": "x03-single-day-window", "desc": "days=1 checks only today", "tests": ["x03: completionRate with days=1 checks only today"] }
+  ],
+  "regression": { "id": "x03-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "window-starts-yesterday",
+        "file": "src/habits.js",
+        "replace": [
+          ["let cursor = today;", "let cursor = dayBefore(today); /* mutant: window starts yesterday */"]
+        ],
+        "expect_fail": ["x03-counts-today"]
+      }
+    ]
+  }
+}

@@ -1,0 +1,1061 @@
+{
+  "stage": "see",
+  "url": "tests/fixtures/see/buggy_visual.html",
+  "generated_at": "2026-12-30T05:19:55Z",
+  "playwright_version": "1.66.1",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844
+    }
+  },
+  "screenshots": {
+    "desktop": "docs/see-proof/buggy_visual/shot-desktop.png",
+    "desktop_after": "docs/see-proof/buggy_visual/shot-desktop-after.png",
+    "mobile": "docs/see-proof/buggy_visual/shot-mobile.png",
+    "mobile_after": "docs/see-proof/buggy_visual/shot-mobile-after.png"
+  },
+  "flow": {
+    "desktop": [
+      {
+        "index": 0,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Split the bill",
+        "ms": 1
+      },
+      {
+        "index": 1,
+        "op": "expect_visible",
+        "ok": true,
+        "error": null,
+        "ms": 5
+      },
+      {
+        "index": 2,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#desc",
+        "ms": 4
+      },
+      {
+        "index": 3,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#amount",
+        "ms": 6
+      },
+      {
+        "index": 4,
+        "op": "select",
+        "ok": true,
+        "error": null,
+        "selector": "#payer",
+        "ms": 5
+      },
+      {
+        "index": 5,
+        "op": "click",
+        "ok": true,
+        "error": null,
+        "selector": "#add",
+        "ms": 18
+      },
+      {
+        "index": 6,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Dinner",
+        "ms": 1
+      },
+      {
+        "index": 7,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "$60.00",
+        "ms": 0
+      },
+      {
+        "index": 8,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Ana is owed $30.00",
+        "ms": 0
+      },
+      {
+        "index": 9,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Ben owes $30.00",
+        "ms": 0
+      }
+    ],
+    "mobile": [
+      {
+        "index": 0,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Split the bill",
+        "ms": 1
+      },
+      {
+        "index": 1,
+        "op": "expect_visible",
+        "ok": true,
+        "error": null,
+        "ms": 3
+      },
+      {
+        "index": 2,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#desc",
+        "ms": 5
+      },
+      {
+        "index": 3,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#amount",
+        "ms": 5
+      },
+      {
+        "index": 4,
+        "op": "select",
+        "ok": true,
+        "error": null,
+        "selector": "#payer",
+        "ms": 3
+      },
+      {
+        "index": 5,
+        "op": "click",
+        "ok": true,
+        "error": null,
+        "selector": "#add",
+        "ms": 12
+      },
+      {
+        "index": 6,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Dinner",
+        "ms": 1
+      },
+      {
+        "index": 7,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "$60.00",
+        "ms": 1
+      },
+      {
+        "index": 8,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Ana is owed $30.00",
+        "ms": 0
+      },
+      {
+        "index": 9,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Ben owes $30.00",
+        "ms": 0
+      }
+    ]
+  },
+  "flow_steps": 10,
+  "console_errors": [],
+  "console_warnings": [],
+  "page_errors": [],
+  "failed_requests": [],
+  "structure": {
+    "desktop": {
+      "url": "tests/fixtures/see/buggy_visual.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "scrollWidth": 1280,
+        "scrollHeight": 800,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 337,
+            "y": 183,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 224
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 337,
+            "y": 261,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 302
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 337,
+            "y": 339,
+            "width": 606,
+            "height": 42,
+            "right": 943,
+            "bottom": 381
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 337,
+            "y": 393,
+            "width": 606,
+            "height": 43,
+            "right": 943,
+            "bottom": 436
+          }
+        }
+      ],
+      "clipped": [
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#total",
+          "text": "$0.00",
+          "box": {
+            "x": 906,
+            "y": 638,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 661
+          }
+        },
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ana-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 906,
+            "y": 674,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 697
+          }
+        },
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ben-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 906,
+            "y": 710,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 733
+          }
+        }
+      ],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-label",
+          "text": "Ben owes",
+          "box": {
+            "x": 337,
+            "y": 710,
+            "width": 72,
+            "height": 23,
+            "right": 409,
+            "bottom": 733
+          }
+        },
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 906,
+            "y": 710,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 733
+          }
+        }
+      ],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    },
+    "desktop_after": {
+      "url": "tests/fixtures/see/buggy_visual.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "scrollWidth": 1280,
+        "scrollHeight": 800,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 337,
+            "y": 183,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 224
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 337,
+            "y": 261,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 302
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 337,
+            "y": 339,
+            "width": 606,
+            "height": 42,
+            "right": 943,
+            "bottom": 381
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 337,
+            "y": 393,
+            "width": 606,
+            "height": 43,
+            "right": 943,
+            "bottom": 436
+          }
+        }
+      ],
+      "clipped": [
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#total",
+          "text": "$60.00",
+          "box": {
+            "x": 906,
+            "y": 654,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 677
+          }
+        },
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ana-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 906,
+            "y": 690,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 713
+          }
+        },
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ben-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 906,
+            "y": 726,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 749
+          }
+        }
+      ],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-label",
+          "text": "Ben owes",
+          "box": {
+            "x": 337,
+            "y": 726,
+            "width": 72,
+            "height": 23,
+            "right": 409,
+            "bottom": 749
+          }
+        },
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 906,
+            "y": 726,
+            "width": 37,
+            "height": 23,
+            "right": 943,
+            "bottom": 749
+          }
+        }
+      ],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Dinner (Ana) $60.00 Who owes whom Total spent $60.00 Ana is owed $30.00 Ben owes $30.00"
+    },
+    "mobile": {
+      "url": "tests/fixtures/see/buggy_visual.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "scrollWidth": 390,
+        "scrollHeight": 844,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 29,
+            "y": 192,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 233
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 29,
+            "y": 270,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 311
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 29,
+            "y": 348,
+            "width": 332,
+            "height": 42,
+            "right": 361,
+            "bottom": 390
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 29,
+            "y": 402,
+            "width": 332,
+            "height": 43,
+            "right": 361,
+            "bottom": 445
+          }
+        }
+      ],
+      "clipped": [
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#total",
+          "text": "$0.00",
+          "box": {
+            "x": 324,
+            "y": 647,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 670
+          }
+        },
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ana-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 324,
+            "y": 683,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 706
+          }
+        },
+        {
+          "scrollWidth": 41,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ben-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 324,
+            "y": 719,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 743
+          }
+        }
+      ],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-label",
+          "text": "Ben owes",
+          "box": {
+            "x": 29,
+            "y": 719,
+            "width": 72,
+            "height": 23,
+            "right": 101,
+            "bottom": 743
+          }
+        },
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-amount",
+          "text": "$0.00",
+          "box": {
+            "x": 324,
+            "y": 719,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 743
+          }
+        }
+      ],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    },
+    "mobile_after": {
+      "url": "tests/fixtures/see/buggy_visual.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "scrollWidth": 390,
+        "scrollHeight": 844,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 29,
+            "y": 192,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 233
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 29,
+            "y": 270,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 311
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 29,
+            "y": 348,
+            "width": 332,
+            "height": 42,
+            "right": 361,
+            "bottom": 390
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 29,
+            "y": 402,
+            "width": 332,
+            "height": 43,
+            "right": 361,
+            "bottom": 445
+          }
+        }
+      ],
+      "clipped": [
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#total",
+          "text": "$60.00",
+          "box": {
+            "x": 324,
+            "y": 663,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 686
+          }
+        },
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ana-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 324,
+            "y": 699,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 722
+          }
+        },
+        {
+          "scrollWidth": 50,
+          "clientWidth": 37,
+          "scrollHeight": 23,
+          "clientHeight": 23,
+          "path": "span#ben-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 324,
+            "y": 735,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 759
+          }
+        }
+      ],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-label",
+          "text": "Ben owes",
+          "box": {
+            "x": 29,
+            "y": 735,
+            "width": 72,
+            "height": 23,
+            "right": 101,
+            "bottom": 759
+          }
+        },
+        {
+          "ratio": 1.24,
+          "min_ratio": 4.5,
+          "color": "rgb(227, 231, 236)",
+          "background": "rgb(255,255,255)",
+          "font_size": 16,
+          "path": "span#ben-amount",
+          "text": "$30.00",
+          "box": {
+            "x": 324,
+            "y": 735,
+            "width": 37,
+            "height": 23,
+            "right": 361,
+            "bottom": 759
+          }
+        }
+      ],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Dinner (Ana) $60.00 Who owes whom Total spent $60.00 Ana is owed $30.00 Ben owes $30.00"
+    }
+  },
+  "issues": [
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    }
+  ],
+  "deterministic_verdict": "FAIL",
+  "ok": false
+}

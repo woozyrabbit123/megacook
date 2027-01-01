@@ -18,6 +18,7 @@ Exit codes: 0 when no check failed (warnings allowed), 1 when any check failed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -25,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from pathlib import Path
 
 from .config import (
@@ -58,6 +60,15 @@ _API_KEY_NAME = re.compile(r"(?:^|_)API_(?:KEY|TOKEN)$")
 _ROUTE_OVERRIDE_NAME = re.compile(r"(?:_BASE_URL|_API_BASE)$")
 _GPU_QUERY = ["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]
 _NVIDIA_PROC = "/proc/driver/nvidia/version"
+# nvidia-smi is found on PATH, so its stdout is untrusted input on its way
+# into the terminal/JSON report and the £0 local-model tier sizing.  Bound
+# it and refuse forged fields rather than carrying them into the report.
+_GPU_MAX_OUTPUT_CHARS = 65_536
+_GPU_MAX_DEVICES = 128
+_GPU_MAX_NAME_CHARS = 128
+_GPU_MAX_DRIVER_CHARS = 64
+_GPU_MAX_VRAM_MB = 16_777_216  # 16 TiB; anything larger is not a real GPU
+_GPU_MEMORY_RE = re.compile(r"[0-9]{1,8}")
 USER_SERVICE_UNITS = ("megacook-autoscaler.service", "megacook-selfbuild.service")
 
 
@@ -218,35 +229,105 @@ def _valid_account(state: dict, base_env: dict, envfile: dict) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]+", str(mapping.get(state["name"], "")).strip()))
 
 
+def _is_clean_gpu_text(value, limit: int) -> bool:
+    """True for a short printable field with no terminal/format tricks.
+
+    Rejects control characters (ESC/OSC injection into the rendered
+    report), bidi/format characters, line/paragraph separators and lone
+    surrogates (which would also break JSON serialisation downstream).
+    """
+    if not isinstance(value, str) or not value or len(value) > limit:
+        return False
+    return all(unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+               for c in value)
+
+
+def _parse_vram_mb(value):
+    """Plausible VRAM in MiB as an int, or None when it cannot be trusted.
+
+    ``memory.total`` with ``nounits`` is a plain decimal integer.  Anything
+    else -- non-finite (``1e999``/``inf`` crashed the old float() parse),
+    negative, zero, absurdly large, underscored/signed/fractional strings,
+    bools -- is unknown VRAM, never a sized local-model tier.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        number = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not _GPU_MEMORY_RE.fullmatch(text):
+            return None
+        number = int(text)
+    else:
+        return None
+    return number if 0 < number <= _GPU_MAX_VRAM_MB else None
+
+
 def probe_gpu(which=shutil.which, run=subprocess.run, exists=os.path.exists, read_text=None) -> dict:
-    """Detect an NVIDIA GPU without requiring one.  Never raises."""
-    smi = which("nvidia-smi")
+    """Detect an NVIDIA GPU without requiring one.  Never raises.
+
+    Tool output is untrusted (the binary comes from PATH): output size,
+    device count and field lengths are bounded, every field must be clean
+    printable text, and a malformed row is refused rather than reported.
+    One forged row does not hide a clean device on the next line.
+    """
+    try:
+        smi = which("nvidia-smi")
+    except Exception:
+        smi = None
     if smi:
         try:
             res = run([smi, *_GPU_QUERY], capture_output=True, text=True, timeout=5)
         except Exception as e:  # timeout, permission, missing binary
             return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
-        if res.returncode != 0:
-            return {"available": False, "tool": "nvidia-smi", "error": f"exit {res.returncode}"}
+        if getattr(res, "returncode", None) != 0:
+            code = res.returncode
+            label = code if isinstance(code, int) and not isinstance(code, bool) else "unknown"
+            return {"available": False, "tool": "nvidia-smi", "error": f"exit {label}"}
+        stdout = getattr(res, "stdout", None)
+        if not isinstance(stdout, str):
+            return {"available": False, "tool": "nvidia-smi", "error": "unreadable output"}
+        if len(stdout) > _GPU_MAX_OUTPUT_CHARS:
+            return {"available": False, "tool": "nvidia-smi", "error": "output too large"}
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        if len(lines) > _GPU_MAX_DEVICES:
+            return {"available": False, "tool": "nvidia-smi", "error": "too many devices"}
         devices = []
-        for line in (res.stdout or "").splitlines():
+        for line in lines:
             parts = [x.strip() for x in line.split(",")]
-            if len(parts) >= 3 and parts[0]:
-                devices.append({"name": parts[0], "memory": parts[1], "driver": parts[2]})
+            if len(parts) != 3:
+                continue
+            name, memory, driver = parts
+            vram = _parse_vram_mb(memory)
+            if (vram is None
+                    or not _is_clean_gpu_text(name, _GPU_MAX_NAME_CHARS)
+                    or not _is_clean_gpu_text(driver, _GPU_MAX_DRIVER_CHARS)):
+                continue
+            devices.append({"name": name, "memory": str(vram), "driver": driver})
         if devices:
             return {"available": True, "tool": "nvidia-smi", "devices": devices}
         return {"available": False, "tool": "nvidia-smi", "error": "no GPU reported"}
     try:
         if exists(_NVIDIA_PROC):
-            text = ""
             if read_text is not None:
                 text = read_text(_NVIDIA_PROC, encoding="utf-8", errors="replace")
             else:
                 with open(_NVIDIA_PROC, "r", encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            return {"available": True, "tool": "proc", "devices": [],
-                    "driver": (text.strip().splitlines() or [""])[0][:120]}
-    except OSError:
+                    text = fh.read(4096)
+            if isinstance(text, str):
+                first = (text.strip().splitlines() or [""])[0]
+                driver = "".join(
+                    c for c in first
+                    if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                )[:120]
+                return {"available": True, "tool": "proc", "devices": [],
+                        "driver": driver}
+    except Exception:
         pass
     return {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"}
 
@@ -352,16 +433,20 @@ def _additions_report(provider_rows: list, gpu: dict, paid_key_names=()) -> list
 
 
 def _gpu_vram_mb(gpu: dict):
-    """Best-effort VRAM (MiB) from an existing doctor GPU probe result."""
-    devices = gpu.get("devices") or []
+    """Best-effort VRAM (MiB) from an existing doctor GPU probe result.
+
+    Only a plausible value (see ``_parse_vram_mb``) counts: absurd or
+    non-finite memory is unknown VRAM, never a crash and never a tier.
+    """
+    devices = gpu.get("devices") if isinstance(gpu, dict) else None
+    if not isinstance(devices, list):
+        return None
     for dev in devices:
-        mem = dev.get("memory")
-        if mem is None:
+        if not isinstance(dev, dict):
             continue
-        try:
-            return int(float(str(mem).strip()))
-        except (TypeError, ValueError):
-            continue
+        vram = _parse_vram_mb(dev.get("memory"))
+        if vram is not None:
+            return vram
     return None
 
 

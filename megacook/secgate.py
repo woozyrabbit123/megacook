@@ -186,3 +186,61 @@ def run_cli(kind: str, text: str) -> int:
         if isinstance(f, dict):
             print(f"  - ({f.get('severity', '?')}) {f.get('issue', '')}")
     return EXIT_CODES[result["verdict"]]
+
+
+# ------------------------------------------------------------------ offline explain
+_PROVIDER_REQUIREMENTS = {
+    "groq": ("GROQ_API_KEY",),
+    "nvidia": ("NVIDIA_API_KEY",),
+    "cloudflare": ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"),
+}
+
+def explain(env: dict | None = None) -> dict:
+    """Offline description of the gate: routes, requirements, fail-closed rule.
+
+    Makes no network call and never returns a key value -- only env-var
+    names and which of them are unset.
+    """
+    env = env if env is None or isinstance(env, dict) else {}
+    routes = [{"provider": p, "model": m} for p, m in attempts(env)]
+    missing = {provider: [name for name in names if not get_env(name, env)]
+               for provider, names in _PROVIDER_REQUIREMENTS.items()}
+    return {
+        "configured": bool(routes),
+        "routes": routes,
+        "missing_env": {p: names for p, names in missing.items() if names},
+        "verdicts": sorted(EXIT_CODES),
+        "exit_codes": dict(EXIT_CODES),
+        "fail_closed": True,
+        "sends": ("the checkpoint artifact text (first 60000 chars) to the "
+                  "first configured free route; nothing when unconfigured, "
+                  "in which case the verdict is block"),
+        "advisory_only": True,
+    }
+
+def main(argv=None) -> int:
+    """python3 -m megacook.secgate explain [--json]  (offline, sends nothing)"""
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook secgate",
+        description="Offline secgate explanation (sends nothing)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    exp = sub.add_parser("explain", help="show configured routes and rules")
+    exp.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    result = explain()
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("configured=%s fail_closed=%s advisory_only=%s" % (
+            result["configured"], result["fail_closed"], result["advisory_only"]))
+        for route in result["routes"]:
+            print("  route %s:%s" % (route["provider"], route["model"]))
+        for provider, names in sorted(result["missing_env"].items()):
+            print("  %s needs: %s" % (provider, ", ".join(names)))
+        print("sends: %s" % result["sends"])
+        print("exit codes: %s" % result["exit_codes"])
+    return 0 if result["configured"] else EXIT_CODES["block"]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

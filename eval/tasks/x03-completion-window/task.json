@@ -9,7 +9,9 @@
     { "id": "x03-counts-today", "desc": "completionRate counts today in the window", "tests": ["x03: completionRate counts today in the window"] },
     { "id": "x03-excludes-before-window", "desc": "completionRate excludes the day before the window", "tests": ["x03: completionRate excludes the day before the window"] },
     { "id": "x03-full-window-one", "desc": "a fully ticked window including today scores 1.0", "tests": ["x03: completionRate for a fully ticked window including today is 1.0"] },
-    { "id": "x03-single-day-window", "desc": "days=1 checks only today", "tests": ["x03: completionRate with days=1 checks only today"] }
+    { "id": "x03-single-day-window", "desc": "days=1 checks only today", "tests": ["x03: completionRate with days=1 checks only today"] },
+    { "id": "x03-duplicate-ticks-count-once", "desc": "duplicate ticks on a day count once, not per entry", "tests": ["x03: completionRate counts duplicate ticks on a day once"] },
+    { "id": "x03-future-ticks-ignored", "desc": "ticks after today do not count towards the window", "tests": ["x03: completionRate ignores future ticks"] }
   ],
   "regression": { "id": "x03-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",

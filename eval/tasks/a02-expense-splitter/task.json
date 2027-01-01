@@ -15,6 +15,38 @@
           ["var share = e.amountCents / n;\n      state.people.forEach(function (p) { net[p] -= share; });", "/* mutant: no shares deducted */"]
         ],
         "expect_fail": ["a02-expense-splitter-first-expense-splits-equally"]
+      },
+      {
+        "id": "duplicate-person-allowed",
+        "file": "index.html",
+        "replace": [
+          ["if (exists) { showError(\"That person is already in the group.\"); return; }", "/* mutant: duplicate people allowed */"]
+        ],
+        "expect_fail": ["a02-expense-splitter-rejects-blank-and-duplicate-people"]
+      },
+      {
+        "id": "blank-person-allowed",
+        "file": "index.html",
+        "replace": [
+          ["if (!name) { showError(\"Enter a name.\"); return; }", "/* mutant: blank people allowed */"]
+        ],
+        "expect_fail": ["a02-expense-splitter-rejects-blank-and-duplicate-people"]
+      },
+      {
+        "id": "csv-amount-truncated",
+        "file": "index.html",
+        "replace": [
+          ["lines.push([csvField(e.desc), csvField(money(e.amountCents)), csvField(e.payer)].join(\",\"));", "lines.push([csvField(e.desc), csvField(Math.trunc(e.amountCents / 100)), csvField(e.payer)].join(\",\")); /* mutant: CSV amount truncated to whole units */"]
+        ],
+        "expect_fail": ["a02-expense-splitter-csv-export-lists-expenses"]
+      },
+      {
+        "id": "amount-truncated",
+        "file": "index.html",
+        "replace": [
+          ["amountCents: Math.round(amount * 100)", "amountCents: Math.trunc(amount) * 100 /* mutant: amount truncated to whole units */"]
+        ],
+        "expect_fail": ["a02-expense-splitter-uneven-expense-rounds-to-cents"]
       }
     ]
   }

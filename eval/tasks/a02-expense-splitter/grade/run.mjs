@@ -70,6 +70,20 @@ try {
       },
     },
     {
+      id: `${TASK}-rejects-blank-and-duplicate-people`,
+      fn: async () => {
+        await addPerson(app, "");
+        await addPerson(app, "   ");
+        await addPerson(app, "Ana");
+        assert((await count(app, "person-row")) === 3, "blank or duplicate person was accepted");
+        const opts = await app.eval(
+          `Array.from(document.querySelectorAll('[data-testid="expense-payer"] option')).map(o => o.textContent.trim())`,
+        );
+        assert(opts.length === 3, `payer options after blank/duplicate attempts: ${JSON.stringify(opts)}`);
+        assert(["Ana", "Ben", "Cara"].every((n) => opts.includes(n)), `payer options wrong: ${JSON.stringify(opts)}`);
+      },
+    },
+    {
       id: `${TASK}-first-expense-splits-equally`,
       fn: async () => {
         await addExpense(app, "Dinner", 60, "Ana");
@@ -95,22 +109,39 @@ try {
       },
     },
     {
+      id: `${TASK}-uneven-expense-rounds-to-cents`,
+      fn: async () => {
+        await addExpense(app, "Coffee", "10.01", "Cara");
+        assert((await count(app, "expense-row")) === 3, "uneven expense-row not added");
+        const rows = await balanceTexts(app);
+        const joined = rows.join(" | ");
+        assert(rows.length === 3, `expected 3 balance rows, got ${JSON.stringify(rows)}`);
+        assert(/Ana is owed 26\.66/.test(joined), `Ana balance wrong: ${joined}`);
+        assert(/Ben owes 3\.34/.test(joined), `Ben balance wrong: ${joined}`);
+        assert(/Cara owes 23\.33/.test(joined), `Cara balance wrong: ${joined}`);
+      },
+    },
+    {
       id: `${TASK}-rejects-bad-expense-input`,
       fn: async () => {
         await addExpense(app, "", 10, "Ana");
         await addExpense(app, "Zero", 0, "Ana");
         await addExpense(app, "Negative", -5, "Ana");
-        assert((await count(app, "expense-row")) === 2, "invalid expense was accepted");
+        assert((await count(app, "expense-row")) === 3, "invalid expense was accepted");
       },
     },
     {
       id: `${TASK}-survives-reload`,
       fn: async () => {
         await app.reload();
-        assert((await count(app, "expense-row")) === 2, "expenses lost after reload");
+        assert((await count(app, "expense-row")) === 3, "expenses lost after reload");
         assert((await count(app, "person-row")) === 3, "people lost after reload");
         const rows = await balanceTexts(app);
-        assert(rows.length === 2 && /Ana is owed 30\.00/.test(rows.join(" | ")), `balances wrong after reload: ${JSON.stringify(rows)}`);
+        const joined = rows.join(" | ");
+        assert(rows.length === 3, `expected 3 balance rows after reload, got ${JSON.stringify(rows)}`);
+        assert(/Ana is owed 26\.66/.test(joined), `Ana balance wrong after reload: ${joined}`);
+        assert(/Ben owes 3\.34/.test(joined), `Ben balance wrong after reload: ${joined}`);
+        assert(/Cara owes 23\.33/.test(joined), `Cara balance wrong after reload: ${joined}`);
         assert((await app.eval("localStorage.length")) > 0, "localStorage is empty");
       },
     },
@@ -122,9 +153,10 @@ try {
         assert(typeof csv === "string" && csv.trim().length > 0, "csv-output is empty after Export CSV");
         const lines = csv.trim().split(/\r?\n/);
         assert(lines[0] === "description,amount,payer", `CSV header wrong: ${lines[0]}`);
-        assert(lines.length === 3, `CSV rows: ${JSON.stringify(lines)}`);
+        assert(lines.length === 4, `CSV rows: ${JSON.stringify(lines)}`);
         assert(/^Dinner,(60|60\.00),Ana$/.test(lines[1]), `CSV row 1 wrong: ${lines[1]}`);
         assert(/^Taxi,(30|30\.00),Ben$/.test(lines[2]), `CSV row 2 wrong: ${lines[2]}`);
+        assert(/^Coffee,10\.01,Cara$/.test(lines[3]), `CSV row 3 wrong: ${lines[3]}`);
       },
     },
     {

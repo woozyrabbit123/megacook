@@ -13,6 +13,12 @@ import time
 import urllib.error
 import urllib.request
 
+from ..batch import (
+    MAX_ROUTER_RESPONSE_BYTES,
+    BatchError,
+    validate_router_timeout,
+    validate_router_url,
+)
 from ..structured import strip_single_fence
 
 
@@ -112,28 +118,57 @@ def stage_candidates(stage: str, cfg: dict) -> list[str]:
     return head + fit + small
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: stage prompts must stay on the loopback router.
+
+    Returning None makes urllib raise HTTPError for the 30x instead of
+    following it, so a process squatting the router port cannot bounce
+    the prompt off loopback (same pattern as health.check_router).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class RouterClient:
-    """Minimal OpenAI-compatible client for the local megacook router."""
+    """Minimal OpenAI-compatible client for the local megacook router.
+
+    Loopback only, like the batch client: the base URL must be literal
+    ``http://127.0.0.1:<port>`` (or ``[::1]``), environment proxies are
+    ignored, redirects are refused, the reply is read with a byte cap,
+    and timeout/max_tokens are validated before any socket use.
+    """
 
     def __init__(self, base_url: str = "http://127.0.0.1:8787", timeout: float = 60.0,
                  max_tokens: int | None = None):
-        self.base_url = base_url.rstrip("/")
-        self.timeout = float(timeout)
+        try:
+            self.base_url = validate_router_url(base_url)
+            self.timeout = validate_router_timeout(timeout)
+        except BatchError as e:
+            raise VibeError(str(e)) from None
+        if max_tokens is not None and (
+                isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
+                or max_tokens <= 0):
+            raise VibeError("max_tokens must be a positive int or None")
         self.max_tokens = max_tokens
 
     def complete(self, role: str, model: str, messages: list, task_id: str):
         payload = {"model": model, "messages": messages}
-        if self.max_tokens:
-            payload["max_tokens"] = int(self.max_tokens)
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions", data=body, method="POST",
             headers={"Content-Type": "application/json", "X-Megacook-Task": role,
                      "X-Megacook-Task-Id": task_id})
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(MAX_ROUTER_RESPONSE_BYTES + 1)
                 used = resp.headers.get("X-Megacook-Model") or model
+            if len(raw) > MAX_ROUTER_RESPONSE_BYTES:
+                raise VibeError(f"router reply too large for {role}")
         except urllib.error.HTTPError as e:
             # Never include the upstream body: it may echo private prompt text.
             raise VibeError(f"router HTTP {e.code} for {role}") from e

@@ -82,9 +82,18 @@ class BatchCallError(RuntimeError):
 # Loopback router client
 # ---------------------------------------------------------------------------
 
+# A router reply is one chat completion; the router itself caps upstream
+# bodies at 16 MiB, so a larger reply is a buggy or squatting process on
+# the router port, not an answer.  Clients never buffer more than this.
+MAX_ROUTER_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
 def validate_router_url(url: str) -> str:
     """Only literal loopback HTTP URLs: no hostnames, no proxy, no TLS games."""
-    parts = urllib.parse.urlsplit(url or "")
+    if not isinstance(url, str):
+        raise BatchError("router URL must be literal loopback http://127.0.0.1:<port> "
+                         "(or http://[::1]:<port>)")
+    parts = urllib.parse.urlsplit(url)
     if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "::1"):
         raise BatchError("router URL must be literal loopback http://127.0.0.1:<port> "
                          "(or http://[::1]:<port>)")
@@ -100,6 +109,18 @@ def validate_router_url(url: str) -> str:
         raise BatchError("router URL must name a port")
     host = "[::1]" if parts.hostname == "::1" else "127.0.0.1"
     return f"http://{host}:{port}"
+
+
+def validate_router_timeout(timeout) -> float:
+    """A real time bound: finite, positive, non-bool number, else BatchError.
+
+    ``float(timeout)`` alone stored NaN/inf/True/-1 verbatim, so the
+    timeout bounded nothing.  Shared by the loopback router clients.
+    """
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise BatchError("router timeout must be a finite positive number")
+    return float(timeout)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -133,7 +154,7 @@ class RouterBatchClient:
     def __init__(self, base_url="http://127.0.0.1:8787", model="auto", timeout=120.0):
         self.base_url = validate_router_url(base_url)
         self.model = model or "auto"
-        self.timeout = float(timeout)
+        self.timeout = validate_router_timeout(timeout)
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
 
@@ -148,13 +169,18 @@ class RouterBatchClient:
                      "X-Megacook-Task-Id": str(task_id)[:200]})
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+                raw = resp.read(MAX_ROUTER_RESPONSE_BYTES + 1)
                 header_model = resp.headers.get("X-Megacook-Model")
+            if len(raw) > MAX_ROUTER_RESPONSE_BYTES:
+                raise BatchCallError(code="reply_too_large")
         except urllib.error.HTTPError as e:
             code = None
             retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
             try:
-                body = json.loads(e.read().decode("utf-8", "replace") or "{}")
+                raw_error = e.read(MAX_ROUTER_RESPONSE_BYTES + 1)
+                if len(raw_error) > MAX_ROUTER_RESPONSE_BYTES:
+                    raise ValueError("error body too large")
+                body = json.loads(raw_error.decode("utf-8", "replace") or "{}")
                 err = body.get("error") if isinstance(body, dict) else None
                 if isinstance(err, dict) and isinstance(err.get("code"), str):
                     code = err["code"][:80]

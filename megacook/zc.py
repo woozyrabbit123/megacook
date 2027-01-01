@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -45,6 +46,13 @@ TOKEN_TTL_SECONDS = 1200       # 20-minute token, renewed while the chat continu
 STALE_AFTER_SECONDS = 2 * 3600  # a bot not seen for 2h is flagged in the brief
 CLAIM_WINDOW_SECONDS = 48 * 3600
 MAX_TEXT = 400
+# Bounds for state reads: board/active are tiny objects and ledger entries
+# carry at most MAX_TEXT chars of text, so anything past these caps is
+# corrupt or planted, not a bigger legitimate state.  The ledger total cap
+# is generous (history grows) but still stops an unbounded buffer.
+MAX_STATE_BYTES = 8 * 1024 * 1024
+MAX_JSONL_BYTES = 64 * 1024 * 1024
+MAX_JSONL_LINE_BYTES = 64 * 1024
 # Fail-closed filter for free text written to the shared files: a note/text that
 # looks like a password, API key, bearer token or card number is refused.
 SECRET_RE = re.compile(
@@ -286,11 +294,92 @@ def _path(d, name):
     return os.path.join(d, name)
 
 
+def _state_error(path, why):
+    return Usage(f"refused: {os.path.basename(str(path))} {why}; "
+                 "fix or remove the corrupt state file", 2)
+
+
+def _open_state(path, flags, mode=0o600):
+    """Open a state file refusing planted links and non-regular files.
+
+    O_NOFOLLOW keeps a symlink planted in the coordination directory from
+    redirecting reads/appends/locks outside it; O_NONBLOCK plus the
+    regular-file check keeps a FIFO/device from hanging the caller.
+    """
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise _state_error(path, f"cannot be opened safely ({type(e).__name__})") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _state_error(path, "is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_state_bytes(path, cap):
+    """Bounded bytes of a state file, or None when it does not exist."""
+    try:
+        fd = _open_state(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        if os.fstat(fd).st_size > cap:
+            raise _state_error(path, f"exceeds the {cap}-byte state limit")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(1024 * 1024, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                raise _state_error(path, f"exceeds the {cap}-byte state limit")
+        return b"".join(chunks)
+    except OSError as e:
+        raise _state_error(path, f"cannot be read ({type(e).__name__})") from None
+    finally:
+        os.close(fd)
+
+
+def _strict_loads(raw, path):
+    """JSON object with no duplicate keys and no NaN/Infinity constants.
+
+    Duplicate keys are last-wins in plain json.loads, which would let a
+    second "keys"/"holder"/"bot" silently replace the first; deep nesting
+    raises RecursionError, which must fail closed, not crash the caller.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise ValueError(f"non-finite constant {name}")
+
+    try:
+        data = json.loads(raw, object_pairs_hook=no_duplicates,
+                          parse_constant=no_constants)
+    except (ValueError, RecursionError) as e:
+        raise _state_error(path, f"is not valid strict JSON ({type(e).__name__})") from None
+    if not isinstance(data, dict):
+        raise _state_error(path, "is not a JSON object")
+    return data
+
+
 @contextmanager
 def _lock(d, exclusive=True, create=True):
     if create:
         os.makedirs(d, exist_ok=True)
-    fd = os.open(_path(d, ".claims.lock"), os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    fd = _open_state(_path(d, ".claims.lock"),
+                     os.O_CREAT | os.O_RDWR | os.O_APPEND)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a+") as lock:
         try:
@@ -301,13 +390,17 @@ def _lock(d, exclusive=True, create=True):
 
 
 def _read_json(path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
+    """Strict state object; only a missing file yields ``default``.
+
+    A corrupt board/active file must never read as fresh/empty: board.json
+    carries the registered signing keys, so resetting it would make
+    unsigned entries acceptable again, and resetting active.json would
+    hand the token to a second holder.
+    """
+    raw = _read_state_bytes(path, MAX_STATE_BYTES)
+    if raw is None:
         return default
-    except ValueError:
-        return default
+    return _strict_loads(raw, path)
 
 
 def _write_json(path, obj):
@@ -337,24 +430,28 @@ def _write_json(path, obj):
 
 
 def _read_jsonl(path):
+    """Every ledger entry, strict; only a missing file yields ``[]``.
+
+    Skipping a corrupt line would hide that entry from verify and from the
+    claim guard, so any bad line fails the whole read closed.
+    """
+    raw = _read_state_bytes(path, MAX_JSONL_BYTES)
+    if raw is None:
+        return []
     out = []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
-    except FileNotFoundError:
-        pass
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) > MAX_JSONL_LINE_BYTES:
+            raise _state_error(path, "has a line over the "
+                               f"{MAX_JSONL_LINE_BYTES}-byte entry limit")
+        out.append(_strict_loads(line, path))
     return out
 
 
 def _append_jsonl(path, obj):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = _open_state(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n")
@@ -363,9 +460,17 @@ def _append_jsonl(path, obj):
 
 
 def _board(d):
-    b = _read_json(_path(d, "board.json"), None)
-    if not isinstance(b, dict) or not isinstance(b.get("bots"), dict):
-        b = {"schema": 1, "bots": {}}
+    """Registered-key board; missing is fresh, corrupt fails closed."""
+    path = _path(d, "board.json")
+    b = _read_json(path, None)
+    if b is None:
+        return {"schema": 1, "bots": {}}
+    schema = b.get("schema", 1)  # pre-schema boards are still schema 1
+    if isinstance(schema, bool) or schema != 1 \
+            or not isinstance(b.get("bots"), dict) \
+            or not all(isinstance(e, dict) for e in b["bots"].values()) \
+            or ("keys" in b and not isinstance(b["keys"], dict)):
+        raise _state_error(path, "does not match the board schema")
     return b
 
 
@@ -706,7 +811,11 @@ def _ledger_entries(d):
 
 
 def _verify_counts(d):
-    cache = {}
+    # Read the board once up front (and reuse it as the verify snapshot):
+    # a corrupt registered-key board fails verify even if the ledger is
+    # empty and no entry would otherwise trigger a board read.
+    cache = {"board": _board(d), "registered": {}, "retired": {},
+             "pub_points": {}}
     results = [(label, _verify_entry(d, e, _cache=cache))
                for label, e in _ledger_entries(d)]
     counts = {"signed-ok": 0, "unsigned": 0, "BAD-SIG": 0}
@@ -1500,7 +1609,9 @@ def snapshot(directory=None):
             board = _board(d)["bots"]
             claims = _read_jsonl(_path(d, "claims.jsonl"))
             timeline = _read_jsonl(_path(d, "timeline.jsonl"))
-    except OSError:
+    except (OSError, Usage):
+        # Read-only /stats summary: corrupt state reports as unavailable,
+        # never as a healthy empty board (writes/verify fail closed).
         return None
     now = _now()
     exp = _parse((act or {}).get("expires"))

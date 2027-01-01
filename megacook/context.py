@@ -19,6 +19,11 @@ import re
 MESSAGE_OVERHEAD_TOKENS = 4
 # Fixed cost of presenting a tool list at all.
 TOOLS_OVERHEAD_TOKENS = 8
+# Largest token count a budget/reserve/overhead may declare: int64 max,
+# matching router.MAX_TOKENS for usage counts.  Anything larger is a config
+# or client error, not a context window, and is refused (see
+# _validate_token_count) instead of overflowing float conversion downstream.
+MAX_TOKEN_COUNT = 2 ** 63 - 1
 
 _CONTEXT_CODES = frozenset({
     "context_length_exceeded", "context_length", "max_context_length",
@@ -133,19 +138,43 @@ def _safe_str(value) -> str:
 
 
 def _validate_token_count(name, value):
-    """A token budget/reserve must be a finite, non-bool, non-negative number.
+    """A token budget/reserve must be a finite, non-bool, non-negative number
+    no larger than ``MAX_TOKEN_COUNT``.
 
-    Anything else (NaN, inf, bool, string, negative, None) raises a clear
-    ValueError naming the field, instead of a raw TypeError/ValueError from
-    int()/comparisons or silent coercion that could mis-decide fit.  Valid
-    values are returned unchanged (int or float), preserving existing
-    arithmetic for well-formed callers.
+    Anything else (NaN, inf, bool, string, negative, None, or a huge int /
+    float past the cap) raises a clear ValueError naming the field, instead
+    of a raw TypeError/OverflowError from int()/float conversion or silent
+    coercion that could mis-decide fit.  Valid values are returned unchanged
+    (int or float), preserving existing arithmetic for well-formed callers.
     """
+    # Bound before any float conversion: math.isfinite(10**400) raises
+    # OverflowError, while int/float comparison against the cap is exact and
+    # rejects huge ints cleanly.  Only floats need the isfinite check.
     if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value < 0):
+            or (isinstance(value, float) and not math.isfinite(value))
+            or value < 0 or value > MAX_TOKEN_COUNT):
         raise ValueError(
-            f"{name} must be a finite, non-negative number, got {value!r}")
+            f"{name} must be a finite, non-negative number no larger than "
+            f"{MAX_TOKEN_COUNT}, got {_safe_repr(value)}")
     return value
+
+
+def _safe_repr(value) -> str:
+    """repr() that cannot itself raise or flood the message.
+
+    An int past the int<->str digit limit makes repr() raise ValueError;
+    describe it by magnitude instead, so the validator's own error is the
+    one the caller sees.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        digits = value.bit_length()
+        if digits > 200:
+            return f"<int with {digits} bits>"
+    try:
+        shown = repr(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+    return shown if len(shown) <= 80 else shown[:77] + "..."
 
 
 def estimate_message_tokens(message) -> int:
@@ -172,8 +201,8 @@ def estimate_request_tokens(body, reserved_output=0) -> int:
 
     Counts messages (including tool calls and tool results), tool
     definitions, and the other generation fields that reach the upstream.
-    ``reserved_output`` must be a finite, non-bool, non-negative number;
-    anything else raises ValueError.
+    ``reserved_output`` must be a finite, non-bool, non-negative number
+    no larger than ``MAX_TOKEN_COUNT``; anything else raises ValueError.
     """
     reserved_output = _validate_token_count("reserved_output", reserved_output)
     if not isinstance(body, dict):
@@ -241,7 +270,8 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
     Returns ``(messages, removed_turns, removed_messages)``, or ``None``
     when even the protected content cannot fit the budget.
     ``budget_tokens``, ``reserved_output`` and ``overhead_tokens`` must be
-    finite, non-bool, non-negative numbers; anything else raises ValueError.
+    finite, non-bool, non-negative numbers no larger than
+    ``MAX_TOKEN_COUNT``; anything else raises ValueError.
     """
     budget_tokens = _validate_token_count("budget_tokens", budget_tokens)
     reserved_output = _validate_token_count("reserved_output", reserved_output)
@@ -293,3 +323,245 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
     if not fits(kept, removed_turns):
         return None
     return build(kept, removed_turns), removed_turns, removed_messages
+
+
+# ---------------------------------------------------------------------------
+# Offline planning CLI: `python3 -m megacook.context plan [FILE|-]`
+#
+# The estimator and compactor above were internal-only: an operator could
+# not ask "will this prompt/request fit a model's declared context_tokens
+# window, and how much must go?" without sending it and learning from a
+# 413.  `plan` answers locally -- no network, no spend, nothing sent --
+# using exactly the router's estimator, so the verdict matches routing.
+# Exit codes: 0 fits (or no --limit given), 1 overflow, 2 bad input/usage.
+# ---------------------------------------------------------------------------
+
+# Bounded like the router's upstream-body cap; a plan never needs more.
+MAX_PLAN_INPUT_BYTES = 16 * 1024 * 1024
+
+_REQUEST_KEYS = ("messages", "tools", "tool_choice", "response_format", "stop")
+
+
+def _classify_input(text, input_format):
+    """Return (kind, body_or_messages_or_None) for decoded input text.
+
+    ``auto``: a JSON object carrying request fields is a request body, a
+    JSON list is a message list, anything else (including other JSON) is
+    literal prompt text.  Explicit formats fail closed on a bad shape
+    instead of silently estimating the wrong thing.
+    """
+    if input_format == "text":
+        return "text", None
+    stripped = text.strip()
+    parsed = None
+    if stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            # Malformed or absurdly nested JSON: auto mode falls back to
+            # literal text; explicit formats fail closed below.
+            parsed = None
+    if input_format == "request":
+        if not isinstance(parsed, dict):
+            raise ValueError("input is not a JSON request object")
+        return "request", parsed
+    if input_format == "messages":
+        if not isinstance(parsed, list):
+            raise ValueError("input is not a JSON message list")
+        return "messages", parsed
+    if isinstance(parsed, dict) and any(k in parsed for k in _REQUEST_KEYS):
+        return "request", parsed
+    if isinstance(parsed, list):
+        return "messages", parsed
+    return "text", None
+
+
+def plan_context(raw, limit=None, model=None, reserved_output=0,
+                 input_format="auto"):
+    """Plan one prompt/request against a context window.  Pure, offline.
+
+    ``raw`` is bytes (strict UTF-8; anything else raises ValueError --
+    fail closed, never estimate mojibake) or str.  ``limit`` is the
+    model's declared ``context_tokens`` (positive int) or None for an
+    estimate with no verdict.  ``model`` is an operator label echoed in
+    the report (this module stays config-free; the router owns specs).
+    Returns a JSON-serialisable dict; see the CLI for the field meanings.
+    """
+    if isinstance(raw, str):
+        raw_bytes = raw.encode("utf-8", "surrogatepass")
+        text = raw
+    elif isinstance(raw, (bytes, bytearray)):
+        raw_bytes = bytes(raw)
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"input is not valid UTF-8: {exc}") from exc
+    else:
+        raise ValueError(f"input must be bytes or str, got {type(raw).__name__}")
+    if len(raw_bytes) > MAX_PLAN_INPUT_BYTES:
+        raise ValueError(
+            f"input exceeds {MAX_PLAN_INPUT_BYTES} bytes; refusing to plan")
+    if input_format not in ("auto", "text", "request", "messages"):
+        raise ValueError(f"unknown input format {input_format!r}")
+    if limit is not None and (isinstance(limit, bool)
+                              or not isinstance(limit, int) or limit <= 0):
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    reserved_output = _validate_token_count("reserved_output", reserved_output)
+    if model is not None and (not isinstance(model, str) or not model
+                              or len(model) > 200
+                              or any(ord(c) < 32 or ord(c) == 127
+                                     for c in model)):
+        raise ValueError("model must be a short printable label")
+
+    kind, parsed = _classify_input(text, input_format)
+    messages = None
+    overhead = 0
+    if kind == "text":
+        estimated = estimate_text_tokens(text)
+    elif kind == "messages":
+        messages = parsed
+        estimated = sum(estimate_message_tokens(m) for m in messages)
+    else:
+        estimated = estimate_request_tokens(parsed)
+        if isinstance(parsed.get("messages"), list):
+            messages = parsed["messages"]
+            overhead = max(0, estimated - sum(
+                estimate_message_tokens(m) for m in messages))
+    reserved = int(reserved_output)
+    total = estimated + reserved
+
+    plan = {
+        "model": model,
+        "input_kind": kind,
+        "input_bytes": len(raw_bytes),
+        "estimated_tokens": estimated,
+        "reserved_output_tokens": reserved,
+        "total_tokens": total,
+        "limit_tokens": limit,
+        "fits": None,
+        "headroom_tokens": None,
+        "overflow_tokens": None,
+        "trim_tokens": None,
+        "approx_trim_bytes": None,
+        "compaction": None,
+    }
+    if limit is None:
+        return plan
+    overflow = max(0, total - limit)
+    plan.update({
+        "fits": overflow == 0,
+        "headroom_tokens": limit - total,
+        "overflow_tokens": overflow,
+        "trim_tokens": overflow,
+        # Estimator inverse (~1 token per 3 UTF-8 bytes): roughly how
+        # much literal text to cut.  Only meaningful for plain text.
+        "approx_trim_bytes": overflow * 3 if kind == "text" else None,
+    })
+    if messages is not None:
+        result = compact_messages(messages, budget_tokens=limit,
+                                  reserved_output=reserved,
+                                  overhead_tokens=overhead)
+        if result is None:
+            plan["compaction"] = {"possible": False, "removed_turns": None,
+                                  "removed_messages": None,
+                                  "compacted_total_tokens": None}
+        else:
+            kept, removed_turns, removed_messages = result
+            plan["compaction"] = {
+                "possible": True,
+                "removed_turns": removed_turns,
+                "removed_messages": removed_messages,
+                "compacted_total_tokens": (
+                    overhead + reserved
+                    + sum(estimate_message_tokens(m) for m in kept)),
+            }
+    return plan
+
+
+def _format_plan_text(plan):
+    lines = []
+    if plan["model"]:
+        lines.append(f"model: {plan['model']}")
+    lines.append(f"input: {plan['input_kind']}, {plan['input_bytes']} bytes")
+    lines.append(f"estimated prompt tokens: {plan['estimated_tokens']}")
+    if plan["reserved_output_tokens"]:
+        lines.append(
+            f"reserved output tokens: {plan['reserved_output_tokens']}")
+    lines.append(f"total tokens: {plan['total_tokens']}")
+    if plan["limit_tokens"] is None:
+        lines.append("no --limit given: no fit verdict")
+        return "\n".join(lines)
+    lines.append(f"context limit: {plan['limit_tokens']}")
+    if plan["fits"]:
+        lines.append(f"fits: yes ({plan['headroom_tokens']} tokens to spare)")
+    else:
+        lines.append(f"fits: no, overflow by {plan['overflow_tokens']} tokens")
+        trim = f"trim at least {plan['trim_tokens']} tokens"
+        if plan["approx_trim_bytes"] is not None:
+            trim += f" (~{plan['approx_trim_bytes']} bytes of text)"
+        lines.append(trim)
+        comp = plan["compaction"]
+        if comp is not None:
+            if comp["possible"]:
+                lines.append(
+                    "compaction: dropping "
+                    f"{comp['removed_turns']} oldest turn(s) "
+                    f"({comp['removed_messages']} message(s)) fits at "
+                    f"{comp['compacted_total_tokens']} tokens")
+            else:
+                lines.append(
+                    "compaction: cannot fit; protected system/latest "
+                    "content alone exceeds the limit")
+    return "\n".join(lines)
+
+
+def main(argv=None, stdin_bytes=None):
+    """`plan` subcommand; returns the process exit code (see header)."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="megacook.context",
+        description="Offline context-window planning (no network, no spend).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser(
+        "plan", help="estimate tokens and check fit against a context limit")
+    p.add_argument("file", nargs="?", default="-",
+                   help="prompt/request file, or - for stdin (default)")
+    p.add_argument("--model", help="model label, e.g. provider/model-id")
+    p.add_argument("--limit", type=int, metavar="TOKENS",
+                   help="declared context_tokens window to check against")
+    p.add_argument("--reserved-output", type=int, default=0, metavar="TOKENS",
+                   help="output tokens to reserve inside the window")
+    p.add_argument("--input-format", default="auto",
+                   choices=("auto", "text", "request", "messages"),
+                   help="auto-detect (default), or force an interpretation")
+    p.add_argument("--json", action="store_true", help="emit JSON")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.file == "-":
+            if stdin_bytes is not None:
+                raw = stdin_bytes
+            else:
+                # Bounded read: one byte past the cap proves oversize
+                # without buffering an unbounded stdin.
+                raw = sys.stdin.buffer.read(MAX_PLAN_INPUT_BYTES + 1)
+        else:
+            with open(args.file, "rb") as fh:
+                raw = fh.read(MAX_PLAN_INPUT_BYTES + 1)
+        plan = plan_context(raw, limit=args.limit, model=args.model,
+                            reserved_output=args.reserved_output,
+                            input_format=args.input_format)
+    except (OSError, ValueError) as exc:
+        print(f"context plan: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(plan, indent=2, sort_keys=True))
+    else:
+        print(_format_plan_text(plan))
+    return 0 if plan["fits"] is not False else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

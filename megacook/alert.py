@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 from .config import state_dir
-from .hooks import run_command, secret_names
+from .hooks import run_command, secret_names, valid_hook_timeout
 from .private_fs import open_private_lock
 from .sendguard import reserve_external_send
 
@@ -212,8 +212,11 @@ def _hook_config(cfg):
         log.error("alert hook must be a shell string or argument array; hook skipped")
         return None, None
     timeout = alert_cfg.get("timeout_seconds", 15)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
-            or not math.isfinite(timeout) or timeout <= 0:
+    # Same bounds run_command enforces (incl. the 3600s cap), checked
+    # here so an over-cap/huge timeout skips the hook *before* the
+    # sendguard reservation instead of burning it; bounds-first also
+    # avoids math.isfinite(10**400) raising OverflowError.
+    if not valid_hook_timeout(timeout):
         log.error("alert timeout_seconds %r is invalid; hook skipped", timeout)
         return None, None
     return hook, timeout

@@ -116,15 +116,22 @@ def test_ed25519_and_decode_helpers_reject_malformed_inputs(monkeypatch, tmp_pat
     assert zc._decode_board_pub(_b64(pub)) == pub
 
 
-def test_json_file_helpers_tolerate_corruption(zcenv):
+def test_json_file_helpers_fail_closed_on_corruption(zcenv):
+    # Corrupt state must not reset the registered-key board or skip ledger
+    # entries (see tests/test_zc_state_fail_closed.py); missing files are
+    # the only fresh/empty case.
     d, _ = zcenv
     d.mkdir(parents=True)
-    (d / "board.json").write_text("{not json")
     assert zc._board(d) == {"schema": 1, "bots": {}}
+    (d / "board.json").write_text("{not json")
+    with pytest.raises(zc.Usage):
+        zc._board(d)
     (d / "board.json").write_text(json.dumps({"bots": []}))
-    assert zc._board(d)["bots"] == {}
+    with pytest.raises(zc.Usage):
+        zc._board(d)
     (d / "timeline.jsonl").write_text("\n{bad json\n" + json.dumps({"a": 1}) + "\n")
-    assert zc._read_jsonl(d / "timeline.jsonl") == [{"a": 1}]
+    with pytest.raises(zc.Usage):
+        zc._read_jsonl(d / "timeline.jsonl")
     # _parse accepts extended ISO offsets and rejects bad values
     assert zc._parse("2026-12-29T10:00:00+01:00") is not None
     assert zc._parse("garbage") is None
@@ -162,12 +169,12 @@ def test_legacy_board_and_retired_key_shapes(zcenv, monkeypatch):
     cur = zc._current_pub(d, "atlas")
     assert cur == (fp, pub)
     assert "not-a-dict-fp" in zc._retired_fps(d, "atlas")
-    # malformed keys structure
+    # malformed keys structure fails closed instead of reading as "no keys
+    # registered" (which would re-allow unsigned entries)
     board["keys"] = []
     (d / "board.json").write_text(json.dumps(board))
-    assert zc._board_key_entry(d, "atlas") == {}
-    assert zc._current_pub(d, "atlas") is None
-    assert zc._retired_fps(d, "atlas") == set()
+    with pytest.raises(zc.Usage):
+        zc._board_key_entry(d, "atlas")
 
 
 def test_seal_and_verify_error_branches(zcenv, monkeypatch):

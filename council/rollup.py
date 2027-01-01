@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -231,6 +232,81 @@ def build_rollup(rows):
     return rollup
 
 
+def build_trend(rows):
+    """Per-day council-vs-solo trend over ALL rounds (not just latest/task).
+
+    build_rollup() deliberately keeps one row per task, so it cannot show
+    whether the council is getting better or worse over time. Voided rounds
+    (served_by mismatch) and malformed rows are counted, never scored.
+    Read-only: writes nothing (unlike main()'s default rollup files).
+    """
+    days = {}
+    voided = malformed = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            malformed += 1
+            continue
+        if r.get("served_by_mismatches"):
+            voided += 1
+            continue
+        ts = r.get("ts")
+        day = "unknown"
+        if isinstance(ts, str) and len(ts) >= 10:
+            # Only a real YYYY-MM-DD date gets its own bucket; arbitrary
+            # ts prefixes ("not-a-date", "2026-13-45") must not invent days.
+            try:
+                from datetime import date as _date
+                _date.fromisoformat(ts[:10])
+                day = ts[:10]
+            except ValueError:
+                pass
+        winner = r.get("winner")
+        score = r.get("score") if isinstance(r.get("score"), dict) else {}
+        if isinstance(score.get("solo"), bool) or isinstance(score.get("council"), bool):
+            malformed += 1
+            continue
+        try:
+            solo = float(score["solo"]); council = float(score["council"])
+        except (KeyError, TypeError, ValueError):
+            malformed += 1
+            continue
+        if not (math.isfinite(solo) and math.isfinite(council)):
+            malformed += 1
+            continue
+        if winner not in ("council", "solo", "tie"):
+            malformed += 1
+            continue
+        slot = days.setdefault(day, {"day": day, "rounds": 0, "council": 0,
+                                     "solo": 0, "tie": 0, "_solo": 0.0,
+                                     "_council": 0.0, "calls": 0})
+        slot["rounds"] += 1
+        slot[winner] += 1
+        slot["_solo"] += solo; slot["_council"] += council
+        calls = r.get("calls_used") if isinstance(r.get("calls_used"), dict) else {}
+        total = calls.get("total")
+        if isinstance(total, (int, float)) and not isinstance(total, bool) \
+                and math.isfinite(total) and total >= 0:
+            slot["calls"] += total
+    out = []
+    for day in sorted(days):
+        slot = days[day]
+        n = slot["rounds"]
+        decisive = slot["council"] + slot["solo"]
+        out.append({
+            "day": day, "rounds": n, "council_wins": slot["council"],
+            "solo_wins": slot["solo"], "ties": slot["tie"],
+            "council_win_rate_decisive": (round(slot["council"] / decisive, 4)
+                                          if decisive else None),
+            "mean_score_solo": round(slot["_solo"] / n, 4),
+            "mean_score_council": round(slot["_council"] / n, 4),
+            "calls": slot["calls"],
+        })
+    return {"schema": "council-trend/1", "days": out,
+            "rounds_scored": sum(d["rounds"] for d in out),
+            "rounds_voided": voided, "rows_malformed": malformed,
+            "usd": 0.0, "writes_nothing": True}
+
+
 def _na(v):
     return "n/a" if v is None else v
 
@@ -299,11 +375,16 @@ def main(argv=None):
     ap.add_argument("--in", dest="inp", default=str(common.SCOREBOARD))
     ap.add_argument("--json-out", default=str(common.COUNCIL_DIR / "rollup.json"))
     ap.add_argument("--md-out", default=str(common.COUNCIL_DIR / "rollup.md"))
+    ap.add_argument("--trend", action="store_true",
+                    help="print per-day trend JSON and write nothing")
     args = ap.parse_args(argv)
     rows = common.read_rows(args.inp)
     if not rows:
         print("no scoreboard rows at", args.inp, file=sys.stderr)
         return 1
+    if args.trend:
+        print(json.dumps(build_trend(rows), indent=1))
+        return 0
     r = build_rollup(rows)
     Path(args.json_out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
     Path(args.md_out).write_text(render_md(r), encoding="utf-8")

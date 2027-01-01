@@ -40,6 +40,10 @@ from pathlib import Path
 from .private_fs import atomic_write_text, open_private_lock
 
 MANIFEST_NAME = "manifest.json"
+# A checkpoint holds every finished result, so the cap is generous; it exists
+# so a huge planted/corrupt manifest is refused instead of being read whole
+# into memory by status/cancel/resume before any validation (#303).
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 CANCEL_NAME = "cancel"
 LOCK_NAME = "lock"
 DEFAULT_MAX_CALLS = 1000
@@ -438,18 +442,133 @@ def _write_manifest(state_dir: Path, manifest: dict) -> None:
                       json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
 
 
+def _is_nonneg_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _utf8_clean(obj) -> bool:
+    """Reject lone surrogates (which json.dumps writes but UTF-8 cannot encode)."""
+    if isinstance(obj, str):
+        try:
+            obj.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+    elif isinstance(obj, dict):
+        return all(_utf8_clean(k) and _utf8_clean(v) for k, v in obj.items())
+    elif isinstance(obj, list):
+        return all(_utf8_clean(v) for v in obj)
+    return True
+
+
+def _strict_json_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _reject_constant(value):
+    raise ValueError("non-finite constant")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        # 1e999 overflows to inf; loaded, it rewrites as literal
+        # Infinity and the checkpoint then refuses itself as corrupt.
+        raise ValueError("non-finite number")
+    return value
+
+
+def _validate_manifest(manifest: dict, state_dir: Path) -> dict:
+    """Fail closed on a corrupt checkpoint instead of crashing consumers.
+
+    Only the fields consumers rely on are checked, and only when present
+    (missing fields keep their long-standing defaults), so every manifest
+    the writer emits -- and minimal hand-written ones -- still load.  The
+    error names the field but never echoes its value.
+    """
+    def corrupt(field):
+        raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
+                         f"{field} has an unexpected shape")
+
+    try:
+        utf8_clean = _utf8_clean(manifest)
+    except RecursionError:
+        utf8_clean = False
+    if not utf8_clean:
+        corrupt("string encoding")
+    if "results" in manifest:
+        results = manifest["results"]
+        if not isinstance(results, dict):
+            corrupt("results")
+        for row in results.values():
+            if not isinstance(row, dict) or row.get("status") not in ("ok", "error"):
+                corrupt("results row")
+            for field in ("model", "result", "error"):
+                if field in row and row[field] is not None \
+                        and not isinstance(row[field], str):
+                    corrupt(f"results row {field}")
+            status = row["status"]
+            required = "result" if status == "ok" else "error"
+            if not isinstance(row.get(required), str):
+                corrupt(f"results row {required}")
+    if "order" in manifest and (not isinstance(manifest["order"], list)
+                                or not all(isinstance(k, str)
+                                           for k in manifest["order"])):
+        corrupt("order")
+    for field in ("calls_made", "max_calls", "chunk_chars", "reduce_group",
+                  "estimated_calls", "skipped_symlinks"):
+        if field in manifest and not _is_nonneg_int(manifest[field]):
+            corrupt(field)
+    for field, minimum in (("max_calls", 1), ("chunk_chars", 1),
+                           ("reduce_group", 2)):
+        if field in manifest and manifest[field] < minimum:
+            corrupt(field)
+    for field in ("kind", "status", "pause_reason", "out", "input",
+                  "prompt_file", "source", "task", "batch_id", "created_at",
+                  "input_hash", "template_hash", "document_hash"):
+        if field in manifest and not isinstance(manifest[field], str):
+            corrupt(field)
+    if manifest.get("target_language") is not None \
+            and not isinstance(manifest["target_language"], str):
+        corrupt("target_language")
+    # Resume-identity paths: a NUL byte crashes resume with raw
+    # ValueError (embedded null byte); result strings stay exempt.
+    for field in ("out", "input", "prompt_file", "source"):
+        if isinstance(manifest.get(field), str) and "\x00" in manifest[field]:
+            corrupt(field)
+    return manifest
+
+
 def load_manifest(state_dir) -> dict:
     state_dir = Path(state_dir)
     path = state_dir / MANIFEST_NAME
     if path.is_symlink() or not path.is_file():
         raise BatchError(f"no batch checkpoint found in {state_dir}")
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
+                             f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+        manifest = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except BatchError:
+        raise
+    except (OSError, ValueError, UnicodeError, RecursionError):
         raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt") from None
-    if not isinstance(manifest, dict) or manifest.get("version") != 1:
+    if not isinstance(manifest, dict) \
+            or not _is_nonneg_int(manifest.get("version")) \
+            or manifest["version"] != 1:
         raise BatchError(f"batch checkpoint in {state_dir} has an unknown format")
-    return manifest
+    return _validate_manifest(manifest, state_dir)
 
 
 def _acquire_lock(state_dir: Path):
@@ -1051,6 +1170,12 @@ def run_document(source, task, out_path, client, *, state_dir=None, target_langu
 def resume_batch(state_dir, client, **kwargs) -> dict:
     """Resume whatever kind of batch a checkpoint describes."""
     manifest = load_manifest(state_dir)
+    required = {"run": ("input", "prompt_file", "out"),
+                "document": ("source", "task", "out")}.get(manifest.get("kind"), ())
+    if required and not all(isinstance(manifest.get(field), str) and manifest[field]
+                            for field in required):
+        raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
+                         "missing resume identity")
     if manifest.get("kind") == "run":
         return run_records(manifest["input"], manifest["prompt_file"], manifest["out"],
                            client, state_dir=state_dir, **kwargs)

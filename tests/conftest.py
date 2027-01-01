@@ -126,6 +126,19 @@ def lock_default_template():
 
 
 @pytest.fixture(autouse=True)
+def no_system_config(monkeypatch):
+    """Discovery probes /etc/megacook first; tests must not depend on (or be
+    broken by) a system layout on the machine running them. Tests for the
+    system layout itself override SYSTEM_CONFIG_PATH with a tmp path.
+    raising=False keeps this fixture harmless against older code."""
+    monkeypatch.setattr(
+        "megacook.config.SYSTEM_CONFIG_PATH",
+        Path("/etc/megacook-absent-in-tests/config.toml"),
+        raising=False,
+    )
+
+
+@pytest.fixture(autouse=True)
 def clear_systemd_markers(monkeypatch):
     """Restore refuses systemd contexts; unit-test runs must not inherit them."""
     for name in ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "MEGACOOK_AGENT"):

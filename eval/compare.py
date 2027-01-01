@@ -24,32 +24,141 @@ Notes on honesty:
     drop, so wall-clock noise does not flip a verdict.
   * Labels must have been produced by the same suite (suite_sha256) over the
     same task set; otherwise INVALID.
+  * Malformed input fails closed: non-finite/out-of-range metrics, a missing
+    or empty suite_sha256, unequal reps, or a --tol outside [0, 1) are
+    INVALID (exit 2), never KEEP and never a traceback. Metric validation
+    covers the two compared blocks; other labels' rows only need to be
+    structurally sound (JSON object with a string run_id) so legacy rows do
+    not poison the gate.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parent
 
+MAX_LINE_CHARS = 8 * 1024 * 1024
+MAX_ROWS = 2_000_000
+MAX_PROBLEMS = 20
+MAX_METRIC = 1e12  # time_s / tokens.total ceiling; keeps means finite
+MAX_COUNT = 10**9  # checks/tests passed/total ceiling
+
+
+class InvalidInput(Exception):
+    """Malformed results input; the gate verdict is INVALID (exit 2)."""
+
 
 def load_rows(path: Path):
     rows = []
-    with path.open(encoding="utf-8") as fh:
-        for i, line in enumerate(fh, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except Exception as e:
-                raise SystemExit(f"{path}:{i}: invalid JSON: {e}")
-            if "run_id" not in row:
-                raise SystemExit(f"{path}:{i}: row has no run_id")
-            rows.append(row)
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for i, line in enumerate(fh, 1):
+                if len(line) > MAX_LINE_CHARS:
+                    raise InvalidInput(f"{path}:{i}: row exceeds {MAX_LINE_CHARS} chars")
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception as e:
+                    raise InvalidInput(f"{path}:{i}: invalid JSON: {e}")
+                if not isinstance(row, dict):
+                    raise InvalidInput(f"{path}:{i}: row is not a JSON object")
+                if not isinstance(row.get("run_id"), str) or not row["run_id"]:
+                    raise InvalidInput(f"{path}:{i}: row has no string run_id")
+                rows.append(row)
+                if len(rows) > MAX_ROWS:
+                    raise InvalidInput(f"{path}: more than {MAX_ROWS} rows")
+    except (OSError, UnicodeDecodeError) as e:
+        raise InvalidInput(f"{path}: cannot read results: {e}")
     return rows
+
+
+def _is_number(v):
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # int too large to convert to float
+        return False
+
+
+def _is_count(v):
+    return _is_number(v) and float(v).is_integer() and 0 <= v <= MAX_COUNT
+
+
+def validate_block(rows, label):
+    """Problems with one compared block; empty list means well-formed."""
+    problems = []
+
+    def bad(msg):
+        if len(problems) < MAX_PROBLEMS:
+            problems.append(f"{label}: {msg}")
+
+    suites = set()
+    reps = {}
+    for n, r in enumerate(rows, 1):
+        where = f"row {n}"
+        tid = r.get("task_id")
+        if not isinstance(tid, str) or not tid:
+            bad(f"{where}: task_id is not a non-empty string")
+        else:
+            reps[tid] = reps.get(tid, 0) + 1
+            where = f"task {tid}"
+        sha = r.get("suite_sha256")
+        if not isinstance(sha, str) or not sha:
+            bad(f"{where}: suite_sha256 missing or not a non-empty string")
+        else:
+            suites.add(sha)
+        if not isinstance(r.get("pass"), bool):
+            bad(f"{where}: pass is not a bool")
+        pr = r.get("pass_rate")
+        if not _is_number(pr) or not 0.0 <= pr <= 1.0:
+            bad(f"{where}: pass_rate {pr!r} is not finite in [0, 1]")
+        t = r.get("time_s")
+        if t is not None and (not _is_number(t) or not 0 <= t <= MAX_METRIC):
+            bad(f"{where}: time_s {t!r} is not finite in [0, {MAX_METRIC:g}]")
+        tok = r.get("tokens")
+        if tok is not None:
+            if (
+                not isinstance(tok, dict)
+                or not _is_number(tok.get("total"))
+                or not 0 <= tok["total"] <= MAX_METRIC
+            ):
+                bad(f"{where}: tokens.total is not finite in [0, {MAX_METRIC:g}]")
+        rep = r.get("rep")
+        if rep is not None and not (_is_count(rep) and rep >= 1):
+            bad(f"{where}: rep {rep!r} is not a positive integer")
+        for field in ("checks", "tests"):
+            v = r.get(field)
+            if v is None:
+                continue
+            if (
+                not isinstance(v, dict)
+                or not _is_count(v.get("passed"))
+                or not _is_count(v.get("total"))
+                or v["passed"] > v["total"]
+            ):
+                bad(f"{where}: {field} is not {{passed, total}} counts with passed <= total")
+        for field in ("failing_checks", "errors"):
+            v = r.get(field)
+            if v is not None and (
+                not isinstance(v, list) or not all(isinstance(x, str) for x in v)
+            ):
+                bad(f"{where}: {field} is not a list of strings")
+    if len(suites) > 1:
+        bad(f"rows span {len(suites)} different suite_sha256 values")
+    if len(set(reps.values())) > 1:
+        bad(f"unequal reps per task: {dict(sorted(reps.items()))}")
+    return problems
+
+
+def valid_tol(tol):
+    return _is_number(tol) and 0.0 <= tol < 1.0
 
 
 def latest_block(rows, label):
@@ -109,6 +218,7 @@ def aggregate(rows):
         "ts_first": rows[0].get("ts") if rows else None,
         "ts_last": rows[-1].get("ts") if rows else None,
         "tasks": [pt["task_id"] for pt in per_task],
+        "reps_by_task": {pt["task_id"]: pt["reps"] for pt in per_task},
         "per_task": per_task,
         "tasks_passed": sum(1 for pt in per_task if pt["pass"]),
         "tasks_total": len(per_task),
@@ -116,7 +226,7 @@ def aggregate(rows):
         "checks_rate": mean([pt["checks"] for pt in per_task]),
         "tests_rate": mean([pt["tests"] for pt in per_task]),
         "time_s": mean([pt["time_s"] for pt in per_task]),
-        "tokens_per_run": round(sum(pt["tokens"] or 0 for pt in per_task) / max(1, reps), 3),
+        "tokens_per_run": round(sum(pt["tokens"] or 0 for pt in per_task), 3),
         "tokens_missing_rows": tokens_missing,
         "tokens_comparable": tokens_missing == 0 and sum(1 for r in rows if (r.get("tokens") or {}).get("total")) > 0,
         "rows_with_errors": sum(1 for r in rows if r.get("errors")),
@@ -137,12 +247,18 @@ def compare_common(a, b):
     if not a["rows"] or not b["rows"]:
         problems.append("a label has no rows")
         return problems
-    if a["suite_sha256"] != b["suite_sha256"]:
+    if not a["suite_sha256"] or not b["suite_sha256"]:
+        problems.append("suite_sha256 missing on one or both sides")
+    elif a["suite_sha256"] != b["suite_sha256"]:
         problems.append(f"suite_sha256 differs: {a['suite_sha256']} vs {b['suite_sha256']}")
     if set(a["tasks"]) != set(b["tasks"]):
         only_a = sorted(set(a["tasks"]) - set(b["tasks"]))
         only_b = sorted(set(b["tasks"]) - set(a["tasks"]))
         problems.append(f"task sets differ (only in first: {only_a}; only in second: {only_b})")
+    elif a["reps_by_task"] != b["reps_by_task"]:
+        problems.append(
+            f"reps per task differ: {a['reps_by_task']} vs {b['reps_by_task']}"
+        )
     return problems
 
 
@@ -257,22 +373,39 @@ def main():
     if variant_mode and not (args.a and args.b):
         ap.error("variant mode needs both --a and --b")
 
+    mode = "change" if change_mode else "variant"
+
+    def invalid(problems, extra=None):
+        out = {"mode": mode, "decision": "INVALID", "problems": problems}
+        if extra:
+            out.update(extra)
+        print(json.dumps(out, indent=2) if args.json else f"INVALID: {'; '.join(problems)}")
+        return 2
+
+    if not valid_tol(args.tol):
+        return invalid([f"--tol {args.tol!r} is not finite in [0, 1)"])
     path = Path(args.results)
     if not path.is_file():
         print(f"results file not found: {path}", file=sys.stderr)
         return 2
-    rows = load_rows(path)
+    try:
+        rows = load_rows(path)
+    except InvalidInput as e:
+        return invalid([str(e)])
 
     if change_mode:
         before_rows = latest_block(rows, args.before)
         after_rows = latest_block(rows, args.after)
+        problems = validate_block(before_rows, args.before) + validate_block(
+            after_rows, args.after
+        )
+        if problems:
+            return invalid(problems)
         before = aggregate(before_rows)
         after = aggregate(after_rows)
         problems = compare_common(before, after)
         if problems:
-            out = {"mode": "change", "decision": "INVALID", "problems": problems, "before": before, "after": after}
-            print(json.dumps(out, indent=2) if args.json else f"INVALID: {'; '.join(problems)}")
-            return 2
+            return invalid(problems, {"before": before, "after": after})
         decision, reasons, deltas = decide_change(before, after, args.tol)
         out = {"mode": "change", "decision": decision, "reasons": reasons, "deltas": deltas, "before": before, "after": after}
         if args.json:
@@ -287,13 +420,14 @@ def main():
 
     rows_a = latest_block(rows, args.a)
     rows_b = latest_block(rows, args.b)
+    problems = validate_block(rows_a, args.a) + validate_block(rows_b, args.b)
+    if problems:
+        return invalid(problems)
     a = aggregate(rows_a)
     b = aggregate(rows_b)
     problems = compare_common(a, b)
     if problems:
-        out = {"mode": "variant", "decision": "INVALID", "problems": problems, "a": a, "b": b}
-        print(json.dumps(out, indent=2) if args.json else f"INVALID: {'; '.join(problems)}")
-        return 2
+        return invalid(problems, {"a": a, "b": b})
     decision, reasons, deltas = decide_variant(a, b, args.tol)
     out = {"mode": "variant", "decision": decision, "reasons": reasons, "deltas": deltas, "a": a, "b": b}
     if args.json:

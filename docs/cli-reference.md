@@ -18,6 +18,13 @@ A valid config prints `configuration OK` and exits 0; a config file that is not
 owned by root is refused with exit code 2. If `heartbeat.takeover_command` is
 set, the split-brain warning is printed as well.
 
+## megacook cache
+
+`megacook cache stats [--json]` shows the persistent response cache's entries,
+bytes and limits; `megacook cache clear` deletes all persisted entries. The
+cache lives in `[cache] dir` (default `<state_dir>/response-cache`, separate
+from quota data) and is only written when `[cache] persistent = true`.
+
 ## megacook doctor
 
 `megacook doctor` diagnoses the local setup: the environment, which API keys

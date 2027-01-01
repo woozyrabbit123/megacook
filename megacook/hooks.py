@@ -232,7 +232,7 @@ def plan_command(command, timeout, env=None, extra=None, hide=None) -> dict:
         return {"would_run": False, "reason": "empty command", "argv": None,
                 "shell": None, "timeout": timeout, "env_names": [],
                 "extra_names": [], "hidden_names": []}
-    if not _valid_timeout(timeout):
+    if not valid_hook_timeout(timeout):
         raise ValueError(
             f"hook timeout must be a finite number in (0, "
             f"{MAX_HOOK_TIMEOUT_SECONDS:g}] seconds, got {timeout!r}")

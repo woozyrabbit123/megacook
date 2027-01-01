@@ -18,13 +18,18 @@ Exit codes: 0 when no check failed (warnings allowed), 1 when any check failed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
+import unicodedata
 from pathlib import Path
 
 from .config import (
@@ -58,6 +63,20 @@ _API_KEY_NAME = re.compile(r"(?:^|_)API_(?:KEY|TOKEN)$")
 _ROUTE_OVERRIDE_NAME = re.compile(r"(?:_BASE_URL|_API_BASE)$")
 _GPU_QUERY = ["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]
 _NVIDIA_PROC = "/proc/driver/nvidia/version"
+# nvidia-smi is found on PATH, so its stdout is untrusted input on its way
+# into the terminal/JSON report and the £0 local-model tier sizing.  Bound
+# it and refuse forged fields rather than carrying them into the report.
+_GPU_MAX_OUTPUT_CHARS = 65_536
+# The capture itself is bounded at the same size in bytes (real nvidia-smi
+# CSV is ASCII, so this never cuts a legitimate report): reading cap+1
+# bytes is enough to prove overflow without buffering a flood.
+_GPU_MAX_OUTPUT_BYTES = _GPU_MAX_OUTPUT_CHARS
+_GPU_TIMEOUT_S = 5.0
+_GPU_MAX_DEVICES = 128
+_GPU_MAX_NAME_CHARS = 128
+_GPU_MAX_DRIVER_CHARS = 64
+_GPU_MAX_VRAM_MB = 16_777_216  # 16 TiB; anything larger is not a real GPU
+_GPU_MEMORY_RE = re.compile(r"[0-9]{1,8}")
 USER_SERVICE_UNITS = ("megacook-autoscaler.service", "megacook-selfbuild.service")
 
 
@@ -218,35 +237,253 @@ def _valid_account(state: dict, base_env: dict, envfile: dict) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_-]+", str(mapping.get(state["name"], "")).strip()))
 
 
-def probe_gpu(which=shutil.which, run=subprocess.run, exists=os.path.exists, read_text=None) -> dict:
-    """Detect an NVIDIA GPU without requiring one.  Never raises."""
-    smi = which("nvidia-smi")
-    if smi:
+def _is_clean_gpu_text(value, limit: int) -> bool:
+    """True for a short printable field with no terminal/format tricks.
+
+    Rejects control characters (ESC/OSC injection into the rendered
+    report), bidi/format characters, line/paragraph separators and lone
+    surrogates (which would also break JSON serialisation downstream).
+    """
+    if not isinstance(value, str) or not value or len(value) > limit:
+        return False
+    return all(unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+               for c in value)
+
+
+def _parse_vram_mb(value):
+    """Plausible VRAM in MiB as an int, or None when it cannot be trusted.
+
+    ``memory.total`` with ``nounits`` is a plain decimal integer.  Anything
+    else -- non-finite (``1e999``/``inf`` crashed the old float() parse),
+    negative, zero, absurdly large, underscored/signed/fractional strings,
+    bools -- is unknown VRAM, never a sized local-model tier.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        number = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not _GPU_MEMORY_RE.fullmatch(text):
+            return None
+        number = int(text)
+    else:
+        return None
+    return number if 0 < number <= _GPU_MAX_VRAM_MB else None
+
+
+class _GpuCaptureError(Exception):
+    """Bounded-capture failure carrying the report's error label."""
+
+    def __init__(self, label: str):
+        super().__init__(label)
+        self.label = label
+
+
+def _kill_gpu_group(proc) -> None:
+    """SIGKILL the probe's whole process group and reap the leader.
+
+    The tool runs in its own session, so its pid is the group id: killing
+    the group also takes pipe-holding grandchildren, which killing only
+    the leader would leave behind.  Never raises.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
         try:
-            res = run([smi, *_GPU_QUERY], capture_output=True, text=True, timeout=5)
-        except Exception as e:  # timeout, permission, missing binary
-            return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
-        if res.returncode != 0:
-            return {"available": False, "tool": "nvidia-smi", "error": f"exit {res.returncode}"}
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _capture_gpu_stdout(smi) -> tuple[int, str]:
+    """Run nvidia-smi with bounded capture; return (returncode, stdout).
+
+    ``capture_output=True`` buffered and decoded all of stdout *and*
+    stderr before any size check, so a flooding tool ballooned doctor's
+    memory first and was refused second, and a grandchild holding the
+    stdout pipe blocked the probe to timeout and discarded a valid
+    device.  Here stdin/stderr are DEVNULL (stderr is never inspected),
+    stdout is read at most cap+1 bytes against a monotonic deadline, and
+    the process group is killed on overflow, on timeout, and once the
+    leader exits (draining what it already wrote first).  Decoding is
+    strict UTF-8, fail closed.  Raises _GpuCaptureError with the report
+    label, or the OSError from spawning.
+    """
+    proc = subprocess.Popen(
+        [smi, *_GPU_QUERY],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + _GPU_TIMEOUT_S
+    selector = selectors.DefaultSelector()
+    try:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_gpu_group(proc)
+                raise _GpuCaptureError("TimeoutExpired")
+            chunk = None
+            if selector.select(min(remaining, 0.05)):
+                try:
+                    chunk = os.read(
+                        fd, min(65_536, _GPU_MAX_OUTPUT_BYTES + 1 - total))
+                except BlockingIOError:
+                    chunk = None
+                except InterruptedError:
+                    continue
+                if chunk == b"":
+                    break  # EOF: every pipe holder has closed stdout
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > _GPU_MAX_OUTPUT_BYTES:
+                        _kill_gpu_group(proc)
+                        raise _GpuCaptureError("output too large")
+                    continue
+            if proc.poll() is not None:
+                # Leader exited but a grandchild may hold the pipe open,
+                # so EOF may never come.  Drain what the leader already
+                # wrote (pipe buffer), then kill the group instead of
+                # blocking to the deadline and discarding the device.
+                while True:
+                    try:
+                        chunk = os.read(
+                            fd, min(65_536, _GPU_MAX_OUTPUT_BYTES + 1 - total))
+                    except InterruptedError:
+                        continue
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > _GPU_MAX_OUTPUT_BYTES:
+                        _kill_gpu_group(proc)
+                        raise _GpuCaptureError("output too large")
+                _kill_gpu_group(proc)
+                break
+        if proc.returncode is None:
+            # EOF but the leader is still running (closed stdout, then
+            # hung): it gets only the rest of the deadline.
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _kill_gpu_group(proc)
+                raise _GpuCaptureError("TimeoutExpired") from None
+            _kill_gpu_group(proc)
+        else:
+            # EOF with the leader already reaped: still kill the group so
+            # a grandchild that closed stdout cannot outlive the probe.
+            _kill_gpu_group(proc)
+    except _GpuCaptureError:
+        raise
+    except BaseException:
+        _kill_gpu_group(proc)
+        raise
+    finally:
+        selector.close()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    try:
+        stdout = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise _GpuCaptureError("unreadable output") from None
+    return proc.returncode, stdout
+
+
+def probe_gpu(which=shutil.which, run=None, exists=os.path.exists, read_text=None) -> dict:
+    """Detect an NVIDIA GPU without requiring one.  Never raises.
+
+    Tool output is untrusted (the binary comes from PATH): the capture
+    itself is bounded (see _capture_gpu_stdout), device count and field
+    lengths are bounded, every field must be clean printable text, and a
+    malformed row is refused rather than reported.  One forged row does
+    not hide a clean device on the next line.
+
+    ``run`` is an injection seam for tests: passing a callable uses it
+    (with the post-capture bounds below still applied); the default, and
+    an explicit ``subprocess.run``, take the bounded-capture path.
+    """
+    try:
+        smi = which("nvidia-smi")
+    except Exception:
+        smi = None
+    if smi:
+        if run is None or run is subprocess.run:
+            try:
+                returncode, stdout = _capture_gpu_stdout(smi)
+            except _GpuCaptureError as e:
+                return {"available": False, "tool": "nvidia-smi", "error": e.label}
+            except Exception as e:  # permission, missing binary
+                return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
+        else:
+            try:
+                res = run([smi, *_GPU_QUERY], capture_output=True, text=True,
+                          timeout=_GPU_TIMEOUT_S)
+            except Exception as e:  # timeout, permission, missing binary
+                return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
+            returncode = getattr(res, "returncode", None)
+            stdout = getattr(res, "stdout", None)
+        if returncode != 0:
+            label = returncode if isinstance(returncode, int) and not isinstance(returncode, bool) else "unknown"
+            return {"available": False, "tool": "nvidia-smi", "error": f"exit {label}"}
+        if not isinstance(stdout, str):
+            return {"available": False, "tool": "nvidia-smi", "error": "unreadable output"}
+        if len(stdout) > _GPU_MAX_OUTPUT_CHARS:
+            return {"available": False, "tool": "nvidia-smi", "error": "output too large"}
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        if len(lines) > _GPU_MAX_DEVICES:
+            return {"available": False, "tool": "nvidia-smi", "error": "too many devices"}
         devices = []
-        for line in (res.stdout or "").splitlines():
+        for line in lines:
             parts = [x.strip() for x in line.split(",")]
-            if len(parts) >= 3 and parts[0]:
-                devices.append({"name": parts[0], "memory": parts[1], "driver": parts[2]})
+            if len(parts) != 3:
+                continue
+            name, memory, driver = parts
+            vram = _parse_vram_mb(memory)
+            if (vram is None
+                    or not _is_clean_gpu_text(name, _GPU_MAX_NAME_CHARS)
+                    or not _is_clean_gpu_text(driver, _GPU_MAX_DRIVER_CHARS)):
+                continue
+            devices.append({"name": name, "memory": str(vram), "driver": driver})
         if devices:
             return {"available": True, "tool": "nvidia-smi", "devices": devices}
         return {"available": False, "tool": "nvidia-smi", "error": "no GPU reported"}
     try:
         if exists(_NVIDIA_PROC):
-            text = ""
             if read_text is not None:
                 text = read_text(_NVIDIA_PROC, encoding="utf-8", errors="replace")
             else:
                 with open(_NVIDIA_PROC, "r", encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            return {"available": True, "tool": "proc", "devices": [],
-                    "driver": (text.strip().splitlines() or [""])[0][:120]}
-    except OSError:
+                    text = fh.read(4096)
+            if isinstance(text, str):
+                first = (text.strip().splitlines() or [""])[0]
+                driver = "".join(
+                    c for c in first
+                    if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                )[:120]
+                return {"available": True, "tool": "proc", "devices": [],
+                        "driver": driver}
+    except Exception:
         pass
     return {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"}
 
@@ -352,16 +589,20 @@ def _additions_report(provider_rows: list, gpu: dict, paid_key_names=()) -> list
 
 
 def _gpu_vram_mb(gpu: dict):
-    """Best-effort VRAM (MiB) from an existing doctor GPU probe result."""
-    devices = gpu.get("devices") or []
+    """Best-effort VRAM (MiB) from an existing doctor GPU probe result.
+
+    Only a plausible value (see ``_parse_vram_mb``) counts: absurd or
+    non-finite memory is unknown VRAM, never a crash and never a tier.
+    """
+    devices = gpu.get("devices") if isinstance(gpu, dict) else None
+    if not isinstance(devices, list):
+        return None
     for dev in devices:
-        mem = dev.get("memory")
-        if mem is None:
+        if not isinstance(dev, dict):
             continue
-        try:
-            return int(float(str(mem).strip()))
-        except (TypeError, ValueError):
-            continue
+        vram = _parse_vram_mb(dev.get("memory"))
+        if vram is not None:
+            return vram
     return None
 
 

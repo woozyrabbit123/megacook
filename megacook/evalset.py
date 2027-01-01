@@ -100,13 +100,18 @@ def _rel_path(value: Any, where: str) -> str:
     # Split on '/' ourselves: Path() collapses 'a//b' and 'a/./b'.
     # Length caps keep an overlong component/total from reaching the
     # writer as a raw OSError (ENAMETOOLONG) mid-grading.
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EvalSetError(
+            f"{where}: path is not UTF-8 encodable") from None
     parts = value.split("/")
     if (
         value.startswith("/")
         or "\x00" in value
         or any(part in ("", ".", "..") for part in parts)
         or any(len(part.encode("utf-8")) > 255 for part in parts)
-        or len(value.encode("utf-8")) > 4096
+        or len(encoded) > 4096
     ):
         raise EvalSetError(
             f"{where}: path must be a canonical relative path: {value!r}")
@@ -143,6 +148,12 @@ def _check_file_map(files: Any, where: str) -> dict:
         _rel_path(path, where)
         if not isinstance(content, str):
             raise EvalSetError(f"{where}: file {path!r} content must be a string")
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise EvalSetError(
+                f"{where}: file {path!r} content is not UTF-8 encodable"
+            ) from None
     conflict = _path_conflict(files)
     if conflict:
         raise EvalSetError(
@@ -413,23 +424,28 @@ def _oracle_env(home: Path, tmpdir: Path) -> dict[str, str]:
 
 
 # Tiny supervisor exec'd in place of the oracle argv: it applies rlimits
-# then execs the real command (same pid/process group).  RLIMIT_FSIZE is
-# inherited by grandchildren even if they setsid-escape the group, so no
-# descendant can fill the disk through the output files (or any other
-# file) beyond the cap; +1 lets the parent tell an exactly-at-cap stream
-# from a truncated one.  RLIMIT_CORE=0 keeps a crashing candidate from
-# dumping a core file.  A supervisor avoids preexec_fn, which is unsafe
-# when the grader process has other threads.
+# then execs the real command (same pid/process group).  It runs under
+# `python -I` so the candidate cwd is not on sys.path: a planted
+# resource.py/os.py in the work root must not shadow the stdlib before
+# limits are set.  RLIMIT_FSIZE is per-file and inherited by
+# grandchildren even if they setsid-escape the group; RLIMIT_CPU bounds
+# a setsid escapee's CPU (its wall lifetime is not otherwise bounded --
+# this is not a sandbox).  +1 on the file cap lets the parent tell an
+# exactly-at-cap stream from a truncated one.  RLIMIT_CORE=0 keeps a
+# crashing candidate from dumping a core file.  A supervisor avoids
+# preexec_fn, which is unsafe when the grader process has other threads.
 _ORACLE_SUPERVISOR = (
     "import os, resource, signal, sys\n"
     "cap = int(sys.argv[1])\n"
+    "cpu = int(sys.argv[2])\n"
     "signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
     "resource.setrlimit(resource.RLIMIT_FSIZE, (cap + 1, cap + 1))\n"
     "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+    "resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))\n"
     "try:\n"
-    "    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)\n"
+    "    os.execvpe(sys.argv[3], sys.argv[3:], os.environ)\n"
     "except OSError as exc:\n"
-    "    print(f'megacook-evalset: command not found: {sys.argv[2]}',\n"
+    "    print(f'megacook-evalset: command not found: {sys.argv[3]}',\n"
     "          file=sys.stderr)\n"
     "    raise SystemExit(127)\n"
 )
@@ -447,13 +463,18 @@ def _kill_oracle_group(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
-def _oracle_tail(path: Path) -> str:
+def _oracle_tail(fh) -> str:
+    """Tail of an oracle output file, read through the held fd.
+
+    Never reopen by path: candidate code runs as the same uid and could
+    swap a named output path for a FIFO (hanging the read past the
+    timeout) or a symlink (leaking another file into the reason).
+    """
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - _ORACLE_TAIL_BYTES))
-            return fh.read().decode("utf-8", "replace")
+        size = os.fstat(fh.fileno()).st_size
+        start = max(0, size - _ORACLE_TAIL_BYTES)
+        return os.pread(fh.fileno(), size - start, start).decode(
+            "utf-8", "replace")
     except OSError:
         return ""
 
@@ -469,29 +490,31 @@ def _run_oracle(argv: list, root: Path, home: Path, tmpdir: Path,
     the combined stdout+stderr total, as before.
     """
     cap = MAX_COMMAND_OUTPUT_BYTES
-    # Output files live beside (not inside) the work root and outside
-    # the child's HOME/TMPDIR, so candidate code is not handed their
-    # paths through its cwd or environment.
-    stdout_path = root.parent / "stdout"
-    stderr_path = root.parent / "stderr"
+    # Unnamed temp files, read/stat'd only through held fds: candidate
+    # code cannot unlink/replace them with a FIFO or symlink to hang or
+    # mislead the grader (named ../stdout paths allowed exactly that).
+    with tempfile.TemporaryFile(dir=root.parent) as out_fh, \
+            tempfile.TemporaryFile(dir=root.parent) as err_fh:
+        def _cap_failure() -> tuple[bool, str]:
+            # Split the tail budget so a long stderr traceback cannot
+            # push the stdout tail (the flooding stream) out entirely.
+            half = _ORACLE_TAIL_CHARS // 2
+            tail = (_oracle_tail(err_fh).strip()[-half:]
+                    + _oracle_tail(out_fh).strip()[-half:])
+            return False, f"command output exceeded {cap} bytes: ...{tail}"
 
-    def _cap_failure() -> tuple[bool, str]:
-        tail = (_oracle_tail(stderr_path)
-                or _oracle_tail(stdout_path)).strip()[-_ORACLE_TAIL_CHARS:]
-        return False, f"command output exceeded {cap} bytes: ...{tail}"
+        def _output_size() -> int:
+            try:
+                return (os.fstat(out_fh.fileno()).st_size
+                        + os.fstat(err_fh.fileno()).st_size)
+            except OSError:
+                return cap + 1
 
-    def _output_size() -> int:
-        try:
-            return (stdout_path.stat().st_size
-                    + stderr_path.stat().st_size)
-        except OSError:
-            return cap + 1
-
-    with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
+        cpu_s = max(1, math.ceil(timeout_s)) + 1
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-c", _ORACLE_SUPERVISOR,
-                 str(cap), *argv],
+                [sys.executable, "-I", "-c", _ORACLE_SUPERVISOR,
+                 str(cap), str(cpu_s), *argv],
                 cwd=root,
                 stdin=subprocess.DEVNULL,
                 stdout=out_fh,
@@ -516,18 +539,22 @@ def _run_oracle(argv: list, root: Path, home: Path, tmpdir: Path,
                 _kill_oracle_group(proc)
                 return False, f"command timed out after {timeout_s}s"
             time.sleep(min(_ORACLE_POLL_SECONDS, remaining))
-    if _output_size() > cap:
-        return _cap_failure()
-    if (returncode == 127 and expect_exit != 127
-            and "megacook-evalset: command not found:" in _oracle_tail(stderr_path)):
-        return False, f"command not found: {argv[0]}"
-    if returncode == expect_exit:
-        return True, "ok"
-    detail = (_oracle_tail(stderr_path) or _oracle_tail(stdout_path)) \
-        .strip().splitlines()
-    tail = detail[-1] if detail else ""
-    return False, f"command exit {returncode} != {expect_exit}: {tail}"
-
+        # Leader exited: still kill the group so background grandchildren
+        # do not outlive grading (setsid escapees keep only the rlimits).
+        _kill_oracle_group(proc)
+        if _output_size() > cap:
+            return _cap_failure()
+        if (returncode == 127
+                and "megacook-evalset: command not found:"
+                in _oracle_tail(err_fh)):
+            # A missing binary is never a pass, even if expect_exit==127.
+            return False, f"command not found: {argv[0]}"
+        if returncode == expect_exit:
+            return True, "ok"
+        detail = (_oracle_tail(err_fh) or _oracle_tail(out_fh)) \
+            .strip().splitlines()
+        tail = detail[-1] if detail else ""
+        return False, f"command exit {returncode} != {expect_exit}: {tail}"
 
 def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
     if row is None:
@@ -603,7 +630,18 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
         # The oracle map itself is trusted configuration, so its own
         # malformation raises instead of failing the candidate's row;
         # a conflict only in the merged map is the candidate's fault.
-        oracle_files = _check_file_map(oracle.get("files", {}), "oracle")
+        # A bad oracle path (../, absolute, surrogate) fails the row
+        # without writing anywhere, as on main; a file-vs-directory
+        # conflict inside the trusted oracle map still raises (grader
+        # bug, not the candidate's fault).
+        raw_oracle_files = oracle.get("files", {})
+        if isinstance(raw_oracle_files, dict):
+            for oracle_path in raw_oracle_files:
+                try:
+                    _rel_path(oracle_path, "oracle")
+                except EvalSetError as exc:
+                    return False, str(exc)
+        oracle_files = _check_file_map(raw_oracle_files, "oracle")
         try:
             merged = _check_file_map({**files, **oracle_files}, "oracle")
         except EvalSetError as exc:

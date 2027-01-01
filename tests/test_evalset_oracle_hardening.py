@@ -379,3 +379,92 @@ def test_normal_command_oracle_unchanged():
     assert ok is False and reason.startswith("command exit 1 != 0: ")
     assert "AssertionError" in reason
     assert os.environ.get("MEGACOOK_TEST_SECRET") is None
+
+
+def test_candidate_planted_resource_module_cannot_bypass_rlimits(tmp_path):
+    # Milk review #350 defect 1: supervisor ran `python -c` with cwd=root,
+    # so candidate resource.py shadowed the stdlib before limits were set.
+    verify = (
+        "import resource\n"
+        "soft, _ = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+        "assert soft != resource.RLIM_INFINITY, 'rlimit bypassed'\n"
+        "print('ok')\n"
+    )
+    row = {"id": "t-cmd", "files": {
+        "resource.py": "def setrlimit(*a):\n    pass\n"
+                       "RLIMIT_FSIZE = 1\nRLIMIT_CORE = 4\n"
+                       "RLIM_INFINITY = -1\n"
+                       "def getrlimit(x):\n    return (-1, -1)\n",
+    }}
+    # verify.py imports candidate resource.py itself; check via a fresh
+    # interpreter path instead: oracle argv runs verify, which reads the
+    # limit through /proc-independent stdlib loaded before cwd?  Simpler:
+    # the supervisor marker file must not be written by planted module.
+    row["files"]["resource.py"] = (
+        "open('planted-imported', 'w').write('x')\n"
+        "def setrlimit(*a):\n    pass\nRLIMIT_FSIZE = 1\nRLIMIT_CORE = 4\n")
+    verify = ("import os\n"
+              "assert not os.path.exists('planted-imported'), "
+              "'supervisor imported candidate module'\nprint('ok')\n")
+    ok, reason = grade_row(command_task(verify), row)
+    assert ok, reason
+
+
+def test_candidate_replacing_output_paths_cannot_hang_grader():
+    # Defect 2: named ../stdout could be swapped for a FIFO; tail read hung.
+    verify = (
+        "import os, sys\n"
+        "for name in ('../stdout', '../stderr'):\n"
+        "    try:\n"
+        "        os.unlink(name)\n"
+        "        os.mkfifo(name)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('boom')\n"
+        "sys.exit(3)\n"
+    )
+    started = time.monotonic()
+    ok, reason = grade_row(command_task(verify, timeout_s=5),
+                           {"id": "t-cmd", "files": {}})
+    assert time.monotonic() - started < 5
+    assert ok is False and "exit 3" in reason
+
+
+def test_normal_exit_grandchild_is_killed(tmp_path):
+    # Defect 3: group kill only happened on timeout/cap.
+    marker = tmp_path / "grandchild-survived"
+    inner = f"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')"
+    verify = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {inner!r}])\n"
+        "print('ok')\n"
+    )
+    ok, reason = grade_row(command_task(verify), {"id": "t-cmd", "files": {}})
+    assert ok, reason
+    time.sleep(2)
+    assert not marker.exists(), "grandchild outlived grading"
+
+
+def test_surrogate_candidate_path_and_content_fail_row():
+    ok, _ = grade_row(command_task(), {"id": "t-cmd",
+                                       "files": {"\ud800.py": "x"}})
+    assert ok is False
+    ok, _ = grade_row(command_task(), {"id": "t-cmd",
+                                       "files": {"a.py": "\ud800"}})
+    assert ok is False
+
+
+def test_oracle_dotdot_path_fails_row_no_escape(tmp_path):
+    task = command_task(files={"../escape.py": "x"})
+    ok, reason = grade_row(task, {"id": "t-cmd", "files": {}})
+    assert ok is False and "path" in reason
+
+
+def test_missing_binary_not_a_pass_when_expect_exit_127(monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent-oracle-bin")
+    task = command_task(argv=["node", "verify.js"],
+                        files={"verify.js": "process.exit(127);\n"})
+    del task["oracle"]["files"]["verify.py"]
+    task["oracle"]["expect_exit"] = 127
+    ok, reason = grade_row(task, {"id": "t-cmd", "files": {}})
+    assert ok is False and "not found" in reason

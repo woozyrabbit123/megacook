@@ -337,6 +337,11 @@ def main(argv=None):
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
+    cache_cmd = sub.add_parser("cache", help="inspect or clear the persistent response cache")
+    cache_sub = cache_cmd.add_subparsers(dest="cache_command", required=True)
+    cache_stats = cache_sub.add_parser("stats", help="show persistent cache entries/bytes/limits")
+    cache_stats.add_argument("--json", action="store_true")
+    cache_sub.add_parser("clear", help="delete all persistent cache entries")
     sub.add_parser("check-config", help="validate configuration without calling providers")
     doc = sub.add_parser("doctor",
                          help="diagnose env, keys (present/absent), providers and GPU")
@@ -606,6 +611,25 @@ def main(argv=None):
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)
         cfg = load(args.config)
+        if args.command == "cache":
+            from .cache import ResponseCache
+            from .router import Router as _Router
+            cache_cfg = cfg.get("cache") or {}
+            directory = _Router._cache_directory({**cfg, "cache": {**cache_cfg, "persistent": True}})
+            cache = ResponseCache(ttl_seconds=cache_cfg.get("ttl_seconds", 300),
+                                  max_entries=cache_cfg.get("max_entries", 256),
+                                  max_bytes=cache_cfg.get("max_bytes", 8 * 1024 * 1024),
+                                  directory=directory)
+            if args.cache_command == "clear":
+                print(json.dumps({"cleared": cache.clear(), "directory": str(directory)}))
+            elif getattr(args, "json", False):
+                print(json.dumps(cache.snapshot(), indent=2))
+            else:
+                snap = cache.snapshot()
+                print(f"entries={snap['entries']} bytes={snap['bytes']} "
+                      f"ttl_seconds={snap['ttl_seconds']} max_entries={snap['max_entries']} "
+                      f"max_bytes={snap['max_bytes']} directory={snap['directory']}")
+            return 0
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
                 from .heartbeat import SPLIT_BRAIN_WARNING

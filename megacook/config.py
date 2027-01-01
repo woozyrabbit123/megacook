@@ -759,6 +759,15 @@ def validate(cfg: dict) -> dict:
         _int(cache, "max_entries", 1)
         cache.setdefault("max_bytes", 8 * 1024 * 1024)
         _int(cache, "max_bytes", 1)
+        cache.setdefault("persistent", False)
+        if not isinstance(cache["persistent"], bool):
+            raise ConfigError("cache.persistent must be boolean")
+        cache.setdefault("dir", "")
+        if not isinstance(cache["dir"], str):
+            raise ConfigError("cache.dir must be a path string")
+        cache.setdefault("recover_streams", False)
+        if not isinstance(cache["recover_streams"], bool):
+            raise ConfigError("cache.recover_streams must be boolean")
 
         ow = cfg.get("opencode_workers")
         if not isinstance(ow, dict):

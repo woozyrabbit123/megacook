@@ -375,6 +375,14 @@ enabled = true
 ttl_seconds = 300
 max_entries = 256
 max_bytes = 8388608
+# Opt-in: persist completed responses (streaming and non-streaming share
+# entries) under dir (default: <state_dir>/response-cache, separate from quota
+# data; 0700 directory, 0600 files). Manage with `megacook cache stats|clear`.
+persistent = false
+dir = ""
+# Opt-in: if a text stream ends prematurely, continue it once on another
+# eligible free model and emit only the new suffix.
+recover_streams = false
 
 [security]
 # Create this file to refuse all external model calls (and, when integrated, sends).

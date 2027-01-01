@@ -12,7 +12,10 @@ import time
 import urllib.error
 import urllib.request
 
-from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
+from .cache import (
+    Inflight, ResponseCache, cache_key, cache_opt_out, completion_to_events,
+    continuation_suffix, events_to_completion, stream_text_and_flags,
+)
 from .context import (
     compact_messages, estimate_message_tokens, estimate_request_tokens,
     is_context_length_error,
@@ -33,7 +36,7 @@ from .structured import (
     model_lacks, previous_content, repair_work, required_capabilities,
     validate_completion,
 )
-from .config import load as load_config, provider_allowed
+from .config import load as load_config, provider_allowed, state_dir
 from .store import model_key
 from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
@@ -506,6 +509,154 @@ class Stream:
             self.resp = None
 
 
+class ReplayStream:
+    """A completed cached answer rendered as SSE events."""
+
+    def __init__(self, events):
+        self.events = list(events)
+        self.closed = False
+
+    def __iter__(self):
+        yield from self.events
+
+    def close(self):
+        self.closed = True
+
+
+class ManagedStream:
+    """Tee a live stream for caching/coalescing, with optional one-shot recovery.
+
+    ``on_complete(events)`` runs only for a complete successful stream;
+    ``on_error(exc)`` unblocks coalesced followers on failure/disconnect.
+    ``recover(partial_text)`` returns an iterable of continuation events or
+    raises/returns None when recovery is impossible.
+    """
+
+    def __init__(self, inner, on_complete=None, on_error=None, recover=None,
+                 max_buffer=8 * 1024 * 1024):
+        self.inner = inner
+        self.on_complete = on_complete
+        self.on_error = on_error
+        self.recover = recover
+        self.max_buffer = max_buffer
+        self.closed = False
+        self._settled = False
+
+    def _complete(self, events):
+        if not self._settled:
+            self._settled = True
+            if self.on_complete:
+                self.on_complete(events)
+
+    def _fail(self, exc):
+        if not self._settled:
+            self._settled = True
+            if self.on_error:
+                self.on_error(exc)
+
+    def __iter__(self):
+        events = []
+        buffered = 0
+        error = None
+        try:
+            for event in self.inner:
+                if events is not None:
+                    buffered += len(event)
+                    if buffered > self.max_buffer:
+                        events = None  # too large to cache/recover; stream on
+                    else:
+                        events.append(event)
+                yield event
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            # Client disconnect: never recover, never cache, unblock followers.
+            self._fail(e)
+            self.close()
+            raise
+        except Exception as e:  # noqa: BLE001 - recovery decides; else re-raised
+            error = e
+        text, tool, done, finished = stream_text_and_flags(events or [])
+        if error is None and (done or finished):
+            if not done:
+                done_event = b"data: [DONE]\n\n"
+                if events is not None:
+                    events.append(done_event)
+                yield done_event
+            self._complete(events or [])
+            return
+        if error is None:
+            error = UpstreamError(502, message="upstream stream ended prematurely")
+        recovered = None
+        if self.recover is not None and text and not tool:
+            try:
+                recovered = self.recover(text)
+            except Exception:  # noqa: BLE001 - fall back to the existing error
+                recovered = None
+        if recovered is None:
+            self._fail(error)
+            raise error
+        # Buffer the continuation before emitting any of it: a tool call or a
+        # second premature end must not leak partial recovery to the client.
+        cont_events = []
+        cont_bytes = 0
+        try:
+            for event in recovered:
+                cont_bytes += len(event)
+                if cont_bytes > self.max_buffer:
+                    raise UpstreamError(502, message="continuation too large")
+                cont_events.append(event)
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            self._fail(e)
+            raise
+        except Exception:  # noqa: BLE001 - one attempt only; existing error stands
+            self._fail(error)
+            raise error from None
+        finally:
+            close = getattr(recovered, "close", None)
+            if close:
+                close()
+        cont_text, cont_tool, cont_done, cont_finished = stream_text_and_flags(cont_events)
+        if cont_tool or not (cont_done or cont_finished):
+            self._fail(error)
+            raise error
+        suffix = continuation_suffix(text, cont_text)
+        suffix_events = []
+        if suffix:
+            suffix_events.append(b"data: " + json.dumps({"choices": [{
+                "index": 0, "delta": {"content": suffix},
+                "finish_reason": "stop"}]}, ensure_ascii=False).encode() + b"\n\n")
+        usage = None
+        for event in cont_events:
+            obj, _ = parse_sse_obj(event)
+            if obj and isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+        if usage is not None:
+            suffix_events.append(b"data: " + json.dumps(
+                {"choices": [], "usage": usage}).encode() + b"\n\n")
+        suffix_events.append(b"data: [DONE]\n\n")
+        try:
+            for event in suffix_events:
+                if events is not None:
+                    events.append(event)
+                yield event
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            self._fail(e)
+            raise
+        self._complete(events or [])
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            close = getattr(self.inner, "close", None)
+            if close:
+                close()
+            if not self._settled:
+                self._fail(RequestError(503, "stream closed before completion",
+                                        "stream_closed"))
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class Router:
     def __init__(self, cfg, store, transport=None, env=None, rand=random.random, sleep=time.sleep):
         self.cfg = cfg
@@ -522,7 +673,8 @@ class Router:
         # paired reads of them. Re-entrant so reload_config can be called while
         # the lock is held by the same thread.
         self._state_lock = threading.RLock()
-        self.cache = ResponseCache(clock=store.clock, **self._cache_limits(cfg))
+        self.cache = ResponseCache(clock=store.clock, directory=self._cache_directory(cfg),
+                                   **self._cache_limits(cfg))
         self.config_path = None
         self.cfg_error = None
         self.config_reloads = 0
@@ -542,6 +694,16 @@ class Router:
             "max_entries": c.get("max_entries", 256),
             "max_bytes": c.get("max_bytes", 8 * 1024 * 1024),
         }
+
+    @staticmethod
+    def _cache_directory(cfg):
+        c = cfg.get("cache") or {}
+        if not c.get("persistent"):
+            return None
+        if c.get("dir"):
+            from pathlib import Path
+            return Path(str(c["dir"])).expanduser()
+        return state_dir(cfg) / "response-cache"
 
     @staticmethod
     def _build_slots(cfg):
@@ -578,7 +740,12 @@ class Router:
         new_slots = self._build_slots(new_cfg)
         cache_limits = self._cache_limits(new_cfg)
         with self._state_lock:
-            self.cache.reconfigure(**cache_limits)
+            if self._cache_directory(new_cfg) != self.cache.directory:
+                self.cache = ResponseCache(clock=self.store.clock,
+                                           directory=self._cache_directory(new_cfg),
+                                           **cache_limits)
+            else:
+                self.cache.reconfigure(**cache_limits)
             self.cfg = new_cfg
             self.store.cfg = new_cfg
             # Swap the whole dict atomically. Requests already admitted hold the
@@ -1156,8 +1323,10 @@ class Router:
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}
         has_agent = bool(agent) and agent != "anonymous"
+        # Streaming and non-streaming share entries: the cache key excludes
+        # stream/stream_options, and hits are converted between SSE and JSON.
         use_cache = (
-            bool(cache_cfg.get("enabled", True)) and not streaming
+            bool(cache_cfg.get("enabled", True))
             and not cache_opt_out(body, headers) and has_agent
         )
         slot = None
@@ -1176,14 +1345,29 @@ class Router:
             "strict" if strict_active else "nonstrict",
             f"compaction:{compaction or 'none'}",
         ])
+
+        def replay(selected, obj):
+            # Replayed/coalesced tool calls pass current send-tool checks.
+            import copy as _copy
+            enforced = self._enforce_send_tools(_copy.deepcopy(obj))
+            if streaming:
+                return selected, ReplayStream(completion_to_events(enforced))
+            return selected, enforced
+
         if use_cache:
             ckey = cache_key(work, agent, trust, gate)
             hit = self.cache.get(ckey)
             if hit is not None:
-                self.last_flags["cache"] = "hit"
-                return hit["model"], hit["body"]
-            if context_error is not None:
-                raise context_error
+                # Config/privacy invalidation: only replay from a model that is
+                # still an eligible candidate for this exact request. The kill
+                # switch was already checked above and refuses cached replies.
+                eligible = {model_key(p, m) for p, m in candidates}
+                provider = str(hit.get("model") or "").split("/", 1)[0]
+                if hit.get("model") in eligible and not self.store.get_state(
+                        f"hard_disabled:{provider}"):
+                    self.last_flags["cache"] = "hit"
+                    return replay(hit["model"], hit["body"])
+                self.last_flags["cache"] = "ineligible"
             leader, slot = self.inflight.lead(ckey)
             if not leader:
                 try:
@@ -1193,7 +1377,7 @@ class Router:
                 except Exception as e:
                     raise RequestError(503, str(e), "no_free_model_available") from e
                 self.last_flags["cache"] = "coalesced"
-                return selected, obj
+                return replay(selected, obj)
         if context_error is not None:
             raise context_error
         try:
@@ -1204,6 +1388,37 @@ class Router:
                                                         session=session, primary=primary,
                                                         queue_bound=self._queue_bound(headers),
                                                         strict_active=strict_active)
+            if streaming and not isinstance(result, dict):
+                recover = None
+                # A strict stream was buffered and validated upstream; a
+                # recovery continuation would be unvalidated structured
+                # text, so recovery never applies to strict requests.
+                if cache_cfg.get("recover_streams") and not strict_active:
+                    def recover(partial, _selected=selected):
+                        return self._recover_stream(
+                            work, candidates, _selected, partial,
+                            task_id=task_id, role=role, session=session,
+                            max_attempts=max_attempts)
+                if use_cache or recover is not None:
+                    def on_complete(events, _selected=selected):
+                        assembled = events_to_completion(events)
+                        if use_cache and assembled is not None:
+                            self.cache.put(ckey, {"model": _selected, "body": assembled})
+                        if slot is not None:
+                            if assembled is not None:
+                                self.inflight.finish(ckey, slot, result=(_selected, assembled))
+                            else:
+                                self.inflight.finish(ckey, slot, error=UpstreamError(
+                                    502, message="upstream stream ended prematurely"))
+                    def on_error(exc):
+                        if slot is not None:
+                            self.inflight.finish(ckey, slot, error=exc)
+                    result = ManagedStream(result, on_complete=on_complete,
+                                           on_error=on_error, recover=recover,
+                                           max_buffer=self.cache.max_bytes)
+                if use_cache:
+                    self.last_flags["cache"] = "miss"
+                return selected, result
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -1215,6 +1430,40 @@ class Router:
             if slot is not None:
                 self.inflight.finish(ckey, slot, error=e)
             raise
+
+    def _recover_stream(self, work, candidates, selected, partial,
+                        task_id=None, role=None, session=None, max_attempts=6):
+        """One continuation attempt on another eligible free model.
+
+        Reserves quota and counts against the task attempt budget through the
+        normal upstream path (same privacy/free/send-tool gates, since the
+        candidates were already gated for this request). Returns the
+        continuation stream, or None when recovery is impossible.
+        """
+        if kill_switch_on(self.cfg):
+            return None
+        others = [(p, m) for p, m in candidates if model_key(p, m) != selected]
+        if not others:
+            return None
+        if task_id and self.store.task_attempts(task_id) >= max_attempts:
+            return None
+        cont = dict(work)
+        cont["stream"] = True
+        cont.pop("tools", None)
+        cont.pop("tool_choice", None)
+        cont.pop("parallel_tool_calls", None)
+        cont["messages"] = list(work.get("messages") or []) + [
+            {"role": "assistant", "content": partial},
+            {"role": "user", "content":
+             "Continue exactly where the previous answer stopped. "
+             "Do not repeat any of it and do not restart."},
+        ]
+        if task_id:
+            self.store.record_task_request(task_id, task_hash(cont))
+        _, stream = self._complete_upstream(
+            cont, others, True, task_id=task_id, role=role,
+            max_attempts=max_attempts, session=session, primary=0)
+        return stream
 
     def _strict_requested(self, headers) -> bool:
         """Strict structured validation: config default, header overrides.

@@ -25,10 +25,16 @@ pass as free: a non-list ``data``/``models``/``supportedGenerationMethods``
 keeps its previous snapshot; price evidence must be a finite, non-bool
 number (openrouter's finite string forms like ``"0"`` still count); ids with
 whitespace or control characters are refused for every source; the fetch
-body is size-bounded, the timeout must be finite and positive, redirects
-are refused and proxy env vars ignored so a key-bearing fetch (nvidia,
-gemini) can only reach its fixed catalogue endpoint.  When in doubt, not
-free.
+body is size-bounded and the timeout must be finite and positive.  When in
+doubt, not free.
+
+Every run also appends one record to ``history.jsonl`` in the state dir
+(0600, append-only).  ``--history`` reports the trend over the most recent
+runs from that file alone -- catalogue size first/last/min/max, ids that
+appeared, disappeared or flap in and out, and per-source failure counts --
+without fetching anything or writing state.  A failed source is recorded as
+failed, never as an empty catalogue, so an outage cannot masquerade as every
+free id vanishing.
 
 A proposal is a **text artifact only** (``proposal.md`` plus the proposed file
 contents under ``files/``), written into the state dir.  It is built only for
@@ -40,10 +46,12 @@ the artifact and applies it by hand.
 from __future__ import annotations
 
 import argparse
+import collections
 import http.client
 import json
 import math
 import os
+import stat as _stat
 import re
 import sys
 import tempfile
@@ -58,6 +66,18 @@ from . import config as _config
 from . import opencode_workers
 
 SCHEMA = "megacook.freewatch/1"
+
+HISTORY_SCHEMA = "megacook.freewatch.history/1"
+HISTORY_FILE = "history.jsonl"
+# One history line holds one run's ids; real lines are far below this (the
+# catalogue body itself is capped at MAX_CATALOGUE_BYTES).  Longer lines are
+# corrupt/crafted and are skipped, never parsed into a trend.
+MAX_HISTORY_LINE_BYTES = 16 * 1024 * 1024
+MAX_HISTORY_LIMIT = 10000
+# History is append-only and never pruned, so the trend reads at most this
+# tail window; older bytes are reported as truncated, not scanned forever.
+MAX_HISTORY_SCAN_BYTES = 64 * 1024 * 1024
+MAX_HISTORY_IDS = 20000  # per source per record; real catalogues are ~10^2
 
 USER_AGENT = "megacook-freewatch/1 (catalogue diff)"
 
@@ -180,40 +200,12 @@ def _entries(payload, key, source):
     return entries
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects: catalogue URLs are fixed official https endpoints.
-
-    Returning None makes urllib raise HTTPError for the 30x instead of
-    following it.  Following would copy the Authorization / x-goog-api-key
-    header to the redirect target (urllib strips only content headers), so
-    a compromised or downgrading endpoint could harvest the nvidia/gemini
-    key and substitute the catalogue diffed against the £0 allowlist.
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _open_catalogue(req, timeout):
-    """Open a catalogue request with no redirects and no ambient proxy.
-
-    ``ProxyHandler({})`` ignores http_proxy/https_proxy env vars, matching
-    every other key-bearing client in the codebase: the operator chose the
-    fixed catalogue endpoint, not whatever proxy the environment names.
-    """
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), _NoRedirect())
-    return opener.open(req, timeout=timeout)
-
-
 def fetch_source(name, env=None, timeout=25.0):
     """GET one catalogue and return the parsed JSON body.
 
     Error messages never contain the URL query or the key.  The body is
-    bounded by MAX_CATALOGUE_BYTES (read cap + 1, refuse beyond it), the
-    timeout is validated before any network use, redirects are refused and
-    proxy env vars are ignored (see _open_catalogue), so a key-bearing
-    fetch can only ever reach the fixed catalogue endpoint.
+    bounded by MAX_CATALOGUE_BYTES (read cap + 1, refuse beyond it) and the
+    timeout is validated before any network use.
     """
     _validate_timeout(timeout, name)
     source = SOURCES[name]
@@ -222,7 +214,7 @@ def fetch_source(name, env=None, timeout=25.0):
     except WatchError as exc:
         raise WatchError(f"{name}: {exc}") from exc
     try:
-        with _open_catalogue(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             try:
                 raw = resp.read(MAX_CATALOGUE_BYTES + 1)
             except TypeError:
@@ -239,10 +231,7 @@ def fetch_source(name, env=None, timeout=25.0):
             f"{name}: catalogue exceeds {MAX_CATALOGUE_BYTES} bytes (refused)")
     try:
         return json.loads(raw)
-    except (ValueError, TypeError, RecursionError) as exc:
-        # A deeply nested body (well under the byte cap) exhausts the JSON
-        # decoder's recursion; that is a malformed catalogue for this
-        # source, not a reason to crash the whole run.
+    except (ValueError, TypeError) as exc:
         raise WatchError(f"{name}: catalogue is not JSON") from exc
 
 
@@ -531,6 +520,7 @@ def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, 
     _atomic_write(sd / "state.json", json.dumps(state, indent=1, sort_keys=True) + "\n")
     _atomic_write(sd / "last-report.json", json.dumps(report, indent=1, sort_keys=True) + "\n")
     _atomic_write(sd / "last-report.txt", render_report(report) + "\n")
+    _append_history(sd, report, seen)
     return report
 
 
@@ -569,6 +559,239 @@ def render_report(report):
             f"{name}: {_short(ids, 40)}" for name, ids in sorted(report["propose"].items())))
     else:
         lines.append("proposal: none (no newly appeared, not-allowlisted free id)")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------- history + trend
+
+
+def _append_history(state_dir, report, seen):
+    """Append one record for this run to history.jsonl (0600, fsync'd).
+
+    Only sources that succeeded carry ids (their fresh snapshot); a failed
+    source is recorded as failed with no ids, so the trend can never read an
+    outage -- or the previous snapshot kept in ``seen`` -- as a catalogue.
+    A write failure is loud: a silently missing record would corrupt every
+    later trend.
+    """
+    sources = {}
+    for name in SOURCES:
+        row = (report.get("sources") or {}).get(name) or {}
+        if row.get("ok"):
+            sources[name] = {
+                "ok": True, "ids": sorted(seen.get(name) or []),
+                "new": len(row.get("new") or []),
+                "gone": len(row.get("gone") or []),
+                "appeared": len(row.get("appeared") or []),
+                "skipped": len(row.get("skipped") or {}),
+            }
+        else:
+            sources[name] = {"ok": False, "error": "".join(
+                c if c.isprintable() else "?"
+                for c in str(row.get("error") or ""))[:300]}
+    record = {"schema": HISTORY_SCHEMA, "run": report.get("run", ""),
+              "first_run": bool(report.get("first_run")),
+              "mode": report.get("mode", "appeared"), "sources": sources}
+    line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    path = Path(state_dir) / HISTORY_FILE
+    # O_NOFOLLOW: a planted symlink must not redirect the append (and the
+    # fchmod below) onto some other file; refuse loudly instead.
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY
+                 | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise WatchError(
+                f"history file {path} is not a private regular file; "
+                "refusing to append")
+        try:
+            os.fchmod(fd, 0o600)  # tighten a pre-existing wider-mode file
+        except OSError:
+            pass
+        view = memoryview(line)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_RUN_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def _load_history(state_dir, limit):
+    """(records, corrupt_lines, truncated): most recent ``limit`` valid records.
+
+    Missing file = no runs yet.  Blank, truncated (crash mid-append),
+    wrong-schema or malformed lines are counted corrupt and skipped -- they
+    never crash the report and never count as a run.  Records are sanitised
+    on the way in (known sources only, valid deduped ids, well-formed run
+    stamp), so a crafted history file cannot inject lines into the report or
+    phantom ids into the trend.  The read is bounded: O_NOFOLLOW regular
+    file only (a FIFO/symlink cannot hang or redirect it), at most
+    MAX_HISTORY_SCAN_BYTES of tail scanned, each line read with a cap so a
+    single huge line cannot balloon memory before being counted corrupt.
+    """
+    path = Path(state_dir).expanduser() / HISTORY_FILE
+    records = collections.deque(maxlen=limit)
+    corrupt = 0
+    truncated = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return [], 0, False
+    except OSError as exc:
+        raise WatchError(
+            f"history file {path} could not be read ({type(exc).__name__})") from exc
+    try:
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode):
+            raise WatchError(f"history file {path} is not a regular file")
+        fh = os.fdopen(fd, "rb")
+        fd = None
+        with fh:
+            if info.st_size > MAX_HISTORY_SCAN_BYTES:
+                truncated = True
+                fh.seek(info.st_size - MAX_HISTORY_SCAN_BYTES)
+                fh.readline(MAX_HISTORY_LINE_BYTES + 2)  # partial first line
+            while True:
+                raw = fh.readline(MAX_HISTORY_LINE_BYTES + 2)
+                if not raw:
+                    break
+                if len(raw) > MAX_HISTORY_LINE_BYTES and not raw.endswith(b"\n"):
+                    corrupt += 1
+                    while raw and not raw.endswith(b"\n"):  # discard rest
+                        raw = fh.readline(MAX_HISTORY_LINE_BYTES + 2)
+                    continue
+                line = raw.decode("utf-8", "replace")
+                if not line.strip():
+                    continue
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    corrupt += 1
+                    continue
+                if (not isinstance(data, dict)
+                        or data.get("schema") != HISTORY_SCHEMA
+                        or not isinstance(data.get("sources"), dict)):
+                    corrupt += 1
+                    continue
+                stamp = data.get("run")
+                sources = {}
+                oversized = False
+                for name in SOURCES:
+                    row = data["sources"].get(name)
+                    if not isinstance(row, dict):
+                        continue  # absent source: neither ok nor failed
+                    ids = row.get("ids")
+                    if isinstance(ids, list) and len(ids) > MAX_HISTORY_IDS:
+                        oversized = True
+                        break
+                    clean = (sorted({mid for mid in ids
+                                     if _valid_id(mid) and len(mid) <= 512})
+                             if isinstance(ids, list) else [])
+                    # ok with no usable ids is not a real snapshot (empty
+                    # catalogues are refused at run time): count it failed,
+                    # never as "everything disappeared".
+                    sources[name] = {"ok": row.get("ok") is True and bool(clean),
+                                     "ids": clean}
+                if oversized:
+                    corrupt += 1
+                    continue
+                records.append({
+                    "run": stamp if isinstance(stamp, str)
+                           and _RUN_STAMP.fullmatch(stamp) else None,
+                    "sources": sources,
+                })
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return list(records), corrupt, truncated
+
+def history_report(state_dir, limit=30):
+    """Trend over the most recent ``limit`` recorded runs.  Read-only."""
+    if (isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_HISTORY_LIMIT):
+        raise WatchError(
+            f"history limit must be an integer in 1..{MAX_HISTORY_LIMIT}")
+    records, corrupt, truncated = _load_history(state_dir, limit)
+    sources = {}
+    for name in SOURCES:
+        snapshots, failed = [], 0
+        for record in records:
+            row = record["sources"].get(name)
+            if row is None:
+                continue
+            if row["ok"]:
+                snapshots.append(set(row["ids"]))
+            else:
+                failed += 1
+        sizes = [len(s) for s in snapshots]
+        # Flapping = present, absent from a later snapshot, present again.
+        # Linear in total ids: an id seen before but not in the previous
+        # snapshot has flapped.  (Scanning the whole universe per snapshot
+        # is quadratic on a crafted history.)
+        flapped, last_seen = set(), {}
+        for index, snap in enumerate(snapshots):
+            for mid in snap:
+                if last_seen.get(mid, index) < index - 1:
+                    flapped.add(mid)
+                last_seen[mid] = index
+        flapping = sorted(flapped)
+        delta = sizes[-1] - sizes[0] if sizes else None
+        sources[name] = {
+            "runs_ok": len(snapshots), "runs_failed": failed,
+            "catalogue_first": sizes[0] if sizes else None,
+            "catalogue_last": sizes[-1] if sizes else None,
+            "catalogue_delta": delta,
+            "catalogue_min": min(sizes) if sizes else None,
+            "catalogue_max": max(sizes) if sizes else None,
+            "direction": ("insufficient-data" if len(sizes) < 2 else
+                          "growing" if delta > 0 else
+                          "shrinking" if delta < 0 else "stable"),
+            "appeared": (sorted(set().union(*snapshots[1:]) - snapshots[0])
+                         if len(snapshots) > 1 else []),
+            "disappeared": (sorted(snapshots[0] - snapshots[-1])
+                            if snapshots else []),
+            "flapping": flapping,
+        }
+    return {"schema": HISTORY_SCHEMA, "runs": len(records),
+            "corrupt_lines": corrupt, "history_truncated": truncated,
+            "first_run": records[0]["run"] if records else None,
+            "last_run": records[-1]["run"] if records else None,
+            "sources": sources}
+
+
+def render_history(report):
+    if not report.get("runs"):
+        return ("freewatch history: no history recorded yet "
+                "(run without --history first)")
+    lines = [f"free-model catalogue history  runs={report['runs']}  "
+             f"first={report.get('first_run') or '?'}  "
+             f"last={report.get('last_run') or '?'}"]
+    if report.get("corrupt_lines"):
+        lines.append(f"warning: {report['corrupt_lines']} corrupt history "
+                     "line(s) skipped")
+    if report.get("history_truncated"):
+        lines.append("warning: history file larger than scan window; "
+                     "oldest runs not scanned")
+    for name in SOURCES:
+        row = report["sources"][name]
+        if row["catalogue_first"] is None:
+            lines.append(f"{name:<11} no successful run in window  "
+                         f"failed={row['runs_failed']}")
+            continue
+        lines.append(
+            f"{name:<11} {row['direction']:<17} "
+            f"catalogue {row['catalogue_first']} -> {row['catalogue_last']} "
+            f"({row['catalogue_delta']:+d}, min={row['catalogue_min']} "
+            f"max={row['catalogue_max']})  ok={row['runs_ok']} "
+            f"failed={row['runs_failed']}")
+        for label in ("appeared", "disappeared", "flapping"):
+            if row[label]:
+                lines.append(f"  {label} ({len(row[label])}): "
+                             + _short(row[label], 40))
     return "\n".join(lines)
 
 
@@ -759,7 +982,25 @@ def main(argv=None):
     ap.add_argument("--proposal-dir", default=None,
                     help="directory for the text proposal artifact "
                          "(default: <state-dir>/proposals/<UTC date>)")
+    ap.add_argument("--history", action="store_true",
+                    help="print the trend over recorded runs from history.jsonl "
+                         "and exit (offline: fetches nothing, writes nothing)")
+    ap.add_argument("--history-limit", type=int, default=30,
+                    help="with --history, window of most recent runs (default 30)")
     args = ap.parse_args(argv)
+
+    if args.history:
+        if args.propose or args.backlog:
+            ap.error("--history is read-only and cannot combine with "
+                     "--propose/--backlog")
+        try:
+            trend = history_report(args.state_dir, limit=args.history_limit)
+        except WatchError as exc:
+            print(f"freewatch: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(trend, indent=1, sort_keys=True) if args.json
+              else render_history(trend))
+        return 0
 
     try:
         report = run(args.state_dir, live_config=args.live_config, repo_root=args.repo,

@@ -216,7 +216,8 @@ def test_install_user_layout_end_to_end_without_starting_services(tmp_path):
 def test_user_layout_launcher_finds_its_own_config_with_no_flags_or_env(tmp_path):
     """The one-command install leaves `megacook doctor`/`check-config` working
     in a fresh shell: the launcher carries MEGACOOK_CONFIG (user config path) as
-    a setdefault, but NEVER MEGACOOK_DEV_CONFIG=1 — otherwise an explicit
+    a setdefault, but MEGACOOK_DEV_CONFIG=1 is only set when no config was
+    explicitly requested (--config or MEGACOOK_CONFIG) — otherwise an explicit
     --config or MEGACOOK_CONFIG would also bypass root-owned config checks."""
     installer, lines = make(tmp_path, python=sys.executable)
     assert installer.run_all() == 0
@@ -260,6 +261,14 @@ def test_user_layout_explicit_config_keeps_root_owned_checks(tmp_path):
         res = subprocess.run(argv, capture_output=True, text=True, env=env, cwd="/", timeout=60)
         assert res.returncode == 2, (argv, res.stdout, res.stderr)
         assert "must be owned by root" in (res.stderr + res.stdout)
+    # Abbreviations must be rejected by argparse, never silently accepted by
+    # the launcher/argparse mismatch (which used to bypass the dev-config guard).
+    for argv in ([str(home / ".local/bin/megacook"), "--conf", str(custom), "check-config"],
+                 [str(home / ".local/bin/megacook"), "--co", str(custom), "check-config"],
+                 [str(home / ".local/bin/megacook"), f"--conf={custom}", "check-config"]):
+        res = subprocess.run(argv, capture_output=True, text=True, env=env, cwd="/", timeout=60)
+        assert res.returncode == 2, (argv, res.stdout, res.stderr)
+        assert "configuration OK" not in (res.stderr + res.stdout)
     # An explicitly exported (even empty) MEGACOOK_CONFIG also keeps the checks.
     res3 = subprocess.run([str(home / ".local/bin/megacook"), "check-config", "--config", str(custom)],
                           capture_output=True, text=True, env=dict(env, MEGACOOK_CONFIG=""), cwd="/", timeout=60)

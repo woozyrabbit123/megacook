@@ -101,7 +101,8 @@ def _opencode(cfg, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler")
+    parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
+                                     allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)

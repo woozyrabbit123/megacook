@@ -385,6 +385,133 @@ def run(name, **inputs):
     return 0
 
 
+def _recipe_meta(path):
+    """VERSION/DESCRIPTION from a recipe file via ast -- never imports it.
+
+    Recipe modules import GUI helpers at top level, so load_mod() to list
+    them would execute arbitrary setup; literal_eval on plain assignments
+    is enough for an inventory. Reads go through _read_regular, so a
+    symlinked/oversized/non-regular recipe file yields no metadata
+    instead of being followed, matching load_mod's refusal.
+    """
+    import ast
+    meta = {'version': None, 'description': None}
+    try:
+        raw = _read_regular(path, 'recipe', _MAX_RECIPE_BYTES)
+        tree = ast.parse(raw.decode('utf-8', errors='replace'))
+    except (RecipeError, SyntaxError, ValueError, RecursionError):
+        return meta
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
+            continue
+        if not isinstance(target, ast.Name) \
+                or target.id not in ('VERSION', 'DESCRIPTION'):
+            continue
+        try:
+            parsed = ast.literal_eval(value)
+        except (ValueError, SyntaxError, RecursionError):
+            continue
+        if target.id == 'VERSION' and _is_int(parsed) and parsed >= 0:
+            meta['version'] = parsed
+        elif target.id == 'DESCRIPTION' and isinstance(parsed, str):
+            meta['description'] = parsed[:200]
+    return meta
+
+
+def _finite_number(value):
+    try:
+        return _is_number(value) and abs(value) <= 10 ** 12
+    except OverflowError:  # huge int: math.isfinite() overflows
+        return False
+
+
+def stats(index=None, recipes_dir=None):
+    """Aggregate recipe health: totals, never-run/missing, worst rate.
+
+    `list` only shows index entries, so a recipe file that has never run
+    is invisible and there is no roll-up. Read-only: imports/runs no
+    recipe and writes nothing. With index=None the real index is loaded
+    fail-closed (a corrupt index raises RecipeError, as for run/list);
+    an explicitly passed index is treated as untrusted and every field
+    is coerced/clamped so the result is always JSON-serialisable.
+    """
+    idx = load_index() if index is None else index
+    if not isinstance(idx, dict):
+        idx = {}
+    idx = {k: v for k, v in idx.items() if isinstance(k, str)}
+    root = recipes_dir or RECIPES
+    on_disk = {}
+    try:
+        names = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    except OSError:
+        names = []
+    for filename in names:
+        if not filename.endswith('.py') or filename.startswith('_'):
+            continue
+        path = os.path.join(root, filename)
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            continue
+        on_disk[filename[:-3]] = _recipe_meta(path)
+    rows = []
+    for name in sorted(set(idx) | set(on_disk)):
+        ent = idx.get(name) if isinstance(idx.get(name), dict) else {}
+        runs = ent.get('runs') if _is_int(ent.get('runs')) else 0
+        ok = ent.get('ok') if _is_int(ent.get('ok')) else 0
+        # A corrupt index must not yield negative runs or rate > 1.
+        runs = max(0, runs)
+        ok = min(max(0, ok), runs)
+        disk = on_disk.get(name, {})
+        # disk.get('version', fallback) never falls back when the file
+        # has no VERSION (key present, value None); check explicitly.
+        version = disk.get('version')
+        if version is None and _is_int(ent.get('version')) \
+                and ent['version'] >= 0:
+            version = ent['version']
+        description = disk.get('description') or ent.get('what')
+        rows.append({
+            'name': name, 'on_disk': name in on_disk,
+            'in_index': name in idx, 'valid_name': _valid_name(name),
+            'version': version,
+            'description': description[:200]
+                if isinstance(description, str) else None,
+            'runs': runs, 'ok': ok,
+            'success_rate': round(ok / runs, 3) if runs else None,
+            'last_run': ent.get('last_run')
+                if isinstance(ent.get('last_run'), str) else None,
+            'last_success': ent.get('last_success')
+                if isinstance(ent.get('last_success'), str) else None,
+            'time_saved_s': ent['time_saved_s']
+                if _finite_number(ent.get('time_saved_s')) else 0,
+            'never_run': runs == 0,
+        })
+    total_runs = sum(r['runs'] for r in rows)
+    total_ok = sum(r['ok'] for r in rows)
+    ranked = sorted((r for r in rows if r['runs']),
+                    key=lambda r: (r['success_rate'], r['name']))
+    return {
+        'recipes': rows, 'recipe_count': len(rows),
+        'on_disk_count': len(on_disk),
+        'never_run': [r['name'] for r in rows if r['never_run']],
+        'missing_from_disk': [r['name'] for r in rows
+                              if r['in_index'] and not r['on_disk']],
+        'total_runs': total_runs, 'total_ok': total_ok,
+        'overall_success_rate': round(total_ok / total_runs, 3)
+            if total_runs else None,
+        'total_time_saved_s': round(
+            sum(r['time_saved_s'] for r in rows), 1),
+        'worst': ranked[0]['name'] if ranked else None,
+        'runs_nothing': True, 'writes_nothing': True,
+    }
+
+
 def _parse_inputs(args):
     kw = {}
     for arg in args:
@@ -397,7 +524,8 @@ def _parse_inputs(args):
     return kw
 
 
-_USAGE = 'usage: rec.py run <name> [k=v ...] | list | show <name>'
+_USAGE = ('usage: rec.py run <name> [k=v ...] | list | show <name> '
+          '| stats [--json]')
 
 
 def main(argv):
@@ -417,6 +545,28 @@ def main(argv):
                 return 1
             _require_name(argv[2])
             _print(json.dumps(load_index().get(argv[2], {}), indent=1))
+            return 0
+        if cmd == 'stats':
+            if argv[2:] not in ([], ['--json']):
+                _print('usage: rec.py stats [--json]')
+                return 1
+            out = stats()
+            if argv[2:] == ['--json']:
+                _print(json.dumps(out, indent=1, allow_nan=False))
+            else:
+                # Recipe names come from filenames: strip control
+                # characters so a hostile name cannot forge log lines.
+                def clean(name):
+                    return ''.join(c if c.isprintable() else '?'
+                                   for c in str(name))
+                _print(f"{out['recipe_count']} recipes "
+                       f"({out['on_disk_count']} on disk), "
+                       f"{out['total_ok']}/{out['total_runs']} runs ok "
+                       f"rate={out['overall_success_rate']} "
+                       f"saved={out['total_time_saved_s']}s")
+                _print('never run: ' + (', '.join(
+                    clean(n) for n in out['never_run']) or 'none'))
+                _print('worst: ' + clean(out['worst']))
             return 0
         if cmd == 'run':
             if len(argv) < 3:

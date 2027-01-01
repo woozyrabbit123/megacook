@@ -1,7 +1,7 @@
 """Resource probes must fail closed on unbounded input.
 
 ``read_text`` feeds /proc, /sys cgroup files and the config template;
-``probe_nvidia``/``probe_apple`` parse captured subprocess output.  A
+``probe_nvidia`` parses captured subprocess output.  A
 planted huge file (bind mount, symlink target), a FIFO, or a lying /
 compromised probe binary emitting megabytes must not be read whole into
 memory or turned into an unbounded GPU list during install/doctor.
@@ -92,15 +92,3 @@ def test_probe_nvidia_reasonable_multi_gpu_still_works():
     assert [g["vram_mb"] for g in gpus] == [8192, 16384]
 
 
-def test_probe_apple_oversize_brand_is_no_gpu():
-    out = "Apple " + "x" * resources.MAX_PROBE_OUTPUT_CHARS
-    assert resources.probe_apple("arm64", run=fake_run(out)) == []
-
-
-def test_probe_apple_non_text_stdout_is_no_gpu():
-    for out in (b"Apple M2\n", None, 42):
-        assert resources.probe_apple("arm64", run=fake_run(out)) == []
-
-
-def test_probe_apple_normal_brand_still_works():
-    assert resources.probe_apple("arm64", run=fake_run("Apple M2\n"))[0]["name"] == "Apple M2"

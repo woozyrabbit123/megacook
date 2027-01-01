@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# megacook one-command installer — Linux, macOS and WSL.
+# megacook one-command installer — Linux only.
 #
 #   bash install.sh                # install, detect the rig, start the services
 #   bash install.sh --dry-run      # detect and print the plan, write nothing
@@ -50,7 +50,6 @@ if [[ -z "$PY" ]]; then
   echo "  Debian/Ubuntu (3.11+ in repos): sudo apt install python3 python3-venv" >&2
   echo "  Ubuntu 22.04 (default python3 is 3.10): sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt install python3.11 python3.11-venv" >&2
   echo "  Fedora:        sudo dnf install python3" >&2
-  echo "  macOS:         brew install python@3.12  (or https://www.python.org/downloads/)" >&2
   exit 1
 fi
 

@@ -27,7 +27,7 @@ from ..private_fs import open_private_lock
 from . import SURFACES, resolve_surface, state_home
 from .errors import UsageError
 
-try:  # pragma: no cover - fcntl exists on Linux/macOS
+try:  # pragma: no cover - fcntl exists on Linux
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]

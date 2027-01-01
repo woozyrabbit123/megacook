@@ -8,10 +8,18 @@ fails closed quickly and the golden apps still pass.
 """
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+# Every test drives app_static.mjs through node; the clean-container CI
+# job (python:3.12-slim) has no node, so skip there instead of failing
+# with FileNotFoundError. Jobs with node still run the full checks.
+pytestmark = pytest.mark.skipif(
+    shutil.which("node") is None, reason="node not installed"
+)
 
 REPO = Path(__file__).resolve().parents[1]
 APP_STATIC = REPO / "eval" / "lib" / "app_static.mjs"

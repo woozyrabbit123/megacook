@@ -151,9 +151,17 @@ def launcher_text(python: str, extra_args=(), env_defaults=None) -> str:
         head += " " + " ".join(extra_args)
     lines = [head]
     if env_defaults:
-        lines.append("import os")
+        lines.append("import os, sys")
+        lines.append("_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+                     "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])")
         for key, value in env_defaults.items():
-            lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+            if key == "MEGACOOK_DEV_CONFIG":
+                # Only a bare user-layout invocation (no explicit --config or
+                # MEGACOOK_CONFIG, even an empty one) gets the dev override.
+                lines.append("if not _explicit_config:")
+                lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+            else:
+                lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
     lines.append("from megacook.cli import main")
     lines.append("raise SystemExit(main())")
     return "\n".join(lines) + "\n"
@@ -164,9 +172,15 @@ def runner_text(site_dir, env_defaults=None) -> str:
     lines = [
         "import os, sys",
         f"sys.path.insert(0, {str(site_dir)!r})",
+        "_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+        "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])",
     ]
     for key, value in (env_defaults or {}).items():
-        lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+        if key == "MEGACOOK_DEV_CONFIG":
+            lines.append("if not _explicit_config:")
+            lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+        else:
+            lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
     lines += [
         "from megacook.cli import main",
         "raise SystemExit(main())",
@@ -319,9 +333,11 @@ class Installer:
             os.chmod(self.share / "uninstall.sh", 0o755)
         python = self._python or sys.executable
         # User layout: the config lives at ~/.config/megacook/config.toml and the
-        # services run with MEGACOOK_DEV_CONFIG=1 (systemd drop-in). Bake the same
-        # two defaults into the launcher so `megacook doctor` (and every other
-        # command) works straight after install without --config/prefixes.
+        # services run with MEGACOOK_DEV_CONFIG=1 (systemd drop-in). Bake both
+        # defaults into the launcher so `megacook doctor` works straight after
+        # install without --config/prefixes, but only enable the dev override
+        # when no explicit --config or MEGACOOK_CONFIG was supplied (see
+        # launcher_text/runner_text) so explicit configs keep root-owned checks.
         # --system keeps the /etc/megacook/config.toml default: no defaults baked.
         env_defaults = None
         if not self.system_mode:

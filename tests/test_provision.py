@@ -214,9 +214,10 @@ def test_install_user_layout_end_to_end_without_starting_services(tmp_path):
 
 
 def test_user_layout_launcher_finds_its_own_config_with_no_flags_or_env(tmp_path):
-    """The one-command install must leave `megacook doctor`/`check-config` working
-    in a fresh shell: the launcher carries MEGACOOK_CONFIG (user config path) and
-    MEGACOOK_DEV_CONFIG=1 as setdefaults; the units carry the same override."""
+    """The one-command install leaves `megacook doctor`/`check-config` working
+    in a fresh shell: the launcher carries MEGACOOK_CONFIG (user config path) as
+    a setdefault, but NEVER MEGACOOK_DEV_CONFIG=1 — otherwise an explicit
+    --config or MEGACOOK_CONFIG would also bypass root-owned config checks."""
     installer, lines = make(tmp_path, python=sys.executable)
     assert installer.run_all() == 0
     home = installer.home
@@ -224,6 +225,7 @@ def test_user_layout_launcher_finds_its_own_config_with_no_flags_or_env(tmp_path
     launcher = home / ".local/share/megacook/venv/bin/megacook"
     text = launcher.read_text()
     assert f"os.environ.setdefault('MEGACOOK_CONFIG', {str(cfg)!r})" in text
+    assert "_explicit_config = 'MEGACOOK_CONFIG' in os.environ" in text
     assert "os.environ.setdefault('MEGACOOK_DEV_CONFIG', '1')" in text
 
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
@@ -238,6 +240,30 @@ def test_user_layout_launcher_finds_its_own_config_with_no_flags_or_env(tmp_path
                           capture_output=True, text=True, env=env2, cwd="/", timeout=60)
     assert res2.returncode != 0
     assert "elsewhere.toml" in (res2.stderr + res2.stdout)
+
+
+def test_user_layout_explicit_config_keeps_root_owned_checks(tmp_path):
+    """An explicit non-root-owned config must be refused even through the
+    installed user-layout launcher (MEGACOOK_DEV_CONFIG=1 is not baked in)."""
+    installer, lines = make(tmp_path, python=sys.executable)
+    assert installer.run_all() == 0
+    home = installer.home
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    custom = custom_dir / "config.toml"
+    custom.write_text((home / ".config/megacook/config.toml").read_text())
+    os.chmod(custom, 0o444)
+    os.chmod(custom_dir, 0o555)
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    for argv in ([str(home / ".local/bin/megacook"), "check-config", "--config", str(custom)],
+                 [str(home / ".local/bin/megacook"), "--config", str(custom), "check-config"]):
+        res = subprocess.run(argv, capture_output=True, text=True, env=env, cwd="/", timeout=60)
+        assert res.returncode == 2, (argv, res.stdout, res.stderr)
+        assert "must be owned by root" in (res.stderr + res.stdout)
+    # An explicitly exported (even empty) MEGACOOK_CONFIG also keeps the checks.
+    res3 = subprocess.run([str(home / ".local/bin/megacook"), "check-config", "--config", str(custom)],
+                          capture_output=True, text=True, env=dict(env, MEGACOOK_CONFIG=""), cwd="/", timeout=60)
+    assert res3.returncode == 2
 
 
 def test_system_layout_launcher_keeps_the_etc_config_default(tmp_path):

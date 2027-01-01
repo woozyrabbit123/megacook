@@ -205,11 +205,11 @@ reported `present`/`absent` with their source (`environment` or `env-file`), and
 rendered text/JSON gets a final redaction sweep of every known credential value.
 
 The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`.
-The installed launcher defaults `MEGACOOK_CONFIG` to that file and sets
-`MEGACOOK_DEV_CONFIG=1` (the same override the user services get), so plain
-`megacook doctor` works straight after install; an explicit `--config` or
-`MEGACOOK_CONFIG` still wins. The `--system` layout keeps the `/etc/megacook/config.toml`
-default:
+The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
+`MEGACOOK_DEV_CONFIG=1` only for a bare invocation with no explicit `--config`
+or exported `MEGACOOK_CONFIG`, so plain `megacook doctor` works straight after
+install while an explicit config still goes through root-owned config checks.
+The `--system` layout keeps the `/etc/megacook/config.toml` default:
 
     megacook doctor                                      # user layout, no flags needed
     MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor

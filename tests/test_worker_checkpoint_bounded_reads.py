@@ -239,3 +239,52 @@ def test_deeply_nested_json_checkpoint_is_corrupt_not_crash(tmp_path):
         raise AssertionError("deep JSON was accepted")
     # all_checkpoints quarantines it instead of crashing recovery
     assert store.all_checkpoints() == []
+
+
+# --- Milk review #357: writer must not emit what the reader rejects -----
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 10 ** 100])
+def test_claim_rejects_unpersistable_job_values(tmp_path, bad):
+    store = _store(tmp_path)
+    with pytest.raises(CheckpointError):
+        store.claim({"id": "j1", "x": bad}, {"pid": 1})
+    # Nothing wedged on disk: a clean claim still works afterwards.
+    store.claim({"id": "j1", "x": 1}, {"pid": 1})
+    assert store.load_job("j1")["job"]["x"] == 1
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("-inf"), 10 ** 65])
+def test_save_rejects_unpersistable_record_values(tmp_path, bad):
+    store = _store(tmp_path)
+    with pytest.raises(CheckpointError):
+        store.save(_record(status="done", record={"x": bad}))
+    store.save(_record(status="done", record={"x": 1}))
+    assert store.load("j1")["record"]["x"] == 1
+
+
+def test_deep_job_spec_round_trips_or_refuses_at_write(tmp_path):
+    store = _store(tmp_path)
+    job = {"id": "j1"}
+    nested = job
+    for _ in range(99):
+        nested["n"] = {}
+        nested = nested["n"]
+    try:
+        store.save_job("j1", job)
+    except CheckpointError:
+        return  # refused at write: acceptable, never wedged
+    assert store.load_job("j1") is not None  # written => readable
+
+
+def test_error_messages_do_not_echo_planted_values(tmp_path):
+    store = _store(tmp_path)
+    big_key = "k" * 100_000
+    path = store.checkpoint_path("j1")
+    path.write_text('{"%s": 1, "%s": 2}' % (big_key, big_key))
+    with pytest.raises(CheckpointError) as exc:
+        store.load("j1")
+    assert len(str(exc.value)) < 500
+    path.write_text('{"version": 1, "job_id": "j1", "x": 1e999999}')
+    with pytest.raises(CheckpointError) as exc:
+        store.load("j1")
+    assert len(str(exc.value)) < 500

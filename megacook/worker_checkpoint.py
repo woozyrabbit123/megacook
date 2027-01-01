@@ -110,8 +110,17 @@ def sanitize_job_spec(job):
         if counter[0] > _MAX_SPEC_NODES:
             raise CheckpointError(
                 f"job spec exceeds {_MAX_SPEC_NODES} nodes; refusing to persist")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise CheckpointError(
+                "job spec contains a non-finite number; refusing to persist")
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and abs(value) >= 10 ** 64:
+            raise CheckpointError(
+                "job spec contains an integer with too many digits; "
+                "refusing to persist")
         if isinstance(value, (dict, list, tuple)):
-            if depth > _MAX_SPEC_DEPTH:
+            # Payload wrapper (root + "job") adds 2 reader depth levels.
+            if depth > _MAX_SPEC_DEPTH - 2:
                 raise CheckpointError(
                     f"job spec nested deeper than {_MAX_SPEC_DEPTH}; "
                     "refusing to persist")
@@ -357,7 +366,7 @@ def _no_duplicates(pairs):
     data = {}
     for key, value in pairs:
         if key in data:
-            raise CheckpointError(f"duplicate key {key!r}")
+            raise CheckpointError("duplicate key")  # never echo planted key
         data[key] = value
     return data
 
@@ -369,7 +378,7 @@ def _reject_constant(name):
 def _finite_float(text):
     value = float(text)
     if not math.isfinite(value):
-        raise CheckpointError(f"non-finite number {text!r}")
+        raise CheckpointError("non-finite number")  # never echo planted text
     return value
 
 
@@ -465,6 +474,35 @@ def _read_json_file(path: Path, what: str):
         raise CheckpointError(f"corrupt {what} {path}: {e}") from e
 
 
+def _validate_persistable(value, depth=0) -> None:
+    """Refuse values the strict reader would reject, before writing.
+
+    Writing NaN/Infinity/a >64-digit int/a too-deep record wedges the
+    job: every later load raises and save_job cannot repair it.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        raise CheckpointError("refusing to persist a non-finite number")
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and abs(value) >= 10 ** 64:
+        raise CheckpointError(
+            "refusing to persist an integer with too many digits")
+    if isinstance(value, (dict, list, tuple)):
+        if depth >= _MAX_SPEC_DEPTH:
+            raise CheckpointError(
+                f"refusing to persist nesting deeper than {_MAX_SPEC_DEPTH}")
+        items = value.values() if isinstance(value, dict) else value
+        for item in items:
+            _validate_persistable(item, depth + 1)
+
+
+def _dumps_strict(record, **kwargs) -> str:
+    _validate_persistable(record)
+    try:
+        return json.dumps(record, allow_nan=False, **kwargs)
+    except (ValueError, RecursionError) as e:
+        raise CheckpointError(f"refusing to persist unserialisable record: {e}") from e
+
+
 class CheckpointStore:
     """One directory of per-job checkpoints; safe to share between threads."""
 
@@ -543,7 +581,7 @@ class CheckpointStore:
             durable = record.get("status") in TERMINAL_STATUSES
         with self._lock:
             _atomic_write(self.checkpoint_path(str(record["job_id"])),
-                          json.dumps(record, indent=1, sort_keys=True), durable=bool(durable))
+                          _dumps_strict(record, indent=1, sort_keys=True), durable=bool(durable))
         return record
 
     def save_job(self, job_id: str, job: dict, prompt: str | None = None,
@@ -560,7 +598,7 @@ class CheckpointStore:
             "prompt": prompt if prompt is not None else existing.get("prompt"),
         }
         with self._lock:
-            _atomic_write(self.job_path(job_id), json.dumps(payload, indent=1),
+            _atomic_write(self.job_path(job_id), _dumps_strict(payload, indent=1),
                           durable=durable)
         return payload
 
@@ -583,8 +621,7 @@ class CheckpointStore:
         # a different job that recovery would silently re-queue.
         if data.get("job_id") != job_id:
             raise CheckpointError(
-                f"corrupt job spec {path}: job_id {data.get('job_id')!r} "
-                f"does not match {job_id!r}")
+                f"corrupt job spec {path}: job_id does not match")
         if not isinstance(data.get("job"), dict):
             raise CheckpointError(f"corrupt job spec {path}: job is not an object")
         prompt = data.get("prompt")
@@ -634,7 +671,7 @@ class CheckpointStore:
                     cp["status"] = "claimed"
             cp["updated_at"] = now
             _atomic_write(self.checkpoint_path(job_id),
-                          json.dumps(cp, indent=1, sort_keys=True), durable=True)
+                          _dumps_strict(cp, indent=1, sort_keys=True), durable=True)
             return cp
 
     def _job_id_from_spec(self, checkpoint_path: Path) -> str | None:

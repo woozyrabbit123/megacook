@@ -8,7 +8,9 @@ import threading
 import pytest
 
 from megacook.config import ConfigError, validate
-from megacook.context import compact_messages, estimate_request_tokens, is_context_length_error
+from megacook.context import (
+    compact_messages, estimate_request_tokens, estimate_text_tokens,
+    is_context_length_error)
 from megacook.router import RequestError
 from megacook.server import make_server
 
@@ -272,3 +274,99 @@ def test_compaction_header_counts_only(cfg, router, upstream):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+# --- hostile shapes must not crash the estimator (#278) -----------------------
+
+def test_estimator_surrogate_content_everywhere():
+    # Exactly what json.loads yields for a client body containing "\ud800".
+    lone = json.loads(r'"\ud800abc"')
+    assert estimate_text_tokens(lone) >= 1
+    plain = {"messages": [{"role": "user", "content": "abc"}]}
+    surrogate = {"messages": [{"role": "user", "content": lone}]}
+    assert estimate_request_tokens(surrogate) >= estimate_request_tokens(plain)
+    tool_turn = {"messages": [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "lookup", "arguments": lone}}]}]}
+    assert estimate_request_tokens(tool_turn) > 0
+    with_tools = {"messages": [{"role": "user", "content": "hi"}],
+                  "tools": [{"type": "function", "function": {
+                      "name": "lookup", "description": lone,
+                      "parameters": {"type": "object"}}}]}
+    assert estimate_request_tokens(with_tools) > estimate_request_tokens(
+        {"messages": [{"role": "user", "content": "hi"}]})
+    # Compaction over surrogate history works in both directions.
+    msgs = [{"role": "user", "content": lone + "a" * 300},
+            {"role": "assistant", "content": "old"},
+            {"role": "user", "content": "latest"}]
+    out, removed_turns, _ = compact_messages(msgs, budget_tokens=100000)
+    assert removed_turns == 0 and out[-1]["content"] == "latest"
+    out, removed_turns, _ = compact_messages(msgs, budget_tokens=40)
+    assert removed_turns == 1 and out[-1]["content"] == "latest"
+
+
+def test_estimator_deep_and_cyclic_content_is_bounded_and_conservative():
+    shallow = {"messages": [{"role": "user", "content": ["x" * 30]}]}
+    deep_value = "x" * 30
+    for _ in range(2000):
+        deep_value = [deep_value]
+    deep = {"messages": [{"role": "user", "content": deep_value}]}
+    deep_estimate = estimate_request_tokens(deep)
+    assert deep_estimate >= estimate_request_tokens(shallow)
+    assert deep_estimate < 100000  # bounded, no RecursionError
+
+    cyclic_list = []
+    cyclic_list.append(cyclic_list)
+    cyclic = {"messages": [{"role": "user", "content": cyclic_list}]}
+    assert 0 < estimate_request_tokens(cyclic) < 10000
+    cyclic_dict = {"name": "lookup"}
+    cyclic_dict["self"] = cyclic_dict
+    with_tools = {"messages": [{"role": "user", "content": "hi"}],
+                  "tools": [cyclic_dict]}
+    assert 0 < estimate_request_tokens(with_tools) < 10000
+    # Compaction over a cyclic history does not blow up either.
+    msgs = [{"role": "user", "content": cyclic_list},
+            {"role": "user", "content": "latest"}]
+    result = compact_messages(msgs, budget_tokens=100000)
+    assert result is not None and result[0][-1]["content"] == "latest"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"),
+                                 True, False, "10", -1, -0.5, None])
+def test_token_budgets_must_be_finite_non_bool_non_negative(bad):
+    msgs = [{"role": "user", "content": "hi"}]
+    with pytest.raises(ValueError, match="reserved_output"):
+        estimate_request_tokens({"messages": msgs}, reserved_output=bad)
+    with pytest.raises(ValueError, match="budget_tokens"):
+        compact_messages(msgs, budget_tokens=bad)
+    with pytest.raises(ValueError, match="reserved_output"):
+        compact_messages(msgs, budget_tokens=100, reserved_output=bad)
+    with pytest.raises(ValueError, match="overhead_tokens"):
+        compact_messages(msgs, budget_tokens=100, overhead_tokens=bad)
+
+
+def test_token_budgets_zero_and_large_finite_unchanged():
+    msgs = [{"role": "user", "content": "hi"}]
+    base = estimate_request_tokens({"messages": msgs}, reserved_output=0)
+    assert estimate_request_tokens({"messages": msgs},
+                                   reserved_output=10 ** 12) == base + 10 ** 12
+    out, removed_turns, _ = compact_messages(
+        msgs, budget_tokens=10 ** 12, reserved_output=0, overhead_tokens=0)
+    assert removed_turns == 0 and out == msgs
+    assert compact_messages(msgs, budget_tokens=0) is None
+
+
+def test_context_error_recognition_rejects_non_string_shapes():
+    class CodeLike:
+        def __str__(self):
+            return "context_length_exceeded"
+
+    assert not is_context_length_error(True, "context_length_exceeded", "x")
+    assert not is_context_length_error(400.0, "context_length_exceeded", "x")
+    assert not is_context_length_error("400", "context_length_exceeded", "x")
+    assert not is_context_length_error(400, CodeLike(), "unrelated")
+    assert not is_context_length_error(400, 123, CodeLike())
+    assert not is_context_length_error(400, None, None)
+    # Well-formed shapes keep working.
+    assert is_context_length_error(422, " context_length_exceeded ", None)
+    assert is_context_length_error(400, None, "prompt is too long")

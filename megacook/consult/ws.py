@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import socket
 import struct
@@ -22,6 +23,32 @@ from .errors import TransportError
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+# Bounds against a broken/hostile loopback peer (issue #266). 64 MiB is far
+# above any CDP reply we expect (screenshots included) while keeping a single
+# frame/message from buffering unbounded memory. The HTTP discovery replies
+# (/json/*) are small JSON, so they get a tighter cap.
+MAX_FRAME_PAYLOAD = 64 * 1024 * 1024
+MAX_MESSAGE_SIZE = 64 * 1024 * 1024
+MAX_HTTP_BODY_SIZE = 16 * 1024 * 1024
+_MAX_CONTROL_PAYLOAD = 125  # RFC 6455 §5.5
+
+
+def _validate_timeout(timeout, *, allow_none: bool = False):
+    """Refuse timeouts that would corrupt deadline maths or socket calls.
+
+    Finite, non-bool, >= 0 numbers only; ``None`` keeps its meaning (no
+    deadline / caller default) only where ``allow_none`` is set.
+    """
+    if timeout is None and allow_none:
+        return timeout
+    if (isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0):
+        raise ValueError(
+            f"timeout must be a finite number >= 0, got {timeout!r}")
+    return timeout
 
 
 class WebSocketError(Exception):
@@ -43,6 +70,7 @@ def _mask(payload: bytes, key: bytes) -> bytes:
 
 class WebSocket:
     def __init__(self, url: str, timeout: float = 30.0, *, _socket=None):
+        _validate_timeout(timeout)
         parts = urlsplit(url)
         if parts.scheme != "ws":
             raise WebSocketError(f"only ws:// is supported, got {url!r}")
@@ -108,7 +136,7 @@ class WebSocket:
 
     def _read_exact(self, n: int) -> bytes:
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            chunk = self._sock.recv(min(max(4096, n - len(self._buf)), 1024 * 1024))
             if not chunk:
                 raise WebSocketError("connection closed")
             self._buf.extend(chunk)
@@ -134,27 +162,45 @@ class WebSocket:
         header.extend(key)
         self._sock.sendall(bytes(header) + _mask(payload, key))
 
+    def _fail(self, message: str):
+        """Fail the connection (close + WebSocketError) on a protocol violation."""
+        self.close()
+        raise WebSocketError(message)
+
     def _read_frame(self) -> tuple[bool, int, bytes]:
         b0, b1 = self._read_exact(2)
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        if masked:
+        if b0 & 0x70:
+            # No extensions are negotiated, so RSV1-3 must be zero (§5.2).
+            self._fail("server sent a frame with RSV bits set")
+        if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+            self._fail(f"unexpected websocket opcode {opcode}")
+        if b1 & 0x80:
             # RFC 6455 §5.1: a client MUST close the connection if it receives
             # a masked frame from the server.
-            self.close()
-            raise WebSocketError("server sent a masked frame")
+            self._fail("server sent a masked frame")
         length = b1 & 0x7F
         if length == 126:
             (length,) = struct.unpack(">H", self._read_exact(2))
         elif length == 127:
             (length,) = struct.unpack(">Q", self._read_exact(8))
+        # Enforce caps from the header, before reading/allocating the payload.
+        if opcode >= 0x8 and (not fin or length > _MAX_CONTROL_PAYLOAD):
+            self._fail("server sent a fragmented or oversized control frame")
+        if length > MAX_FRAME_PAYLOAD:
+            self._fail(
+                f"websocket frame too large: {length} bytes "
+                f"(max {MAX_FRAME_PAYLOAD})")
         payload = self._read_exact(length)
         return fin, opcode, payload
 
     def recv_text(self, timeout: float | None = None) -> str:
+        _validate_timeout(timeout, allow_none=True)
         deadline = None if timeout is None else time.monotonic() + timeout
         chunks: list[bytes] = []
+        total = 0
+        in_fragment = False
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -162,7 +208,7 @@ class WebSocket:
                     raise TimeoutError("websocket recv timed out")
                 self._sock.settimeout(remaining)
             fin, opcode, payload = self._read_frame()
-            if opcode == 0x9:  # ping
+            if opcode == 0x9:  # ping (may arrive mid-fragment)
                 self._send_frame(payload, 0xA)
                 continue
             if opcode == 0xA:  # pong
@@ -175,16 +221,24 @@ class WebSocket:
                 self.closed = True
                 raise WebSocketError("websocket closed by peer")
             if opcode in (0x1, 0x2):
-                chunks.append(payload)
-                if fin:
-                    return b"".join(chunks).decode("utf-8", errors="replace")
-                continue
-            if opcode == 0x0:
-                chunks.append(payload)
-                if fin:
-                    return b"".join(chunks).decode("utf-8", errors="replace")
-                continue
-            raise WebSocketError(f"unexpected websocket opcode {opcode}")
+                if in_fragment:
+                    self._fail("server sent a data frame inside a "
+                               "fragmented message")
+            elif opcode == 0x0:
+                if not in_fragment:
+                    self._fail("server sent a continuation frame with no "
+                               "fragmented message in progress")
+            else:  # pragma: no cover - _read_frame rejects other opcodes
+                self._fail(f"unexpected websocket opcode {opcode}")
+            total += len(payload)
+            if total > MAX_MESSAGE_SIZE:
+                self._fail(
+                    f"websocket message too large: over {MAX_MESSAGE_SIZE} "
+                    "bytes")
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+            in_fragment = True
 
     def send_text(self, text: str) -> None:
         self._send_frame(text.encode("utf-8"), 0x1)
@@ -211,17 +265,24 @@ class CDP:
     """Browser-level CDP over the localhost HTTP endpoint."""
 
     def __init__(self, base_url: str | None = None, timeout: float = 10.0):
+        _validate_timeout(timeout)
         self.base = loopback_only(base_url or cdp_url()).rstrip("/")
         self.timeout = timeout
 
     def _http(self, method: str, path: str):
+        _validate_timeout(self.timeout)
         req = Request(self.base + path, method=method)
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                body = resp.read(MAX_HTTP_BODY_SIZE + 1)
         except (URLError, OSError) as exc:
             raise TransportError(
                 f"cannot reach browser CDP at {self.base}: {exc}") from None
+        if len(body) > MAX_HTTP_BODY_SIZE:
+            raise TransportError(
+                f"CDP reply from {self.base} too large: over "
+                f"{MAX_HTTP_BODY_SIZE} bytes")
+        raw = body.decode("utf-8", errors="replace")
         if not raw.strip():
             return {}
         try:
@@ -278,6 +339,7 @@ class Tab:
     """One page target: JSON-RPC over the tab's websocket."""
 
     def __init__(self, ws_url: str, timeout: float = 30.0):
+        _validate_timeout(timeout)
         self.ws = WebSocket(loopback_only(ws_url), timeout=timeout)
         self._id = 0
         self.timeout = timeout
@@ -285,6 +347,8 @@ class Tab:
 
     def call(self, method: str, params: dict | None = None,
              timeout: float | None = None) -> dict:
+        _validate_timeout(timeout, allow_none=True)
+        _validate_timeout(self.timeout)
         self._id += 1
         mid = self._id
         self.ws.send_text(json.dumps({"id": mid, "method": method,

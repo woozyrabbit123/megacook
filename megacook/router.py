@@ -12,7 +12,10 @@ import time
 import urllib.error
 import urllib.request
 
-from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
+from .cache import (
+    Inflight, ResponseCache, cache_key, cache_opt_out, completion_to_events,
+    continuation_suffix, events_to_completion, stream_text_and_flags,
+)
 from .context import (
     compact_messages, estimate_message_tokens, estimate_request_tokens,
     is_context_length_error,
@@ -30,7 +33,11 @@ from .sendtools import (
     assemble_tool_calls, check_send_call, enforce_completion, event_has_tool_calls,
     is_send_tool, parse_sse_obj, refusal_events, request_has_send_tools,
 )
-from .config import load as load_config, provider_allowed
+from .structured import (
+    model_lacks, previous_content, repair_work, required_capabilities,
+    validate_completion,
+)
+from .config import load as load_config, provider_allowed, state_dir
 from .store import model_key
 from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
@@ -425,6 +432,33 @@ class SendToolStream:
         return getattr(self.inner, name)
 
 
+class BufferedStream:
+    """Already-validated strict stream events, replayed to the caller.
+
+    Strict structured streams are buffered in full, validated (including
+    send-tool checks) and only then emitted, so an invalid tool call or
+    JSON answer never reaches the client. Holds the provider slot until
+    consumed or closed, like SlotStream.
+    """
+
+    def __init__(self, events, slot=None):
+        self.events = list(events)
+        self.slot = slot
+        self._released = False
+
+    def __iter__(self):
+        try:
+            yield from self.events
+        finally:
+            self.close()
+
+    def close(self):
+        if not self._released:
+            self._released = True
+            if self.slot is not None:
+                self.slot.release()
+
+
 class Stream:
     def __init__(self, resp, events, prefix, finish):
         self.resp = resp
@@ -476,6 +510,154 @@ class Stream:
             self.resp = None
 
 
+class ReplayStream:
+    """A completed cached answer rendered as SSE events."""
+
+    def __init__(self, events):
+        self.events = list(events)
+        self.closed = False
+
+    def __iter__(self):
+        yield from self.events
+
+    def close(self):
+        self.closed = True
+
+
+class ManagedStream:
+    """Tee a live stream for caching/coalescing, with optional one-shot recovery.
+
+    ``on_complete(events)`` runs only for a complete successful stream;
+    ``on_error(exc)`` unblocks coalesced followers on failure/disconnect.
+    ``recover(partial_text)`` returns an iterable of continuation events or
+    raises/returns None when recovery is impossible.
+    """
+
+    def __init__(self, inner, on_complete=None, on_error=None, recover=None,
+                 max_buffer=8 * 1024 * 1024):
+        self.inner = inner
+        self.on_complete = on_complete
+        self.on_error = on_error
+        self.recover = recover
+        self.max_buffer = max_buffer
+        self.closed = False
+        self._settled = False
+
+    def _complete(self, events):
+        if not self._settled:
+            self._settled = True
+            if self.on_complete:
+                self.on_complete(events)
+
+    def _fail(self, exc):
+        if not self._settled:
+            self._settled = True
+            if self.on_error:
+                self.on_error(exc)
+
+    def __iter__(self):
+        events = []
+        buffered = 0
+        error = None
+        try:
+            for event in self.inner:
+                if events is not None:
+                    buffered += len(event)
+                    if buffered > self.max_buffer:
+                        events = None  # too large to cache/recover; stream on
+                    else:
+                        events.append(event)
+                yield event
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            # Client disconnect: never recover, never cache, unblock followers.
+            self._fail(e)
+            self.close()
+            raise
+        except Exception as e:  # noqa: BLE001 - recovery decides; else re-raised
+            error = e
+        text, tool, done, finished = stream_text_and_flags(events or [])
+        if error is None and (done or finished):
+            if not done:
+                done_event = b"data: [DONE]\n\n"
+                if events is not None:
+                    events.append(done_event)
+                yield done_event
+            self._complete(events or [])
+            return
+        if error is None:
+            error = UpstreamError(502, message="upstream stream ended prematurely")
+        recovered = None
+        if self.recover is not None and text and not tool:
+            try:
+                recovered = self.recover(text)
+            except Exception:  # noqa: BLE001 - fall back to the existing error
+                recovered = None
+        if recovered is None:
+            self._fail(error)
+            raise error
+        # Buffer the continuation before emitting any of it: a tool call or a
+        # second premature end must not leak partial recovery to the client.
+        cont_events = []
+        cont_bytes = 0
+        try:
+            for event in recovered:
+                cont_bytes += len(event)
+                if cont_bytes > self.max_buffer:
+                    raise UpstreamError(502, message="continuation too large")
+                cont_events.append(event)
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            self._fail(e)
+            raise
+        except Exception:  # noqa: BLE001 - one attempt only; existing error stands
+            self._fail(error)
+            raise error from None
+        finally:
+            close = getattr(recovered, "close", None)
+            if close:
+                close()
+        cont_text, cont_tool, cont_done, cont_finished = stream_text_and_flags(cont_events)
+        if cont_tool or not (cont_done or cont_finished):
+            self._fail(error)
+            raise error
+        suffix = continuation_suffix(text, cont_text)
+        suffix_events = []
+        if suffix:
+            suffix_events.append(b"data: " + json.dumps({"choices": [{
+                "index": 0, "delta": {"content": suffix},
+                "finish_reason": "stop"}]}, ensure_ascii=False).encode() + b"\n\n")
+        usage = None
+        for event in cont_events:
+            obj, _ = parse_sse_obj(event)
+            if obj and isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
+        if usage is not None:
+            suffix_events.append(b"data: " + json.dumps(
+                {"choices": [], "usage": usage}).encode() + b"\n\n")
+        suffix_events.append(b"data: [DONE]\n\n")
+        try:
+            for event in suffix_events:
+                if events is not None:
+                    events.append(event)
+                yield event
+        except (BrokenPipeError, ConnectionResetError, GeneratorExit) as e:
+            self._fail(e)
+            raise
+        self._complete(events or [])
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            close = getattr(self.inner, "close", None)
+            if close:
+                close()
+            if not self._settled:
+                self._fail(RequestError(503, "stream closed before completion",
+                                        "stream_closed"))
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class Router:
     def __init__(self, cfg, store, transport=None, env=None, rand=random.random, sleep=time.sleep):
         self.cfg = cfg
@@ -492,7 +674,8 @@ class Router:
         # paired reads of them. Re-entrant so reload_config can be called while
         # the lock is held by the same thread.
         self._state_lock = threading.RLock()
-        self.cache = ResponseCache(clock=store.clock, **self._cache_limits(cfg))
+        self.cache = ResponseCache(clock=store.clock, directory=self._cache_directory(cfg),
+                                   **self._cache_limits(cfg))
         self.config_path = None
         self.cfg_error = None
         self.config_reloads = 0
@@ -512,6 +695,16 @@ class Router:
             "max_entries": c.get("max_entries", 256),
             "max_bytes": c.get("max_bytes", 8 * 1024 * 1024),
         }
+
+    @staticmethod
+    def _cache_directory(cfg):
+        c = cfg.get("cache") or {}
+        if not c.get("persistent"):
+            return None
+        if c.get("dir"):
+            from pathlib import Path
+            return Path(str(c["dir"])).expanduser()
+        return state_dir(cfg) / "response-cache"
 
     @staticmethod
     def _build_slots(cfg):
@@ -548,7 +741,12 @@ class Router:
         new_slots = self._build_slots(new_cfg)
         cache_limits = self._cache_limits(new_cfg)
         with self._state_lock:
-            self.cache.reconfigure(**cache_limits)
+            if self._cache_directory(new_cfg) != self.cache.directory:
+                self.cache = ResponseCache(clock=self.store.clock,
+                                           directory=self._cache_directory(new_cfg),
+                                           **cache_limits)
+            else:
+                self.cache.reconfigure(**cache_limits)
             self.cfg = new_cfg
             self.store.cfg = new_cfg
             # Swap the whole dict atomically. Requests already admitted hold the
@@ -994,6 +1192,11 @@ class Router:
                 m["id"] for m in self.cfg["providers"].get("cohere", {}).get("models", [])
             })
         local_only_request = self._local_only(headers, requested)
+        strict = self._strict_requested(headers)
+        required_caps = required_capabilities(body)
+        strict_active = bool(strict and required_caps)
+        self._local.structured_errors = []
+        self._local.structured_attempts = 0
         candidates = self._cohere_candidates(requested, self.resolve(requested))
         if local_only_request:
             local = local_providers(self.cfg)
@@ -1011,6 +1214,22 @@ class Router:
                     preferred = []
                 if preferred:
                     candidates = preferred + [c for c in candidates if c not in preferred]
+        if requested == "auto" and required_caps:
+            # Capability declarations: skip models explicitly marked as
+            # lacking what this request needs. Undeclared models stay.
+            candidates = [(p, m) for p, m in candidates
+                          if not model_lacks(self.model_spec(p, m), required_caps)]
+            if strict_active:
+                # Cohere is never a structured repair/failover target (its
+                # trial terms forbid rotating through the provider); a
+                # pinned cohere model is unaffected, auto never lands there
+                # for a strict structured request.
+                candidates = [(p, m) for p, m in candidates if p != "cohere"]
+            if not candidates:
+                raise RequestError(
+                    503, "no free model declares the required capability "
+                         f"({', '.join(sorted(required_caps))})",
+                    "no_capable_model")
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             raise RequestError(400, "messages must be a non-empty array")
         task = classify_task(body, headers, self.cfg)
@@ -1063,6 +1282,8 @@ class Router:
             candidates = self._spread(candidates, task)
             if not local_only_request:
                 candidates = self._apply_local_policy(candidates)
+            if required_caps:
+                candidates = self._structured_order(candidates)
         if requested != "auto" and not pinned_cohere:
             primary = len(candidates)
         if not candidates:
@@ -1129,13 +1350,19 @@ class Router:
             raise RequestError(
                 403, "request refused: provider requires a non-personal content label",
                 "personal_context_refused")
-        if primary and retry_enabled and len(candidates) == primary and not pinned_cohere \
-                and not local_only_request:
+        if (primary and (retry_enabled or strict_active)
+                and len(candidates) == primary and not pinned_cohere
+                and not local_only_request):
             # An explicitly requested model stays first; the rest of the free chain
-            # follows as failover targets for a transient 429/503. They passed the
-            # same policy gates as the requested model just did.
+            # follows as failover targets for a transient 429/503 (and, for strict
+            # structured requests, for an answer that still fails validation after
+            # one repair). They passed the same policy gates as the requested
+            # model just did; _fallback_chain already excludes cohere.
             extra = [pm for pm in self._fallback_chain(candidates, task)
-                     if self._refusal(pm[0], pm[1], body, headers, task, trust, allowed_private) is None]
+                     if self._refusal(pm[0], pm[1], body, headers, task, trust, allowed_private) is None
+                     and not model_lacks(self.model_spec(pm[0], pm[1]), required_caps)]
+            if required_caps:
+                extra = self._structured_order(extra)
             candidates = candidates + extra
 
         work, candidates, context_error, compaction = self._apply_context_policy(
@@ -1145,8 +1372,10 @@ class Router:
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}
         has_agent = bool(agent) and agent != "anonymous"
+        # Streaming and non-streaming share entries: the cache key excludes
+        # stream/stream_options, and hits are converted between SSE and JSON.
         use_cache = (
-            bool(cache_cfg.get("enabled", True)) and not streaming
+            bool(cache_cfg.get("enabled", True))
             and not cache_opt_out(body, headers) and has_agent
             # A cached cloud answer must never satisfy a local-only request,
             # and a local-only answer must not enter the shared cache.
@@ -1163,16 +1392,34 @@ class Router:
             str(role or ""),
             str(task_id or ""),
             str(session or ""),
+            # A non-strict cached answer was never validated; it must never
+            # be replayed to a strict request (and vice versa).
+            "strict" if strict_active else "nonstrict",
             f"compaction:{compaction or 'none'}",
         ])
+
+        def replay(selected, obj):
+            # Replayed/coalesced tool calls pass current send-tool checks.
+            import copy as _copy
+            enforced = self._enforce_send_tools(_copy.deepcopy(obj))
+            if streaming:
+                return selected, ReplayStream(completion_to_events(enforced))
+            return selected, enforced
+
         if use_cache:
             ckey = cache_key(work, agent, trust, gate)
             hit = self.cache.get(ckey)
             if hit is not None:
-                self.last_flags["cache"] = "hit"
-                return hit["model"], hit["body"]
-            if context_error is not None:
-                raise context_error
+                # Config/privacy invalidation: only replay from a model that is
+                # still an eligible candidate for this exact request. The kill
+                # switch was already checked above and refuses cached replies.
+                eligible = {model_key(p, m) for p, m in candidates}
+                provider = str(hit.get("model") or "").split("/", 1)[0]
+                if hit.get("model") in eligible and not self.store.get_state(
+                        f"hard_disabled:{provider}"):
+                    self.last_flags["cache"] = "hit"
+                    return replay(hit["model"], hit["body"])
+                self.last_flags["cache"] = "ineligible"
             leader, slot = self.inflight.lead(ckey)
             if not leader:
                 try:
@@ -1182,7 +1429,7 @@ class Router:
                 except Exception as e:
                     raise RequestError(503, str(e), "no_free_model_available") from e
                 self.last_flags["cache"] = "coalesced"
-                return selected, obj
+                return replay(selected, obj)
         if context_error is not None:
             raise context_error
         try:
@@ -1191,7 +1438,39 @@ class Router:
                                                         max_attempts=max_attempts,
                                                         pinned_cohere=pinned_cohere,
                                                         session=session, primary=primary,
-                                                        queue_bound=self._queue_bound(headers))
+                                                        queue_bound=self._queue_bound(headers),
+                                                        strict_active=strict_active)
+            if streaming and not isinstance(result, dict):
+                recover = None
+                # A strict stream was buffered and validated upstream; a
+                # recovery continuation would be unvalidated structured
+                # text, so recovery never applies to strict requests.
+                if cache_cfg.get("recover_streams") and not strict_active:
+                    def recover(partial, _selected=selected):
+                        return self._recover_stream(
+                            work, candidates, _selected, partial,
+                            task_id=task_id, role=role, session=session,
+                            max_attempts=max_attempts)
+                if use_cache or recover is not None:
+                    def on_complete(events, _selected=selected):
+                        assembled = events_to_completion(events)
+                        if use_cache and assembled is not None:
+                            self.cache.put(ckey, {"model": _selected, "body": assembled})
+                        if slot is not None:
+                            if assembled is not None:
+                                self.inflight.finish(ckey, slot, result=(_selected, assembled))
+                            else:
+                                self.inflight.finish(ckey, slot, error=UpstreamError(
+                                    502, message="upstream stream ended prematurely"))
+                    def on_error(exc):
+                        if slot is not None:
+                            self.inflight.finish(ckey, slot, error=exc)
+                    result = ManagedStream(result, on_complete=on_complete,
+                                           on_error=on_error, recover=recover,
+                                           max_buffer=self.cache.max_bytes)
+                if use_cache:
+                    self.last_flags["cache"] = "miss"
+                return selected, result
             if use_cache and isinstance(result, dict):
                 self.cache.put(ckey, {"model": selected, "body": result})
             if slot is not None:
@@ -1204,9 +1483,152 @@ class Router:
                 self.inflight.finish(ckey, slot, error=e)
             raise
 
+    def _recover_stream(self, work, candidates, selected, partial,
+                        task_id=None, role=None, session=None, max_attempts=6):
+        """One continuation attempt on another eligible free model.
+
+        Reserves quota and counts against the task attempt budget through the
+        normal upstream path (same privacy/free/send-tool gates, since the
+        candidates were already gated for this request). Returns the
+        continuation stream, or None when recovery is impossible.
+        """
+        if kill_switch_on(self.cfg):
+            return None
+        others = [(p, m) for p, m in candidates if model_key(p, m) != selected]
+        if not others:
+            return None
+        if task_id and self.store.task_attempts(task_id) >= max_attempts:
+            return None
+        cont = dict(work)
+        cont["stream"] = True
+        cont.pop("tools", None)
+        cont.pop("tool_choice", None)
+        cont.pop("parallel_tool_calls", None)
+        cont["messages"] = list(work.get("messages") or []) + [
+            {"role": "assistant", "content": partial},
+            {"role": "user", "content":
+             "Continue exactly where the previous answer stopped. "
+             "Do not repeat any of it and do not restart."},
+        ]
+        if task_id:
+            self.store.record_task_request(task_id, task_hash(cont))
+        _, stream = self._complete_upstream(
+            cont, others, True, task_id=task_id, role=role,
+            max_attempts=max_attempts, session=session, primary=0)
+        return stream
+
+    def _strict_requested(self, headers) -> bool:
+        """Strict structured validation: config default, header overrides.
+
+        ``[structured] strict`` in config, overridden per request by
+        ``x-megacook-strict-output: true|false``. A malformed header is a
+        400, never silently ignored.
+        """
+        strict = bool((self.cfg.get("structured") or {}).get("strict", False))
+        if headers and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() != "x-megacook-strict-output":
+                    continue
+                if not isinstance(value, str):
+                    raise RequestError(400, "x-megacook-strict-output must be true or false")
+                lowered = value.strip().lower()
+                if lowered in ("true", "1", "yes", "on"):
+                    strict = True
+                elif lowered in ("false", "0", "no", "off"):
+                    strict = False
+                else:
+                    raise RequestError(400, "x-megacook-strict-output must be true or false")
+        return strict
+
+    def _structured_order(self, candidates):
+        """Order auto candidates by past structured-output validity.
+
+        Laplace-smoothed valid rate from the store counts; unseen models sit
+        in the middle (0.5), known-good rise, known-bad sink. Stable, so
+        equal scores keep the existing routing order.
+        """
+        by_model = self.store.structured_summary()["by_model"]
+
+        def score(pair):
+            row = by_model.get(model_key(pair[0], pair[1])) or {}
+            return (row.get("valid", 0) + 1) / (row.get("total", 0) + 2)
+
+        return sorted(candidates, key=lambda pair: -score(pair))
+
+    def _validate_structured(self, obj, work):
+        """(errors, obj, refused) for a strict answer.
+
+        Send-tool enforcement runs first and wins: a refused send call is
+        never repaired, rewritten or failed over. When a refusal happened,
+        only the remaining tool calls are validated (the refusal text is
+        not judged against response_format); if those are also invalid the
+        caller fails closed with 502 rather than emitting them.
+        """
+        self.last_flags["send_tools"] = []
+        enforced = self._enforce_send_tools(obj)
+        refused = self.last_flags.get("send_tools") == ["refused"]
+        if refused:
+            probe = {k: v for k, v in work.items()
+                     if k not in ("response_format", "tool_choice")}
+            errors, _ = validate_completion(enforced, probe)
+            return errors, enforced, True
+        errors, normalised = validate_completion(enforced, work)
+        return errors, normalised, False
+
+    @staticmethod
+    def _assembled_completion(chunks):
+        """Assemble buffered stream chunks into a completion for validation."""
+        content = []
+        finish = None
+        for obj in chunks:
+            for choice in obj.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) \
+                    else choice.get("message")
+                if isinstance(delta, dict):
+                    part = delta.get("content")
+                    if isinstance(part, str):
+                        content.append(part)
+                    elif isinstance(part, list):
+                        content.extend(x["text"] for x in part
+                                       if isinstance(x, dict)
+                                       and isinstance(x.get("text"), str))
+                if choice.get("finish_reason") is not None:
+                    finish = choice["finish_reason"]
+        message = {"role": "assistant", "content": "".join(content) or None}
+        calls = assemble_tool_calls(chunks)
+        if calls:
+            message["tool_calls"] = [
+                {"id": c.get("id") or f"call_{i}", "type": "function",
+                 "function": {"name": c.get("name") or "",
+                              "arguments": c.get("arguments") or ""}}
+                for i, c in enumerate(calls)]
+        return {"id": "megacook-strict", "object": "chat.completion",
+                "choices": [{"index": 0, "message": message,
+                             "finish_reason": finish or "stop"}]}
+
+    @staticmethod
+    def _sse_events_for(obj):
+        """Synthesise SSE events for a normalised (fence-stripped) answer."""
+        message = obj["choices"][0]["message"]
+        delta = {"role": "assistant"}
+        if message.get("content"):
+            delta["content"] = message["content"]
+        if message.get("tool_calls"):
+            delta["tool_calls"] = [
+                {"index": i, "id": c.get("id"), "type": "function",
+                 "function": c.get("function") or {}}
+                for i, c in enumerate(message["tool_calls"])]
+        chunk = {"id": obj.get("id") or "megacook-strict",
+                 "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": delta,
+                              "finish_reason": obj["choices"][0].get("finish_reason") or "stop"}]}
+        return [b"data: " + json.dumps(chunk).encode() + b"\n\n", b"data: [DONE]\n\n"]
+
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
                            max_attempts=6, pinned_cohere=False, session=None, primary=0,
-                           queue_bound=0.0):
+                           queue_bound=0.0, strict_active=False):
         """One walk down the candidate chain per pass, retrying transient 429/503s.
 
         A call that only saw 429/503 (or found every candidate cooling) waits
@@ -1229,7 +1651,8 @@ class Router:
             out = self._attempt_pass(
                 work, candidates, streaming, errors, task_id=task_id, role=role,
                 max_attempts=max_attempts, pinned_cohere=pinned_cohere,
-                session=session, primary=primary, retry_pass=tries > 0 or queued > 0)
+                session=session, primary=primary, retry_pass=tries > 0 or queued > 0,
+                strict_active=strict_active)
             if out[0] is not None:
                 if queued > 0:
                     self.last_flags["queued_seconds"] = round(queued, 2)
@@ -1287,6 +1710,15 @@ class Router:
             log.warning("upstream only answered 429/503; retrying in %.1fs (retry %d of %d)",
                         delay, tries, retry_max)
             self.sleep(delay)
+        structured_errors = getattr(self._local, "structured_errors", [])
+        if structured_errors:
+            # Strict validation failed on every model that answered (after
+            # the one repair attempt and failover): a stable 502, and the
+            # invalid answer was never cached or emitted.
+            raise RequestError(
+                502, "model output failed structured validation: "
+                     + "; ".join(structured_errors[:5]),
+                "invalid_model_output")
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
         if errors:
@@ -1338,7 +1770,7 @@ class Router:
 
     def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,
                       max_attempts=6, pinned_cohere=False, session=None, primary=0,
-                      retry_pass=False):
+                      retry_pass=False, strict_active=False):
         """Walk the candidate chain once; returns (model, obj) or (None, retryable_only).
 
         ``primary`` is how many leading candidates come from an explicitly
@@ -1352,11 +1784,28 @@ class Router:
         retryable_only = True
         left_other_provider = False
         dropped = set()
-        for index, (provider, mid) in enumerate(candidates):
-            if provider in dropped:
+        # Strict structured state: at most one repair attempt per request,
+        # then failover down the remaining chain, all inside the attempt
+        # budget. Every queued attempt still reserves quota via consume().
+        structured_errors = []
+        self._local.structured_errors = structured_errors
+        repair_used = False
+        # Attempt cap spans retry passes too, not just one pass.
+        structured_attempts = getattr(self._local, "structured_attempts", 0)
+        entries = [{"provider": p, "mid": m, "work": work,
+                    "primary": i < primary} for i, (p, m) in enumerate(candidates)]
+        while entries:
+            entry = entries.pop(0)
+            provider, mid = entry["provider"], entry["mid"]
+            work = entry["work"]
+            is_primary = entry["primary"]
+            if provider in dropped and not entry.get("repair"):
                 continue
+            if strict_active and structured_attempts >= max_attempts:
+                break
+            self._local.structured_attempts = structured_attempts
             if task_id and self.store.task_attempts(task_id) >= max_attempts:
-                if retry_pass:
+                if retry_pass or structured_errors:
                     break
                 last = ("; last error: " + errors[-1]) if errors else ""
                 raise RequestError(429, f"task {task_id}: attempt budget exhausted "
@@ -1374,19 +1823,19 @@ class Router:
                 left_other_provider = True
             if self.store.get_state(f"hard_disabled:{provider}"):
                 errors.append(f"{provider}: hard-disabled until the owner re-enables it")
-                if index < primary:
+                if is_primary:
                     retryable_only = False
                     break
                 continue
             if self.store.unavailable(f"unavailable_model:{model_key(provider, mid)}"):
                 errors.append(f"{model_key(provider, mid)}: marked unavailable")
-                if index < primary:
+                if is_primary:
                     retryable_only = False
                     break
                 continue
             key, base = self.credentials(provider)
             if not key:
-                if index < primary:
+                if is_primary:
                     retryable_only = False
                     break
                 continue
@@ -1402,15 +1851,21 @@ class Router:
                 if slot is not None:
                     slot.release()
                 errors.append(f"{model_key(provider, mid)}: request too large")
-                if index < primary:
+                if is_primary:
                     retryable_only = False
                     break
                 continue
             payload, neurons = prepared
+            if strict_active:
+                structured_attempts += 1
+                self._local.structured_attempts = structured_attempts
             if not self.store.consume(provider, mid, neurons):
+                if strict_active:
+                    structured_attempts -= 1
+                    self._local.structured_attempts = structured_attempts
                 if slot is not None:
                     slot.release()
-                if index < primary and not self._cooling(provider, mid):
+                if is_primary and not self._cooling(provider, mid):
                     # The requested model is out of local quota or budget, not
                     # cooling from a 429/503: report that instead of drifting.
                     retryable_only = False
@@ -1453,6 +1908,21 @@ class Router:
                     else:
                         self._failure(provider, mid, latency, error, task_id=task_id, role=role)
 
+                def fail_invalid(verrors, provider=provider, mid=mid, started=started,
+                                 record_state=record_state, task_id=task_id, role=role):
+                    # Invalid structured output is a failed attempt (quota
+                    # already reserved, task budget charged) but never a
+                    # cooldown: the same model gets its one repair attempt
+                    # immediately, and other models are not punished.
+                    if record_state["done"]:
+                        return
+                    record_state["done"] = True
+                    self.store.record_structured(provider, mid, False)
+                    self.store.record(
+                        provider, mid, False, time.monotonic() - started,
+                        "invalid structured output: " + "; ".join(verrors[:3]),
+                        task_id=task_id, role=role)
+
                 if not streaming:
                     raw = resp.read(16 * 1024 * 1024 + 1)
                     if len(raw) > 16 * 1024 * 1024:
@@ -1464,7 +1934,32 @@ class Router:
                     if not isinstance(obj.get("choices"), list) or not obj["choices"]:
                         raise UpstreamError(502, message="upstream response has no choices")
                     self._check_routed_model(provider, mid, obj)
-                    obj = self._enforce_send_tools(obj)
+                    if strict_active:
+                        verrors, obj, refused = self._validate_structured(obj, work)
+                        if verrors:
+                            fail_invalid(verrors)
+                            structured_errors.extend(verrors)
+                            errors.append(
+                                f"{model_key(provider, mid)}: invalid structured output")
+                            retryable_only = False
+                            resp.close()
+                            if slot is not None:
+                                slot.release()
+                            if not refused and not repair_used:
+                                repair_used = True
+                                prev = previous_content(obj)
+                                if prev is None:
+                                    calls = obj["choices"][0]["message"].get("tool_calls")
+                                    prev = json.dumps(calls) if calls else None
+                                entries.insert(0, {
+                                    "provider": provider, "mid": mid,
+                                    "work": repair_work(work, verrors, prev),
+                                    "primary": is_primary, "repair": True})
+                            continue
+                        if not refused:
+                            self.store.record_structured(provider, mid, True)
+                    else:
+                        obj = self._enforce_send_tools(obj)
                     finish(True, None, usage=safe_usage(obj))
                     resp.close()
                     if slot is not None:
@@ -1473,6 +1968,70 @@ class Router:
 
                 if "text/event-stream" not in (header(resp, "Content-Type") or "").lower():
                     raise UpstreamError(502, message="upstream did not return an event stream")
+                if strict_active:
+                    # Strict streams are buffered in full and validated
+                    # (send-tool checks included) before anything is
+                    # emitted; non-strict streams below stay unbuffered.
+                    buffered, chunks, total = [], [], 0
+                    done = finished = False
+                    stream_usage = None
+                    for event in sse_events(resp):
+                        buffered.append(event)
+                        total += len(event)
+                        if total > 16 * 1024 * 1024:
+                            raise UpstreamError(502, message="upstream stream too large")
+                        d, f, has_data = inspect_event(event)
+                        finished = finished or f
+                        u = event_usage(event)
+                        if u is not None:
+                            stream_usage = u
+                        if has_data and not d:
+                            event_obj, _ = parse_sse_obj(event)
+                            if event_obj is not None:
+                                if not chunks:
+                                    self._check_routed_model(provider, mid, event_obj)
+                                chunks.append(event_obj)
+                        if d:
+                            done = True
+                            break
+                    if not done and not finished:
+                        raise UpstreamError(502, message="upstream stream ended prematurely")
+                    assembled = self._assembled_completion(chunks)
+                    verrors, normalised, refused = self._validate_structured(assembled, work)
+                    if verrors:
+                        fail_invalid(verrors)
+                        structured_errors.extend(verrors)
+                        errors.append(
+                            f"{model_key(provider, mid)}: invalid structured output")
+                        retryable_only = False
+                        resp.close()
+                        if slot is not None:
+                            slot.release()
+                        if not refused and not repair_used:
+                            repair_used = True
+                            prev = previous_content(assembled)
+                            if prev is None:
+                                calls = assembled["choices"][0]["message"].get("tool_calls")
+                                prev = json.dumps(calls) if calls else None
+                            entries.insert(0, {
+                                "provider": provider, "mid": mid,
+                                "work": repair_work(work, verrors, prev),
+                                "primary": is_primary, "repair": True})
+                        continue
+                    if not refused:
+                        self.store.record_structured(provider, mid, True)
+                    finish(True, None, usage=stream_usage)
+                    resp.close()
+                    if refused:
+                        out_events = refusal_events()
+                    elif normalised is not assembled and \
+                            previous_content(normalised) != previous_content(assembled):
+                        out_events = self._sse_events_for(normalised)
+                    else:
+                        out_events = buffered
+                        if not done:
+                            out_events = buffered + [b"data: [DONE]\n\n"]
+                    return model_key(provider, mid), BufferedStream(out_events, slot)
                 events = sse_events(resp)
                 prefix = []
                 done = finished = False
@@ -1525,7 +2084,7 @@ class Router:
                     # this model so the same route is not retried on every call.
                     self.store.cool(model_key(provider, mid), None, self.rand(), 0)
                     retryable_only = False
-                    if index < primary:
+                    if is_primary:
                         break
                     continue
                 if isinstance(e, UpstreamError) and is_context_length_error(
@@ -1539,7 +2098,7 @@ class Router:
                     errors.append(f"{model_key(provider, mid)}: context length exceeded")
                     self._failure(provider, mid, latency, e, task_id=task_id, role=role)
                     retryable_only = False
-                    if index < primary or (pinned_cohere and provider == "cohere"):
+                    if is_primary or (pinned_cohere and provider == "cohere"):
                         break
                     continue
                 if model_not_found(e):
@@ -1551,7 +2110,7 @@ class Router:
                     log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
                     errors.append(f"{model_key(provider, mid)}: model not found")
                     retryable_only = False
-                    if index < primary:
+                    if is_primary:
                         # The requested model does not exist upstream: that is a
                         # real answer from it, not a transient failure to route around.
                         break
@@ -1562,12 +2121,12 @@ class Router:
                     retryable_only = False
                 if pinned_cohere and provider == "cohere":
                     break
-                if index < primary and not transient:
+                if is_primary and not transient:
                     # An explicitly requested model answered with something other
                     # than 429/503: report that instead of quietly serving another model.
                     break
                 if (not streaming and provider not in dropped
-                        and any(p != provider for p, _ in candidates[index + 1:])
+                        and any(e["provider"] != provider for e in entries)
                         and self._provider_demoted(provider)):
                     # The provider just crossed into demoted territory (for example
                     # after repeated 429s): do not spend the rest of this request on
@@ -1685,11 +2244,15 @@ class Router:
 
     def stats(self):
         ranking = self.store.ranking(self.models())
+        structured = self.store.structured_summary()
         for r in ranking:
             configured = bool(self.credentials(r["provider"])[0])
             status = self.store.status(r["provider"], r["id"])
+            counts = structured["by_model"].get(r["model"]) or {}
             r.update(configured=configured, available=configured and status["available"],
-                     cooling_until=status["cooling_until"])
+                     cooling_until=status["cooling_until"],
+                     structured_valid=counts.get("valid", 0),
+                     structured_invalid=counts.get("invalid", 0))
         auto = self.store.get_state("autoscaler")
         return {
             "free_only": True,
@@ -1703,6 +2266,7 @@ class Router:
             "tasks": self.store.task_summary(),
             "rate_limits": self.store.rate_limit_summary(),
             "prefix": self.store.prefix_summary(),
+            "structured": structured,
             "cache": self.cache.snapshot(),
             "jarvis": jarvis_zc.snapshot(),
             "paid": self._paid_report(self.store.clock()),

@@ -385,6 +385,11 @@ def main(argv=None):
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
+    cache_cmd = sub.add_parser("cache", help="inspect or clear the persistent response cache")
+    cache_sub = cache_cmd.add_subparsers(dest="cache_command", required=True)
+    cache_stats = cache_sub.add_parser("stats", help="show persistent cache entries/bytes/limits")
+    cache_stats.add_argument("--json", action="store_true")
+    cache_sub.add_parser("clear", help="delete all persistent cache entries")
     sub.add_parser("check-config", help="validate configuration without calling providers")
     doc = sub.add_parser("doctor",
                          help="diagnose env, keys (present/absent), providers and GPU")
@@ -490,6 +495,37 @@ def main(argv=None):
     vcheck = vsub.add_parser("check", help="verify spec.md acceptance checks map to tests and "
                                             "the DAG waves have no file conflicts")
     vcheck.add_argument("dir", help="vibe run directory to check")
+    vbuild = vsub.add_parser("build", help="execute a vibe plan: parallel sandboxed task "
+                                            "waves into a dedicated local branch, with resume")
+    vbuild.add_argument("dir", help="vibe plan directory (spec.md + dag.json)")
+    vbuild.add_argument("--repo", required=True,
+                        help="clean git repository to build in (never modified in place)")
+    vbuild.add_argument("--branch", help="dedicated local integration branch "
+                                         "(default: vibe-build/<plan>-<hash>)")
+    vbuild.add_argument("--max-parallel", type=int, default=4,
+                        help="maximum tasks running at once within a wave (default 4)")
+    vbuild.add_argument("--retries", type=int, default=1,
+                        help="bounded retries per task after a failed test or merge "
+                             "conflict (default 1)")
+    vbuild.add_argument("--worker-cmd", default=None,
+                        help="run this command with the task prompt as last argument "
+                             "instead of the free opencode worker (still sandboxed)")
+    vbuild.add_argument("--model", action="append", default=None,
+                        help="opencode/<free-model> to use, repeatable")
+    vbuild.add_argument("--timeout", type=float, default=900.0,
+                        help="per worker run timeout in seconds")
+    vbuild.add_argument("--test-timeout", type=float, default=900.0,
+                        help="per declared-test timeout in seconds")
+    vbuild.add_argument("--work-root", default=None,
+                        help="where task/integration worktrees live "
+                             "(default: <plan-dir>/.vibe-build)")
+    vbuild.add_argument("--kill-switch-path", default=None,
+                        help="kill-switch file to honour in addition to the system "
+                             "and user-layout switches")
+    vbuild.add_argument("--json", action="store_true", help="print the build report as JSON")
+    vstatus = vsub.add_parser("status", help="show vibe build state for a plan directory")
+    vstatus.add_argument("dir", help="vibe plan directory")
+    vstatus.add_argument("--json", action="store_true", help="print status as JSON")
 
     batch = sub.add_parser("batch", help="resumable batch/document processing via the loopback router")
     bsub = batch.add_subparsers(dest="batch_command", required=True)
@@ -632,6 +668,25 @@ def main(argv=None):
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)
         cfg = load(args.config)
+        if args.command == "cache":
+            from .cache import ResponseCache
+            from .router import Router as _Router
+            cache_cfg = cfg.get("cache") or {}
+            directory = _Router._cache_directory({**cfg, "cache": {**cache_cfg, "persistent": True}})
+            cache = ResponseCache(ttl_seconds=cache_cfg.get("ttl_seconds", 300),
+                                  max_entries=cache_cfg.get("max_entries", 256),
+                                  max_bytes=cache_cfg.get("max_bytes", 8 * 1024 * 1024),
+                                  directory=directory)
+            if args.cache_command == "clear":
+                print(json.dumps({"cleared": cache.clear(), "directory": str(directory)}))
+            elif getattr(args, "json", False):
+                print(json.dumps(cache.snapshot(), indent=2))
+            else:
+                snap = cache.snapshot()
+                print(f"entries={snap['entries']} bytes={snap['bytes']} "
+                      f"ttl_seconds={snap['ttl_seconds']} max_entries={snap['max_entries']} "
+                      f"max_bytes={snap['max_bytes']} directory={snap['directory']}")
+            return 0
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
                 from .heartbeat import SPLIT_BRAIN_WARNING

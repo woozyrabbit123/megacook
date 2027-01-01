@@ -441,3 +441,133 @@ def test_read_memory_still_reads_proc_meminfo_when_present(tmp_path):
     p = tmp_path / "meminfo"
     p.write_text(MEMINFO)
     assert round(read_memory(str(p))["total_mb"], 1) == 15933.9
+
+
+# -- fail-closed probe figures (#267) ---------------------------------------
+
+BAD_FIGURES = [float("nan"), float("inf"), float("-inf"), True, False,
+               "16384", -1, -0.5, 16384.5, object()]
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "-1024", "1e999"])
+def test_parse_meminfo_rejects_bad_memtotal(raw):
+    with pytest.raises(ValueError, match="MemTotal"):
+        resources.parse_meminfo(f"MemTotal: {raw} kB\nMemAvailable: 1024 kB\n")
+
+
+@pytest.mark.parametrize("key", ["MemAvailable", "SwapTotal", "SwapFree"])
+@pytest.mark.parametrize("raw", ["nan", "inf", "-1", "1e999"])
+def test_parse_meminfo_rejects_bad_optional_figure(key, raw):
+    with pytest.raises(ValueError, match=key):
+        resources.parse_meminfo(f"MemTotal: 16384000 kB\n{key}: {raw} kB\n")
+
+
+def test_parse_meminfo_still_defaults_unparseable_optional_figure():
+    mem = resources.parse_meminfo("MemTotal: 1024 kB\nMemAvailable: garbage kB\n")
+    assert mem["available_mb"] == 0.0
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "-8192", "1e999", "999999999999"])
+def test_probe_nvidia_bad_vram_is_unknown_not_a_crash(raw):
+    run = fake_run({"nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits":
+                    f"NVIDIA Test, {raw}\n"})
+    gpus = resources.probe_nvidia(which=lambda name: "/usr/bin/nvidia-smi", run=run)
+    assert gpus[0]["vram_mb"] is None
+
+
+def test_probe_nvidia_finite_vram_unchanged_and_bad_gpu_falls_back_to_known():
+    query = "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits"
+    run = fake_run({query: "First, inf\nSecond, 8192\n"})
+    gpu = resources.probe_gpu("Linux", "x86_64", which=lambda name: "/usr/bin/nvidia-smi", run=run)
+    assert gpu["vram_mb"] == 8192 and gpu["count"] == 2
+
+
+@pytest.mark.parametrize("raw", ["-6", "0", "999999999999", "999999999999999999999999999"])
+def test_parse_cpuinfo_ignores_bad_core_count_but_keeps_model(raw):
+    cpu = resources.parse_cpuinfo(f"model name : Test CPU\ncpu cores : {raw}\n")
+    assert cpu == {"physical": None, "model": "Test CPU"}
+
+
+def test_parse_cpuinfo_bad_core_count_does_not_mask_a_good_one():
+    cpu = resources.parse_cpuinfo("cpu cores : -6\ncpu cores : 6\n")
+    assert cpu["physical"] == 6
+
+
+@pytest.mark.parametrize("bad", BAD_FIGURES)
+def test_plan_rejects_bad_ram(bad):
+    facts = facts_for(16384, 8)
+    facts["memory"]["effective_total_mb"] = bad
+    with pytest.raises(ValueError, match="effective_total_mb"):
+        resources.plan(facts)
+
+
+@pytest.mark.parametrize("bad", BAD_FIGURES)
+def test_plan_rejects_bad_total_ram(bad):
+    facts = facts_for(16384, 8)
+    facts["memory"]["total_mb"] = bad
+    with pytest.raises(ValueError, match="total_mb"):
+        resources.plan(facts)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "8", -8, 8.5])
+def test_plan_rejects_bad_logical(bad):
+    facts = facts_for(16384, 8)
+    facts["cpu"]["logical"] = bad
+    with pytest.raises(ValueError, match="logical"):
+        resources.plan(facts)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "8192", -8192, 8192.5])
+def test_local_model_plan_rejects_bad_vram(bad):
+    gpu = {"vendor": "nvidia", "name": None, "count": 1,
+           "vram_mb": bad, "vram_source": "dedicated"}
+    with pytest.raises(ValueError, match="vram_mb"):
+        resources.local_model_plan(gpu, 16384)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "16384", -16384, 16384.5])
+def test_local_model_plan_rejects_bad_ram(bad):
+    gpu = {"vendor": "apple", "name": "Apple M2", "count": 1,
+           "vram_mb": None, "vram_source": "unified"}
+    with pytest.raises(ValueError, match="ram_mb"):
+        resources.local_model_plan(gpu, bad)
+
+
+def test_plan_huge_finite_ram_and_logical_stay_capped():
+    pl = resources.plan(facts_for(10**30, 10**12))
+    assert pl["max_workers"] == resources.MAX_WORKERS_LIMIT
+    assert pl["reserve_mb"] == 4096
+
+
+def test_plan_integral_float_figures_still_work():
+    facts = facts_for(16384, 8)
+    facts["memory"]["effective_total_mb"] = 16384.0
+    facts["cpu"]["logical"] = 8.0
+    assert resources.plan(facts)["max_workers"] == 4
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "8", -8, 0, 8.5])
+def test_detect_rejects_bad_injected_logical(bad):
+    with pytest.raises(ValueError, match="logical"):
+        resources.detect(env={}, system="Linux", machine="x86_64", logical=bad,
+                         which=lambda n: None, run=fake_run({}), read=linux_read(),
+                         exists=lambda p: False, env_file="/nonexistent/megacook-env")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "32768", -32768])
+def test_detect_rejects_bad_injected_memory(bad):
+    with pytest.raises(ValueError, match="total_mb"):
+        resources.detect(env={}, system="Darwin", machine="arm64", logical=10,
+                         which=lambda n: None, run=fake_run({}), read=fake_read({}),
+                         exists=lambda p: False,
+                         darwin_memory={"total_mb": bad, "available_mb": 1.0,
+                                        "swap_total_mb": 0.0, "swap_free_mb": 0.0},
+                         env_file="/nonexistent/megacook-env")
+
+
+def test_detect_bad_meminfo_is_a_clean_value_error():
+    read = linux_read({"/proc/meminfo": "MemTotal: inf kB\n"})
+    with pytest.raises(ValueError, match="MemTotal"):
+        resources.detect(env={}, system="Linux", machine="x86_64", logical=8,
+                         which=lambda n: None, run=fake_run({}), read=read,
+                         exists=lambda p: False, env_file="/nonexistent/megacook-env")

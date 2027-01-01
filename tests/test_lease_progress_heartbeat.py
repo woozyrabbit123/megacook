@@ -289,3 +289,114 @@ def test_legacy_lease_without_progress_fields_still_renews(tmp_path, clock):
     clock.advance(90)
     beat = store.heartbeat(lease, output_bytes=10)
     assert beat["ok"] is True and beat["progress"]["output_bytes"] == 10
+
+
+def test_huge_int_seconds_is_bad_request_not_overflow(tmp_path, clock):
+    store = make_store(tmp_path, clock)
+    with pytest.raises(QueueError) as err:
+        store.enqueue("x", max_quiet=10 ** 400)
+    assert err.value.code == "bad_request" and err.value.http_status == 400
+    code, payload = handle_store_request(
+        store, "POST", "/queue/enqueue",
+        {"prompt": "x", "max_quiet": 10 ** 400})
+    assert code == 400 and payload["error"] == "bad_request"
+    with pytest.raises(ValueError):
+        QueueStore(tmp_path / "q2.json", clock=clock, max_lease_age=10 ** 400)
+    with pytest.raises(ValueError):
+        QueueStore(tmp_path / "q3.json", clock=clock, max_quiet=10 ** 400)
+
+    # Corrupt stored timestamps fail closed (lease expires for re-claim),
+    # never OverflowError and never immortality.
+    store.enqueue("corrupt until")
+    claim_one(store)
+    path = tmp_path / "queue.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["jobs"][0]["lease"]["lease_until_ts"] = 10 ** 400
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert store.status()["counts"]["pending"] == 1
+
+    store.enqueue("corrupt acquired")
+    lease = claim_one(store)["lease_id"]
+    state = json.loads(path.read_text(encoding="utf-8"))
+    for job in state["jobs"]:
+        if job.get("lease"):
+            job["lease"]["acquired_ts"] = 10 ** 400
+            job["lease"]["last_progress_ts"] = 10 ** 400
+    path.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+
+
+def test_worker_heartbeat_reports_no_fabricated_progress():
+    from megacook.remote_queue import RemoteQueueWorker
+
+    calls = []
+
+    class FakeClient:
+        def heartbeat(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return {"ok": True}
+
+    class FakeStop:
+        def __init__(self):
+            self.waits = 0
+
+        def wait(self, interval):
+            self.waits += 1
+            return self.waits > 1  # run one beat, then stop
+
+    worker = RemoteQueueWorker(FakeClient(), node="laptop", worker_id="w1",
+                               llm_url="http://127.0.0.1:9")
+    state = {}
+    worker._heartbeat_loop("l-1", 0.01, FakeStop(), state)
+    assert calls == [(("l-1",), {})]  # no progress kwarg at all
+    assert state.get("beats") == 1 and "lost" not in state
+
+
+def test_reap_at_max_lease_age_records_reason(tmp_path, clock):
+    store = make_store(tmp_path, clock, max_quiet=10000.0, max_lease_age=250.0)
+    job_id = store.enqueue("capped job")["job"]["id"]
+    lease = claim_one(store)["lease_id"]  # lease_seconds=100, deadline=+250
+    output = 0
+    for advance in (90, 90, 60):  # t=90, 180, 240; until capped at +250
+        clock.advance(advance)
+        output += 100
+        assert store.heartbeat(lease, output_bytes=output)["ok"] is True
+    clock.advance(11)  # t=251, past deadline; sweep via status()
+    assert store.status()["counts"]["pending"] == 1
+    history = store.job(job_id)["job"]["history"]
+    assert any(e["event"] == "lease_expired"
+               and e.get("reason") == "max_lease_age" for e in history)
+
+
+def test_long_expired_unrenewed_lease_reason_is_lease_expired(tmp_path, clock):
+    store = make_store(tmp_path, clock, max_quiet=10000.0, max_lease_age=250.0)
+    job_id = store.enqueue("abandoned job")["job"]["id"]
+    lease = claim_one(store)["lease_id"]  # until=+100, deadline=+250
+    clock.advance(251)  # died unrenewed at +100, long before the deadline
+    with pytest.raises(QueueError) as err:
+        store.finish(lease, outcome="done", answer="too late")
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" not in err.value.message
+    history = store.job(job_id)["job"]["history"]
+    assert any(e["event"] == "lease_expired"
+               and e.get("reason") == "lease_expired" for e in history)
+    assert not any(e.get("reason") == "max_lease_age" for e in history)
+
+
+def test_long_expired_unrenewed_lease_heartbeat_reason_is_lease_expired(
+        tmp_path, clock):
+    # Mirror of the finish case for the heartbeat path (_active_lease
+    # serves both).
+    store = make_store(tmp_path, clock, max_quiet=10000.0, max_lease_age=250.0)
+    job_id = store.enqueue("abandoned job")["job"]["id"]
+    lease = claim_one(store)["lease_id"]  # until=+100, deadline=+250
+    clock.advance(251)
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=999)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" not in err.value.message
+    history = store.job(job_id)["job"]["history"]
+    assert any(e["event"] == "lease_expired"
+               and e.get("reason") == "lease_expired" for e in history)

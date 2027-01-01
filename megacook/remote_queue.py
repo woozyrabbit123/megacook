@@ -153,13 +153,30 @@ def _seconds(value, field, *, allow_zero=False, maximum=None):
     """Validate a duration in seconds; returns float. Raises QueueError."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise QueueError("bad_request", "%s must be a number of seconds" % field)
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:  # huge JSON int, e.g. 10**400
+        raise QueueError("bad_request", "%s is out of range" % field) from None
     if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
         raise QueueError("bad_request", "%s must be %s seconds"
                          % (field, ">= 0" if allow_zero else "> 0"))
     if maximum is not None and value > maximum:
         raise QueueError("bad_request", "%s must be <= %g seconds" % (field, maximum))
     return value
+
+
+def _timestamp(value, default=0.0):
+    """Stored timestamp as float, or ``default`` if corrupt/non-finite.
+
+    Callers choose fail-closed defaults (0.0 = long past, so a corrupt
+    ``lease_until_ts``/``acquired_ts`` expires the lease for re-claim
+    instead of raising OverflowError or granting immortality).
+    """
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) else default
 
 
 def _progress(progress, state, output_bytes, step):
@@ -293,10 +310,7 @@ class QueueStore:
         live again; the stored ``last_seen_ts`` keeps expiry monotonic.
         """
         raw = float(self.clock())
-        try:
-            last_seen = float(state.get("last_seen_ts"))
-        except (TypeError, ValueError):
-            last_seen = raw
+        last_seen = _timestamp(state.get("last_seen_ts"), raw)
         now = max(raw, last_seen)
         state["last_seen_ts"] = now
         state["last_seen"] = utcnow(now)
@@ -305,10 +319,11 @@ class QueueStore:
     # -------------------------------------------------------------- helpers
     def _lease_deadline(self, lease):
         """Absolute time past which this lease may not live (max age cap)."""
-        try:
-            acquired = float(lease.get("acquired_ts"))
-        except (TypeError, ValueError):
-            return None
+        if lease.get("acquired_ts") is None:
+            return None  # legacy lease: lease_until_ts still bounds it
+        # Present but corrupt (incl. huge int): fail closed with a
+        # deadline in the past, never "no max-age deadline".
+        acquired = _timestamp(lease.get("acquired_ts"), float("-inf"))
         try:
             max_age = _seconds(lease.get("max_lease_age", self.max_lease_age),
                                "max_lease_age", maximum=MAX_MAX_LEASE_AGE)
@@ -349,11 +364,14 @@ class QueueStore:
                 continue
             lease = job.get("lease") or {}
             deadline = self._lease_deadline(lease)
-            if float(lease.get("lease_until_ts") or 0) > now \
-                    and (deadline is None or deadline > now):
+            until_ts = _timestamp(lease.get("lease_until_ts") or 0)
+            if until_ts > now and (deadline is None or deadline > now):
                 continue
+            # lease_until_ts is clamped <= deadline, so "ran to the
+            # deadline" is until_ts >= deadline (until_ts > now would
+            # be unreachable once deadline <= now).
             reason = ("max_lease_age" if deadline is not None and deadline <= now
-                      and float(lease.get("lease_until_ts") or 0) > now
+                      and until_ts >= deadline
                       else "lease_expired")
             self._expire_job(job, now, reason)
             reaped += 1
@@ -497,7 +515,11 @@ class QueueStore:
             deadline = now + self.max_lease_age
             until = min(now + self.lease_seconds, deadline)
             quiet = pending.get("max_quiet")
-            quiet = self.max_quiet if quiet is None else float(quiet)
+            try:
+                quiet = self.max_quiet if quiet is None else _seconds(
+                    quiet, "max_quiet", allow_zero=True, maximum=MAX_MAX_QUIET)
+            except QueueError:  # corrupt stored value: store default
+                quiet = self.max_quiet
             pending["state"] = "leased"
             pending["attempts"] = int(pending.get("attempts") or 0) + 1
             pending["lease"] = {
@@ -538,13 +560,19 @@ class QueueStore:
         if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
             raise QueueError("lease_lost", "lease is not active", 409)
         deadline = self._lease_deadline(lease)
-        if deadline is not None and deadline <= now:
+        until_ts = _timestamp(lease.get("lease_until_ts") or 0)
+        # Only blame max age if the lease ran to its deadline (or, with
+        # corrupt state breaking the clamp, is still nominally live
+        # past it -- fail closed); one that died unrenewed earlier
+        # is plain lease_expired.
+        if deadline is not None and deadline <= now \
+                and (until_ts >= deadline or until_ts > now):
             self._expire_job(job, now, "max_lease_age")
             raise QueueError(
                 "lease_lost",
                 "lease exceeded max_lease_age%s; it must be re-claimed" % action,
                 409)
-        if float(lease.get("lease_until_ts") or 0) <= now:
+        if until_ts <= now:
             self._expire(state, now)
             raise QueueError("lease_lost", "lease expired" + action, 409)
         return job, lease
@@ -573,19 +601,24 @@ class QueueStore:
                 ("state" in report and report["state"] != last["state"])
                 or report.get("output_bytes", 0) > last["output_bytes"]
                 or report.get("step", 0) > last["step"])
-            try:
-                last_progress_ts = float(lease.get("last_progress_ts"))
-            except (TypeError, ValueError):
-                # Lease written before progress tracking: its quiet window
-                # runs from acquisition (or from now if that is unknown).
-                try:
-                    last_progress_ts = float(lease.get("acquired_ts"))
-                except (TypeError, ValueError):
-                    last_progress_ts = now
+            if lease.get("last_progress_ts") is not None:
+                # Present but corrupt: fail closed (quiet long expired);
+                # a genuine progress report above still renews.
+                last_progress_ts = _timestamp(lease.get("last_progress_ts"))
+            elif lease.get("acquired_ts") is not None:
+                # Lease written before progress tracking: its quiet
+                # window runs from acquisition.
+                last_progress_ts = _timestamp(lease.get("acquired_ts"))
+            else:
+                last_progress_ts = now  # legacy lease, no timestamps
             quiet = lease.get("max_quiet")
             if quiet is None:
                 quiet = job.get("max_quiet")
-            quiet = self.max_quiet if quiet is None else float(quiet)
+            try:
+                quiet = self.max_quiet if quiet is None else _seconds(
+                    quiet, "max_quiet", allow_zero=True, maximum=MAX_MAX_QUIET)
+            except QueueError:  # corrupt stored value: store default
+                quiet = self.max_quiet
             if progressed:
                 if "state" in report:
                     last["state"] = report["state"]
@@ -1105,7 +1138,15 @@ class RemoteQueueWorker:
     def _heartbeat_loop(self, lease_id, interval, stop, state):
         while not stop.wait(interval):
             try:
-                self.client.heartbeat(lease_id, progress={"state": "running"})
+                # No progress report: this worker has no honest progress
+                # signal during its one blocking LLM call, and claiming
+                # state="running" would reset the quiet clock at the
+                # first renewal even for a hung job.  The max_quiet
+                # window runs from claim (default 300s > 180s
+                # llm_timeout; that relationship is a default, not
+                # enforced -- see PR #232 notes).  Jobs declaring
+                # max_quiet=0 need a progress-reporting worker.
+                self.client.heartbeat(lease_id)
                 state["beats"] = state.get("beats", 0) + 1
             except QueueClientError as exc:
                 state["lost"] = True

@@ -380,13 +380,14 @@ def test_opencode_worker_fails_closed_without_bwrap(tmp_path):
 def test_validate_workdir_refuses_a_masked_or_containing_path(tmp_path, monkeypatch):
     """A workdir that is, contains, or sits inside a masked path is refused."""
     from megacook.selfbuild import sandbox
+    home = str(tmp_path / "sandbox-home")
     # Shared scratch roots are masked too; only a dedicated subdirectory under
     # them may be a worktree, so host scratch itself is never re-exposed.
     for scratch in ("/tmp", "/var/tmp"):
         with pytest.raises(sandbox.SandboxError):
-            sandbox.validate_workdir(scratch, home="/home/someone")
+            sandbox.validate_workdir(scratch, home=home)
     scratch_wt = Path("/tmp") / "megacook-test-worktree-only"
-    assert sandbox.validate_workdir(scratch_wt, home="/home/someone") == scratch_wt
+    assert sandbox.validate_workdir(scratch_wt, home=home) == scratch_wt
     creds = tmp_path / "megacook-creds"
     creds.mkdir()
     monkeypatch.setattr(sandbox, "CREDENTIAL_MASKS", (str(creds),))

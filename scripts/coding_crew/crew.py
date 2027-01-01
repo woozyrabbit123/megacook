@@ -5,8 +5,8 @@ Each job runs one coding engine (openhands | opencode | goose) inside the
 bubblewrap sandbox from sandbox_run.py, in its own git worktree on its own
 branch, with only its model endpoint reachable.  After the engine stops:
 
-  * the job's `done_check` runs INSIDE a fresh sandbox (never on the host as
-    zenith — the worker had rw on the worktree, so the check command or the
+  * the job's `done_check` runs INSIDE a fresh sandbox (never as the host user
+    — the worker had rw on the worktree, so the check command or the
     tests it runs may be attacker-controlled);
   * the worktree's `.git` pointer is validated against the admin dir git
     created for it (a worker could repoint it at a fake gitdir with hooks or
@@ -188,7 +188,7 @@ def run_job(job: dict, args) -> dict:
                 "log": log_path, "sandbox_run": meta["run_dir"], "allowed": allow})
 
     # done check INSIDE a fresh sandbox: the worktree is worker-writable, so the
-    # check command and anything it runs must never execute as zenith on the host.
+    # check command and anything it runs must never execute as the host user.
     dc = job.get("done_check")
     if dc:
         dc_timeout = job.get("done_check_timeout", 300)

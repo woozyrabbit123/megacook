@@ -32,7 +32,7 @@ for Sentinel review** (never merged here).  Three engines are supported:
 
 Inside a run:
 - `--unshare-all`: user, pid, ipc, uts, cgroup and **network** namespaces.  Loopback only.
-- **Private HOME** (`/home/sandbox`, fresh per run).  The real `~/.ssh`, `~/.hermes`,
+- **Private HOME** (`/sandbox`, fresh per run). The real `~/.ssh`, `~/.hermes`,
   `~/.config`, browser profiles, Gmail tokens, zc keys do not exist in it.
 - **Only the job workdir** is bind-mounted read-write (same absolute path).  Runtime
   tooling is read-only: `/opt/node`, `/opt/opencode`, `/opt/bin/goose`, `/opt/venvs`,

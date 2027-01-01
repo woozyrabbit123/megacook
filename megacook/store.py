@@ -173,6 +173,12 @@ class Store:
                 recent_rate_limits REAL NOT NULL DEFAULT 0,
                 recent_latency_sum REAL NOT NULL DEFAULT 0,
                 rl_streak INTEGER NOT NULL DEFAULT 0)""")
+            # Strict structured-output outcomes per model (issue #244): how
+            # often a validated answer was valid vs invalid. Ordering input
+            # for auto requests that need tools/JSON, and /stats reporting.
+            db.execute("""CREATE TABLE IF NOT EXISTS structured_counts (
+                model TEXT PRIMARY KEY, valid INTEGER NOT NULL DEFAULT 0,
+                invalid INTEGER NOT NULL DEFAULT 0, last_at REAL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS nodes (
                 node_id TEXT PRIMARY KEY, name TEXT NOT NULL, token_digest TEXT NOT NULL,
                 addr TEXT, capabilities TEXT NOT NULL, registered_at REAL NOT NULL,
@@ -411,6 +417,39 @@ class Store:
                                    latency=latency, usage=usage)
             except Exception:  # noqa: BLE001 - ledger accounting must never fail a completion
                 log.warning("provider ledger not updated", exc_info=True)
+
+    def record_structured(self, provider, mid, valid):
+        """Count one strict-validated structured answer for a model."""
+        key = model_key(provider, mid)
+        column = "valid" if valid else "invalid"
+        with self.tx() as db:
+            db.execute(
+                f"""INSERT INTO structured_counts(model, {column}, last_at)
+                    VALUES(?, 1, ?)
+                    ON CONFLICT(model) DO UPDATE SET
+                        {column} = {column} + 1, last_at = excluded.last_at""",
+                (key, self.clock()))
+
+    def structured_summary(self):
+        """Per-model valid/invalid structured-output counts for /stats."""
+        with self.tx() as db:
+            rows = db.execute(
+                "SELECT model, valid, invalid, last_at FROM structured_counts "
+                "ORDER BY model").fetchall()
+        by_model = {}
+        for r in rows:
+            valid, invalid = int(r["valid"]), int(r["invalid"])
+            total = valid + invalid
+            by_model[r["model"]] = {
+                "valid": valid, "invalid": invalid, "total": total,
+                "valid_rate": round(valid / total, 4) if total else None,
+                "last_at": r["last_at"],
+            }
+        return {
+            "valid": sum(v["valid"] for v in by_model.values()),
+            "invalid": sum(v["invalid"] for v in by_model.values()),
+            "by_model": by_model,
+        }
 
     def record_rate_limit(self, provider, mid, retry_after=None):
         """Count a 429 for the metrics; the model cooldown itself is in `cooldowns`."""

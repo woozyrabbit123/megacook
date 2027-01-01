@@ -85,16 +85,17 @@ jobs:
           ln -s /usr/local/bin/python3 /usr/bin/python3
           python -m pip install --upgrade pip
           useradd -m tester
-          install -d -o tester -g tester /home/tester/src
-          cp -a /src/. /home/tester/src/
-          chown -R tester:tester /home/tester/src
+          TESTER_HOME="$(getent passwd tester | cut -d: -f6)"
+          install -d -o tester -g tester "$TESTER_HOME/src"
+          cp -a /src/. "$TESTER_HOME/src/"
+          chown -R tester:tester "$TESTER_HOME/src"
           su - tester -c '
             set -e
-            cd /home/tester/src
+            cd "$HOME/src"
             python -m pip install --user . pytest
             cd /tmp
             python -c "import megacook, megacook.cli; print(\"installed import ok:\", megacook.__file__)"
-            cd /home/tester/src
+            cd "$HOME/src"
             python -m pytest -q
           '
           CONTAINER

@@ -1,13 +1,13 @@
 === A: allow router only ===
-uid=0 gid=0 HOME=/home/sandbox
+uid=0 gid=0 HOME=/sandbox
 home entries: 
-absent /home/sandbox/.ssh
-absent /home/sandbox/.hermes
-absent /home/sandbox/.config/google-chrome
-absent /home/sandbox/.local/share/google-chrome
-absent /home/sandbox/.gnupg
-absent /home/sandbox/.aws
-absent /home/sandbox/.config/gh
+absent /sandbox/.ssh
+absent /sandbox/.hermes
+absent /sandbox/.config/google-chrome
+absent /sandbox/.local/share/google-chrome
+absent /sandbox/.gnupg
+absent /sandbox/.aws
+absent /sandbox/.config/gh
 host home entries: bigz-work 
 router_health=200
 opencode_ai=000
@@ -15,21 +15,21 @@ chrome_cdp=000
 example_com=000
 loopback_ssh=000
 loopback_arbiter=000
-workdir write: ok (/home/big-zenith/bigz-work/openhands-crew/testwd)
+workdir write: ok ($HOME/bigz-work/openhands-crew/testwd)
 outside write: landed in sandbox tmpfs (host sees nothing)
 node=v26.8.2 opencode=1.19.6 goose= 1.64.0
 selftest.sh: line 18: .: /usr/bin/true: cannot execute binary file
 tool mounts under /opt: bin netrelay.py node opencode toolbin venvs 
 === B: allow router + opencode.ai ===
-uid=0 gid=0 HOME=/home/sandbox
+uid=0 gid=0 HOME=/sandbox
 home entries: 
-absent /home/sandbox/.ssh
-absent /home/sandbox/.hermes
-absent /home/sandbox/.config/google-chrome
-absent /home/sandbox/.local/share/google-chrome
-absent /home/sandbox/.gnupg
-absent /home/sandbox/.aws
-absent /home/sandbox/.config/gh
+absent /sandbox/.ssh
+absent /sandbox/.hermes
+absent /sandbox/.config/google-chrome
+absent /sandbox/.local/share/google-chrome
+absent /sandbox/.gnupg
+absent /sandbox/.aws
+absent /sandbox/.config/gh
 host home entries: bigz-work 
 router_health=200
 opencode_ai=200
@@ -37,7 +37,7 @@ chrome_cdp=000
 example_com=000
 loopback_ssh=000
 loopback_arbiter=000
-workdir write: ok (/home/big-zenith/bigz-work/openhands-crew/testwd)
+workdir write: ok ($HOME/bigz-work/openhands-crew/testwd)
 outside write: landed in sandbox tmpfs (host sees nothing)
 node=v26.8.2 opencode=1.19.6 goose= 1.64.0
 selftest.sh: line 18: .: /usr/bin/true: cannot execute binary file

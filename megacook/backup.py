@@ -86,15 +86,90 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _temp_sibling(dest: Path) -> Path:
+    """Create a hidden 0600 temp file beside dest; caller publishes or unlinks."""
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    os.close(fd)
+    return Path(name)
+
+
+def _discard_temp(tmp: Path) -> None:
+    for candidate in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm"),
+                      Path(f"{tmp}-journal")):
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+
+
+def _publish_temp(tmp: Path, dest: Path) -> None:
+    """Atomically replace dest with the staged temp, durably.
+
+    os.replace swaps the directory entry, so a symlink dest is replaced
+    itself rather than followed onto its target.
+    """
+    _chmod_file(tmp)
+    _fsync_file(tmp)
+    os.replace(tmp, dest)
+    _fsync_dir(dest.parent)
+
+
+def _stage_copy(src: Path, dest: Path) -> Path:
+    """Copy src to a temp sibling of dest; dest is untouched until publish."""
+    tmp = _temp_sibling(dest)
+    try:
+        shutil.copy2(src, tmp, follow_symlinks=False)
+        _chmod_file(tmp)
+        _fsync_file(tmp)
+    except BaseException:
+        _discard_temp(tmp)
+        raise
+    return tmp
+
+
+def _copy_file_atomic(src: Path, dest: Path) -> None:
+    tmp = _stage_copy(src, dest)
+    try:
+        _publish_temp(tmp, dest)
+    except BaseException:
+        _discard_temp(tmp)
+        raise
+
+
+def _write_file_atomic(dest: Path, text: str) -> None:
+    tmp = _temp_sibling(dest)
+    try:
+        tmp.write_text(text)
+        _publish_temp(tmp, dest)
+    except BaseException:
+        _discard_temp(tmp)
+        raise
+
+
 def _write_manifest(snap: Path) -> None:
     lines = []
     for name in ("megacook.sqlite3", "config.toml"):
         path = snap / name
         if _regular_file(path):
             lines.append(f"{_digest(path)}  {name}")
-    manifest = snap / "SHA256SUMS"
-    manifest.write_text("\n".join(lines) + "\n")
-    _chmod_file(manifest)
+    _write_file_atomic(snap / "SHA256SUMS", "\n".join(lines) + "\n")
 
 
 def _check_manifest(snap: Path) -> None:
@@ -115,7 +190,9 @@ def _check_manifest(snap: Path) -> None:
 
 
 def _is_good_snapshot(path: Path) -> bool:
-    if path.is_symlink() or not path.is_dir():
+    # Hidden entries are in-progress partials (or crash leftovers of one),
+    # never published snapshots, however complete they look.
+    if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
         return False
     db = path / "megacook.sqlite3"
     cfg = path / "config.toml"
@@ -168,26 +245,44 @@ def _chmod_file(path: Path) -> None:
     os.chmod(path, 0o600)
 
 
-def sqlite_backup(src: Path, dest: Path) -> None:
+def _stage_sqlite_backup(src: Path, dest: Path) -> Path:
+    """Back src up to a temp sibling of dest; dest is untouched until publish."""
     if src.is_symlink() or not src.is_file():
         raise BackupError(f"refusing to back up non-regular database {src}")
-    # Backing a database up onto itself unlinks the source first and then
-    # hangs/corrupts in sqlite: refuse same-file (incl. hardlink) destinations.
+    # Backing a database up onto itself corrupts/hangs in sqlite: refuse
+    # same-file (incl. hardlink) destinations before touching anything.
     if Path(dest).resolve() == Path(src).resolve() or (
             Path(dest).exists() and os.path.samefile(src, dest)):
         raise BackupError(f"refusing to back up {src} onto itself")
-    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if dest.exists():
-        dest.unlink()
-    source = sqlite3.connect(src, timeout=30)
-    target = sqlite3.connect(dest, timeout=30)
+    tmp = _temp_sibling(dest)
     try:
-        source.backup(target)
-        target.commit()
-    finally:
-        target.close()
-        source.close()
-    _chmod_file(dest)
+        source = sqlite3.connect(src, timeout=30)
+        try:
+            target = sqlite3.connect(tmp, timeout=30)
+            try:
+                source.backup(target)
+                target.commit()
+            finally:
+                target.close()
+        finally:
+            source.close()
+        _chmod_file(tmp)
+        _fsync_file(tmp)
+    except BaseException:
+        _discard_temp(tmp)
+        raise
+    return tmp
+
+
+def sqlite_backup(src: Path, dest: Path) -> None:
+    # Write beside dest and os.replace into place: a failed copy leaves any
+    # previous destination byte-identical instead of unlinking it first.
+    tmp = _stage_sqlite_backup(src, dest)
+    try:
+        _publish_temp(tmp, dest)
+    except BaseException:
+        _discard_temp(tmp)
+        raise
 
 
 def _stamp(clock) -> str:
@@ -229,47 +324,69 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(root, 0o700)
     stamp = _stamp(clock)
-    snap = None
-    plain = root / stamp
-    suffixes = _same_stamp_suffixes(root, stamp)
-    if not plain.exists() and not suffixes:
-        try:
-            plain.mkdir(mode=0o700)
-            snap = plain
-        except FileExistsError:
-            pass
-    if snap is None:
-        seed = int(clock() * 1000) % 1000
-        suffix = max([seed] + [s + 1 for s in suffixes])
-        while True:
-            snap = root / f"{stamp}-{suffix:03d}"
-            try:
-                snap.mkdir(mode=0o700)
-                break
-            except FileExistsError:
-                suffix += 1
-    os.chmod(snap, 0o700)
-    sqlite_backup(live, snap / "megacook.sqlite3")
-    marker = state / MARKER
-    if marker.exists() and not marker.is_symlink():
-        shutil.copy2(marker, snap / MARKER, follow_symlinks=False)
-        _chmod_file(snap / MARKER)
-    src_cfg = Path(config_file) if config_file else config_path()
-    dest_cfg = snap / "config.toml"
-    if src_cfg.is_symlink():
-        # Never follow a config symlink onto the env file or any other secret.
-        dest_cfg.write_text("# backup refused to follow a config symlink\n")
-        _chmod_file(dest_cfg)
-    elif not src_cfg.is_file():
-        raise BackupError(f"configuration file {src_cfg} is missing")
-    else:
-        shutil.copy2(src_cfg, dest_cfg, follow_symlinks=False)
-        _chmod_file(dest_cfg)
-    _write_manifest(snap)
+    # Build in a hidden partial sibling and publish with a single rename.
+    # list_backups/prune/verify ignore hidden entries, so a failed or
+    # interrupted backup is never mistaken for a (legacy manifest-less)
+    # snapshot and can never cause prune to delete an older good one.
+    partial = Path(tempfile.mkdtemp(prefix=f".partial-{stamp}-", dir=root))
+    try:
+        os.chmod(partial, 0o700)
+        sqlite_backup(live, partial / "megacook.sqlite3")
+        marker = state / MARKER
+        if marker.exists() and not marker.is_symlink():
+            _copy_file_atomic(marker, partial / MARKER)
+        src_cfg = Path(config_file) if config_file else config_path()
+        dest_cfg = partial / "config.toml"
+        if src_cfg.is_symlink():
+            # Never follow a config symlink onto the env file or any secret.
+            _write_file_atomic(
+                dest_cfg, "# backup refused to follow a config symlink\n")
+        elif not src_cfg.is_file():
+            raise BackupError(f"configuration file {src_cfg} is missing")
+        else:
+            _copy_file_atomic(src_cfg, dest_cfg)
+        _write_manifest(partial)
+        _fsync_dir(partial)
+        snap = _publish_snapshot(partial, root, stamp, clock)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
     prune(cfg, protect=snap)
     if not snap.is_dir():
         raise BackupError(f"backup snapshot {snap} disappeared during prune")
     return snap
+
+
+def _publish_snapshot(partial: Path, root: Path, stamp: str, clock) -> Path:
+    """Rename a finished partial to its final stamp name.
+
+    Name allocation matches the historical scheme (plain stamp first, then
+    -NNN suffixes). Renaming a directory onto a non-empty directory fails,
+    so a concurrent backup that claimed the candidate first is detected and
+    the next suffix tried; any other rename failure propagates with the
+    partial still in place for the caller's cleanup.
+    """
+    plain = root / stamp
+    suffixes = _same_stamp_suffixes(root, stamp)
+    if not plain.exists() and not suffixes:
+        candidates = [plain]
+        suffix = int(clock() * 1000) % 1000
+    else:
+        seed = int(clock() * 1000) % 1000
+        suffix = max([seed] + [s + 1 for s in suffixes])
+        candidates = []
+    while True:
+        snap = candidates.pop(0) if candidates else root / f"{stamp}-{suffix:03d}"
+        if not candidates:
+            suffix += 1
+        try:
+            os.rename(partial, snap)
+        except OSError:
+            if not snap.exists() and not snap.is_symlink():
+                raise
+            continue  # candidate was claimed concurrently; try next suffix
+        _fsync_dir(root)
+        return snap
 
 
 def _open_checked(path: Path) -> sqlite3.Connection:
@@ -321,20 +438,36 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
     live = state / "megacook.sqlite3"
-    sqlite_backup(src_db, live)
     marker_src = snap / MARKER
     marker = state / MARKER
-    if marker_src.exists() and not marker_src.is_symlink():
-        shutil.copy2(marker_src, marker, follow_symlinks=False)
-    else:
-        fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
-        os.close(fd)
-    _chmod_file(marker)
-    if config_dest is not None:
-        dest = Path(config_dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_cfg, dest, follow_symlinks=False)
-        _chmod_file(dest)
+    dest = Path(config_dest) if config_dest is not None else None
+    if dest is not None and _resolve(dest) in (_resolve(live), _resolve(marker)):
+        raise BackupError(
+            "restore refused: config destination is the restore database/marker itself")
+    # Stage the marker/config copies to temp siblings first, then copy the
+    # database (itself temp-sibling + os.replace), and only then publish the
+    # staged files: a failure mid-DB-, marker- or config-copy leaves every
+    # pre-existing destination byte-identical.
+    staged: list[tuple[Path, Path]] = []
+    try:
+        if marker_src.exists() and not marker_src.is_symlink():
+            staged.append((_stage_copy(marker_src, marker), marker))
+        elif not marker.exists() or marker.is_symlink():
+            staged.append((_temp_sibling(marker), marker))
+        # else: snapshot has no marker and destination already has one;
+        # keep its existing content, as the old O_CREAT-without-trunc did.
+        if dest is not None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged.append((_stage_copy(src_cfg, dest), dest))
+        sqlite_backup(src_db, live)
+        for tmp, target in staged:
+            _publish_temp(tmp, target)
+        if marker.exists() and not marker.is_symlink():
+            _chmod_file(marker)
+    except BaseException:
+        for tmp, _target in staged:
+            _discard_temp(tmp)
+        raise
     return live
 
 

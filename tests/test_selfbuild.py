@@ -253,18 +253,19 @@ def _has_flag(argv, flag, value=None):
 def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     work = tmp_path / "wt"
     work.mkdir()
-    argv = bwrap_argv(["opencode", "run", "hi"], workdir=work, home="/home/someone")
+    home = str(tmp_path / "sandbox-home")
+    argv = bwrap_argv(["opencode", "run", "hi"], workdir=work, home=home)
     joined = " ".join(argv)
     assert argv[0] == "bwrap"
     assert ["--ro-bind", "/", "/"] == argv[1:4]
-    assert _has_flag(argv, "--tmpfs", "/home/someone")
+    assert _has_flag(argv, "--tmpfs", home)
     # Sibling homes are masked individually; a tmpfs over /home itself would
     # hide the real path of the run's own home on CI.
     assert not _has_flag(argv, "--tmpfs", "/home")
     home_root = Path("/home")
     if home_root.is_dir():
         for sibling in sorted(home_root.iterdir()):
-            if sibling.is_dir() and sibling != Path("/home/someone"):
+            if sibling.is_dir() and sibling != Path(home):
                 assert _has_flag(argv, "--tmpfs", str(sibling))
     assert _has_flag(argv, "--tmpfs", "/root")
     # /run carries the user + system D-Bus sockets and systemd control paths:
@@ -287,7 +288,7 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     assert bind_pos > _pos("--tmpfs", "/tmp")
     assert bind_pos > _pos("--tmpfs", "/var/tmp")
     for sibling in sorted(Path("/home").iterdir()) if Path("/home").is_dir() else []:
-        if sibling.is_dir() and sibling != Path("/home/someone"):
+        if sibling.is_dir() and sibling != Path(home):
             assert bind_pos > _pos("--tmpfs", str(sibling)), sibling
     assert _pos("--ro-bind", "/", "/") == 1
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv

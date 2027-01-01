@@ -263,8 +263,10 @@ def test_prune_drops_oldest_terminal_checkpoints_and_keeps_running(tmp_path):
     assert store.checkpoint_path("run").exists()
 
     assert store.prune(keep_terminal=2) == 0
-    # A negative keep count is clamped to zero: all terminal checkpoints go.
-    assert store.prune(keep_terminal=-3) == 2
+    # A negative keep count is rejected (#264), not silently clamped.
+    with pytest.raises(ValueError, match="keep_terminal"):
+        store.prune(keep_terminal=-3)
+    assert store.prune(keep_terminal=0) == 2
     assert not store.checkpoint_path("done2").exists()
     assert not store.checkpoint_path("done3").exists()
     assert store.checkpoint_path("run").exists()

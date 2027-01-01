@@ -4,6 +4,46 @@ import os
 import signal
 import subprocess
 
+# Grace for reaping a SIGKILLed command.  Bounded on purpose: communicate()
+# waits for pipe EOF, and a grandchild that escaped the process group
+# (setsid/daemon) while inheriting stdout/stderr would otherwise hold the
+# "timed out" call open until it exits -- forever for a daemon.
+_REAP_TIMEOUT_SECONDS = 5.0
+
+
+def kill_and_reap(proc, reap_timeout=None) -> None:
+    """SIGKILL proc's process group and reap it, in bounded time.
+
+    Tolerates the group already being gone (falls back to killing the
+    direct child).  If an escaped orphan still holds the pipes after the
+    grace period, close our ends and bounded-wait for the direct child so
+    it does not linger as a zombie; the orphan itself is out of reach.
+    """
+    if reap_timeout is None:
+        reap_timeout = _REAP_TIMEOUT_SECONDS
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=reap_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=reap_timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
 
 def secret_names(cfg) -> list[str]:
     names = set()
@@ -35,8 +75,7 @@ def run_command(command, timeout, env=None, extra=None, hide=None):
     try:
         proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        kill_and_reap(proc, _REAP_TIMEOUT_SECONDS)
         raise RuntimeError("hook timed out") from None
     if proc.returncode:
         raise RuntimeError(f"hook exited with status {proc.returncode}")

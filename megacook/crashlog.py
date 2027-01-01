@@ -1,20 +1,65 @@
+"""Bounded, private crash records.
+
+One JSON record per unit failure is appended to ``crash.log`` in the state
+directory, and the newest record is mirrored to ``crash-latest.json``.
+A unit in a crash loop is exactly when this matters, so growth is bounded
+by construction rather than by an external rotator:
+
+- ``crash.log`` never exceeds ``MAX_CRASH_LOG_BYTES`` (1 MiB). When an
+  append would cross the cap, the oldest complete records are dropped and
+  the newest records that fit are kept (tail-keep), via a 0600 temp file
+  atomically renamed over the log. The newest record is always present.
+- Each record is bounded: at most ``MAX_LOG_LINES`` log lines of at most
+  ``MAX_LINE_CHARS`` characters, and scalar fields of at most
+  ``MAX_FIELD_CHARS`` characters. Anything cut carries an explicit
+  ``...[truncated]`` marker; non-string values are coerced to strings
+  instead of crashing ``json.dumps`` in the failure path.
+- A malformed clock (NaN/inf/huge/non-numeric, or one that raises) falls
+  back to the wall clock, then to the epoch, so recording a crash never
+  masks the crash itself with a raw ``ValueError``/``OverflowError``.
+
+Privacy is unchanged: files are 0600 from creation, a symlinked
+``crash.log`` is refused (``O_NOFOLLOW``) rather than followed, and the
+append/rotate sequence is serialised with a private lock file so two
+concurrent recorders cannot interleave a rotation.
+"""
 from __future__ import annotations
 
+import fcntl
 import json
+import math
 import os
+import stat
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import state_dir
-from .private_fs import atomic_write_text
+from .private_fs import atomic_write_text, open_private_lock
+
+MAX_CRASH_LOG_BYTES = 1024 * 1024
+MAX_LOG_LINES = 30
+MAX_LINE_CHARS = 2000
+MAX_FIELD_CHARS = 512
+_TRUNCATED = "...[truncated]"
+# datetime.fromtimestamp range guard (9999-12-31T23:59:59Z).
+_MAX_TIMESTAMP = 253402300799
 
 
 def _journal_lines(unit: str, limit: int = 30) -> list[str]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("journal line limit must be a positive integer")
+    limit = min(limit, MAX_LOG_LINES)
+    if (not isinstance(unit, str) or not unit.strip()
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in unit)):
+        return []
     try:
         proc = subprocess.run(
-            ["journalctl", "--user", "-u", unit, "-n", str(limit), "--no-pager", "-o", "cat"],
+            # --unit=<value> form: a unit name can never be read as an option.
+            ["journalctl", "--user", f"--unit={unit}", "-n", str(limit),
+             "--no-pager", "-o", "cat"],
             capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -22,6 +67,124 @@ def _journal_lines(unit: str, limit: int = 30) -> list[str]:
     if proc.returncode:
         return []
     return [line for line in proc.stdout.splitlines() if line][-limit:]
+
+
+def _coerce_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _cap_text(value, max_chars: int) -> str:
+    text = _coerce_text(value)
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars - len(_TRUNCATED)] + _TRUNCATED
+
+
+def _bounded_log_lines(log_lines) -> list[str]:
+    if isinstance(log_lines, (str, bytes, bytearray)):
+        items = [log_lines]
+    else:
+        try:
+            items = list(log_lines)
+        except TypeError:
+            items = [log_lines]
+    omitted = len(items) - MAX_LOG_LINES
+    if omitted > 0:
+        marker = f"{_TRUNCATED} {omitted + 1} earlier log lines omitted"
+        items = [marker] + items[-(MAX_LOG_LINES - 1):]
+    return [_cap_text(item, MAX_LINE_CHARS) for item in items]
+
+
+def _stamp(clock) -> str:
+    for candidate in (clock, time.time):
+        try:
+            value = candidate()
+        except Exception:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(value) and 0 <= value <= _MAX_TIMESTAMP:
+            return datetime.fromtimestamp(value, timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+    return "1970-01-01T00:00:00Z"
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _append_record(path: Path, payload: bytes) -> None:
+    """Append payload, tail-keeping older records so the cap holds.
+
+    Caller holds the lock. A symlinked or non-regular log is refused via
+    O_NOFOLLOW + fstat before anything is written or replaced.
+    """
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("crash.log is not a private regular file")
+        os.fchmod(fd, 0o600)
+        size = info.st_size
+        prefix = b""
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            prefix = b"\n"  # keep every record on its own parseable line
+        if size + len(prefix) + len(payload) <= MAX_CRASH_LOG_BYTES:
+            os.write(fd, prefix + payload)
+            os.fsync(fd)
+            return
+        # Over the cap: keep the newest complete records that fit beside
+        # the new one. Read only the tail we might keep, never the whole
+        # (possibly huge, pre-existing) file.
+        keep_budget = MAX_CRASH_LOG_BYTES - len(payload)
+        tail = b""
+        if keep_budget > 0 and size:
+            start = max(0, size - keep_budget)
+            tail = os.pread(fd, size - start, start)
+            if start:
+                newline = tail.find(b"\n")
+                tail = tail[newline + 1:] if newline >= 0 else b""
+            if tail and not tail.endswith(b"\n"):
+                tail += b"\n"
+        content = tail + payload
+    finally:
+        os.close(fd)
+    # Atomic replace through a 0600 temp file in the same directory; the
+    # O_NOFOLLOW check above already refused a planted symlink, and the
+    # state directory is 0700, so the rename cannot be redirected by
+    # another user between the check and the replace.
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".crash.", suffix=".tmp",
+                                        dir=str(path.parent))
+    try:
+        os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "wb") as fh:
+            tmp_fd = -1
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def record_crash(cfg, unit, result=None, exit_code=None, exit_status=None,
@@ -35,34 +198,32 @@ def record_crash(cfg, unit, result=None, exit_code=None, exit_status=None,
     directory = state_dir(cfg)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
-    stamp = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = {
-        "timestamp": stamp,
-        "unit": unit,
-        "result": result,
-        "exit_code": exit_code,
-        "exit_status": exit_status,
-        "log_lines": list(log_lines),
+        "timestamp": _stamp(clock),
+        "unit": _cap_text(unit, MAX_FIELD_CHARS),
+        "result": _cap_text(result, MAX_FIELD_CHARS),
+        "exit_code": _cap_text(exit_code, MAX_FIELD_CHARS),
+        "exit_status": _cap_text(exit_status, MAX_FIELD_CHARS),
+        "log_lines": _bounded_log_lines(log_lines),
     }
+    payload = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
     path = directory / "crash.log"
-    # Journal lines can carry anything a unit printed, so the record must be
-    # private before any of it is written: create 0600, tighten a
-    # pre-existing file via fchmod before writing, and refuse to follow a
-    # symlink planted at crash.log (O_NOFOLLOW) instead of appending to --
-    # and chmodding -- its target.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    # Journal lines can carry anything a unit printed, so the record must
+    # be private before any of it is written: 0600 from creation, a
+    # pre-existing file tightened via fchmod before writing, and a symlink
+    # planted at crash.log refused (O_NOFOLLOW) instead of appended to --
+    # and chmodded -- through its target. The lock serialises recorders
+    # so a rotation cannot race another append.
+    lock = open_private_lock(directory / "crash.log.lock")
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        _append_record(path, payload)
+        # Atomic 0600 replace: a symlinked crash-latest.json is replaced
+        # rather than followed, and a crash mid-write cannot leave corrupt
+        # JSON behind.
+        atomic_write_text(directory / "crash-latest.json",
+                          json.dumps(record, indent=2, sort_keys=True) + "\n")
+        _fsync_dir(directory)
     finally:
-        if fd >= 0:
-            os.close(fd)
-    # Atomic 0600 replace: a symlinked crash-latest.json is replaced rather
-    # than followed, and a crash mid-write cannot leave corrupt JSON behind.
-    atomic_write_text(directory / "crash-latest.json",
-                      json.dumps(record, indent=2, sort_keys=True) + "\n")
+        lock.close()
     return path

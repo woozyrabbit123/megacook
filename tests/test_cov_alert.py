@@ -10,17 +10,28 @@ from megacook.alert import clear_alert, raise_alert, read_alerts
 
 
 def test_read_alerts_missing_corrupt_and_non_dict(cfg):
+    # Contract changed in #279: corrupt state used to read as {} ("no
+    # incidents"), which re-fired the external hook for an already-open
+    # incident. Present-but-untrustworthy state now raises AlertStateError;
+    # only a genuinely absent file reads as {}.
     assert read_alerts(cfg) == {}
 
     path = Path(cfg["server"]["state_dir"]) / "alerts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json")
-    assert read_alerts(cfg) == {}
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
 
     path.write_text('["not", "a", "dict"]')
-    assert read_alerts(cfg) == {}
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
 
+    # Records must carry the full schema raise_alert writes.
     path.write_text('{"k": {"open": true}}')
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
+
+    path.write_text('{"k": {"open": true, "at": 1.0, "message": "m"}}')
     assert read_alerts(cfg)["k"]["open"] is True
 
 

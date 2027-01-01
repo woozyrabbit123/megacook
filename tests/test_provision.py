@@ -117,13 +117,14 @@ def test_launcher_text_is_a_shebang_on_the_interpreter():
     assert "from megacook.cli import main" in text
 
 
-def test_launcher_text_bakes_env_defaults_with_setdefault():
+def test_launcher_text_bakes_env_defaults_with_setdefault(tmp_path):
+    config = tmp_path / ".config/megacook/config.toml"
     text = provision.launcher_text(
         "/x/venv/bin/python", ("-I",),
-        env_defaults={"MEGACOOK_CONFIG": "/home/u/.config/megacook/config.toml",
+        env_defaults={"MEGACOOK_CONFIG": str(config),
                       "MEGACOOK_DEV_CONFIG": "1"})
     assert text.splitlines()[0] == "#!/x/venv/bin/python -I"
-    assert "os.environ.setdefault('MEGACOOK_CONFIG', '/home/u/.config/megacook/config.toml')" in text
+    assert f"os.environ.setdefault('MEGACOOK_CONFIG', {str(config)!r})" in text
     assert "os.environ.setdefault('MEGACOOK_DEV_CONFIG', '1')" in text
     assert text.index("setdefault") < text.index("from megacook.cli import main")
 
@@ -140,10 +141,11 @@ def test_runner_text_bakes_env_defaults_after_sys_path():
     assert text.index("sys.path.insert") < text.index("setdefault") < text.index("from megacook.cli import main")
 
 
-def test_shell_launcher_text_quotes_both_paths():
-    text = provision.shell_launcher_text("/usr/bin/python3", "/home/u/.local/share/megacook/lib/run_megacook.py")
+def test_shell_launcher_text_quotes_both_paths(tmp_path):
+    runner = tmp_path / "home/.local/share/megacook/lib/run_megacook.py"
+    text = provision.shell_launcher_text("/usr/bin/python3", str(runner))
     assert text.splitlines()[0] == "#!/bin/sh"
-    assert 'exec "/usr/bin/python3" -I "/home/u/.local/share/megacook/lib/run_megacook.py" "$@"' in text
+    assert f'exec "/usr/bin/python3" -I "{runner}" "$@"' in text
 
 
 def test_copy_package_skips_bytecode(tmp_path):
@@ -181,7 +183,7 @@ def test_install_user_layout_end_to_end_without_starting_services(tmp_path):
     assert "Installed megacook." in text
 
     units = home / ".config/systemd/user"
-    assert len(list(units.glob("megacook-*.service"))) == 5
+    assert len(list(units.glob("megacook-*.service"))) == 6
     assert (units / "megacook-backup.timer").exists()
     assert (units / "megacook-router.service.d/override.conf").exists()
     assert "%h/.config/megacook/config.toml router" in (units / "megacook-router.service").read_text()
@@ -393,7 +395,7 @@ def test_fallback_runtime_when_venv_is_unavailable(tmp_path):
 
 # -- service managers (injected runner) ------------------------------------
 
-def test_systemd_layout_starts_router_and_autoscaler(tmp_path):
+def test_systemd_layout_starts_router_autoscaler_and_selfbuild(tmp_path):
     home = tmp_path / "home"
     fake_venv(home)
     site = home / ".local/share/megacook/venv/lib/python3.12/site-packages"
@@ -404,9 +406,15 @@ def test_systemd_layout_starts_router_and_autoscaler(tmp_path):
     assert installer.run_all() == 0
     cmds = rec.commands()
     assert "systemctl --user daemon-reload" in cmds
-    assert "systemctl --user enable megacook-router.service megacook-autoscaler.service megacook-backup.timer" in cmds
-    assert "systemctl --user restart megacook-router.service megacook-autoscaler.service" in cmds
+    assert ("systemctl --user enable megacook-router.service megacook-autoscaler.service "
+            "megacook-selfbuild.service megacook-backup.timer") in cmds
+    assert ("systemctl --user restart megacook-router.service megacook-autoscaler.service "
+            "megacook-selfbuild.service") in cmds
     assert "systemctl --user start megacook-backup.timer" in cmds
+    unit_dir = home / ".config/systemd/user"
+    assert (unit_dir / "megacook-selfbuild.service").is_file()
+    assert "Environment=MEGACOOK_DEV_CONFIG=1" in (
+        unit_dir / "megacook-selfbuild.service.d/override.conf").read_text()
     assert "loginctl enable-linger tester" in cmds
     # check-config ran through the installed launcher with the dev override
     launcher = str(home / ".local/share/megacook/venv/bin/megacook")
@@ -414,7 +422,7 @@ def test_systemd_layout_starts_router_and_autoscaler(tmp_path):
     assert checks and checks[0]["args"][-1] == "check-config"
     assert checks[0]["env"]["MEGACOOK_DEV_CONFIG"] == "1"
     assert checks[0]["cwd"] == home
-    assert any("enabled and started router + autoscaler" in line for line in lines)
+    assert any("enabled and started router, autoscaler, selfbuild" in line for line in lines)
 
 
 def test_systemd_linger_failure_only_warns(tmp_path):

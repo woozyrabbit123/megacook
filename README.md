@@ -183,6 +183,45 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
+## Batch and document processing (`megacook batch`)
+
+Process many records or a long document through the local router, with
+progress checkpointed after every record so a crash or free-quota exhaustion
+resumes instead of restarting:
+
+```bash
+# one call per JSONL record (each record needs a stable id);
+# the template uses {field} placeholders only -- no code evaluation
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl --dry-run
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl   # skips completed records
+megacook batch cancel --out results.jsonl   # stop after in-flight calls
+
+# chunk a text/Markdown file or directory, map each chunk, reduce hierarchically
+megacook batch document ./notes --task summarise --out summary.json
+megacook batch document report.md --task extract --out items.json
+megacook batch document report.md --task translate --language French --out fr.json
+```
+
+Output is one JSON record per input (`id`, `status`, `model`, `result`) in
+input order. Calls run with bounded concurrency (`--concurrency`, default 4)
+through the loopback router only, so the kill switch, £0 wall, privacy and
+approval checks still apply; if the kill switch turns on mid-run the batch
+pauses without losing completed records. Quota responses are waited out up
+to `--max-wait-seconds` (default 3600), and `--max-calls` (default 1000) caps
+total calls including retries. `--dry-run` reports record/chunk counts and
+estimated calls without contacting a model.
+
+Checkpoints live beside the output in `<out>.megacook-batch/` (mode 0700,
+files 0600; override with `--state-dir`) and a lock stops two processes
+running the same batch. Resume refuses an input, template or document that
+changed since the batch started; pass `--new-batch` to deliberately start
+over. Symlinks are not followed out of a document directory, inputs are never
+overwritten, and an existing output symlink is refused. Extracted items keep
+their source file and chunk references. See
+[docs/cli-reference.md](docs/cli-reference.md) for all options.
+
 ## Run megacook for £0
 
 No card, no paid key, no top-up. The shipped configuration enables only the built-in

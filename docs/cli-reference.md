@@ -291,3 +291,51 @@ request. Its subcommands are `run`, `serve`, `submit` and `status`. Run
 ```bash
 megacook selfbuild status
 ```
+
+## megacook batch
+
+`megacook batch` runs resumable record and document processing through the
+loopback router (literal `127.0.0.1`/`[::1]` only; `--router-url` overrides
+the config port). It needs no provider keys of its own: the router enforces
+the kill switch, the £0/free-model wall, privacy and approval checks on every
+call. Results are written locally only.
+
+```bash
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch document ./notes --task summarise|extract|translate --out result.json
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl
+megacook batch cancel --out results.jsonl
+```
+
+`run` reads JSONL records, each with a stable string/integer `id`; the prompt
+template supports `{field}` placeholders (and `{{`/`}}` for literal braces)
+with no attribute access, format specs or code evaluation, and a missing
+field fails the batch before any model call. `document` takes a plain-text or
+Markdown file or directory, splits at headings/paragraphs into
+`--chunk-chars` chunks (default 6000), maps each chunk, then hierarchically
+reduces groups of `--reduce-group` (default 4) to one result; extracted items
+keep `source_file`/`chunk`/`chunk_id` references, and `--language` sets the
+translate target (default English). Document output defaults to
+`<name>.megacook-batch.json` in the current directory.
+
+Shared options: `--concurrency N` (default 4), `--max-calls N` (default 1000,
+counting retries; reaching it pauses the batch), `--max-wait-seconds S`
+(default 3600; overall limit for waiting out quota `Retry-After`),
+`--model` (default `auto`), `--state-dir`, and `--new-batch` (discard the
+checkpoint and start over — required after inputs change, since resume
+otherwise refuses changed input/template/document hashes). `run` and
+`document` accept `--dry-run`, which prints record/chunk counts and estimated
+calls (map + reduce) without contacting a model or writing state.
+
+Progress is persisted after every record in `<out>.megacook-batch/`
+(directory 0700, files 0600), output records are written in deterministic
+input order with `id`/`status`/`model`/`result`, and a lock file prevents two
+processes running the same batch. A kill switch turning on mid-run, quota
+exhaustion past the wait limit, the call cap, or `cancel` all pause/cancel
+without losing completed records; `resume` (identified by `--out` or
+`--state-dir`) skips completed records. Exit code is 0 only when the batch
+completes. Symlinks are never followed out of a document input directory,
+input files are never overwritten, output must not be inside the document
+input directory, and writing through an existing output symlink is refused.
+Prompts and upstream error bodies never appear in error messages.

@@ -254,6 +254,75 @@ def _opencode(cfg, args):
     return 2
 
 
+def _batch_command(args):
+    """megacook batch ... - resumable record/document processing via the router.
+
+    Needs no provider keys of its own: every call goes to the loopback router,
+    which enforces the kill switch, £0 wall, privacy and approval checks.  The
+    config is read best-effort for the router port and kill-switch path; a
+    missing config falls back to the default port and the system kill switch.
+    """
+    from . import batch as batch_mod
+    from .privacy import kill_switch_on
+
+    cfg = _node_config(args) or {}
+    port = ((cfg.get("server") or {}).get("port")) or 8787
+    router_url = getattr(args, "router_url", None) or f"http://127.0.0.1:{port}"
+
+    def client():
+        return batch_mod.RouterBatchClient(router_url, model=getattr(args, "model", None) or "auto")
+
+    def state_dir():
+        if getattr(args, "state_dir", None):
+            return Path(args.state_dir)
+        if getattr(args, "out", None):
+            return batch_mod.default_state_dir(args.out)
+        raise batch_mod.BatchError("pass --out <output> or --state-dir <dir> to identify the batch")
+
+    common = {}
+    if getattr(args, "batch_command", None) in ("run", "resume", "document"):
+        if args.concurrency < 1 or (args.max_calls is not None and args.max_calls < 1) \
+                or args.max_wait_seconds < 0:
+            raise batch_mod.BatchError("--concurrency and --max-calls must be >= 1 and "
+                                       "--max-wait-seconds must be >= 0")
+        common = {"concurrency": args.concurrency, "max_calls": args.max_calls,
+                  "max_wait_seconds": args.max_wait_seconds,
+                  "new_batch": bool(getattr(args, "new_batch", False)),
+                  "kill_switch_check": lambda: kill_switch_on(cfg)}
+    cmd = args.batch_command
+    if cmd == "run":
+        if args.dry_run:
+            print(json.dumps(batch_mod.dry_run_records(args.input, args.prompt_file,
+                                                       max_calls=args.max_calls), indent=2))
+            return 0
+        summary = batch_mod.run_records(args.input, args.prompt_file, args.out, client(),
+                                        state_dir=args.state_dir, **common)
+    elif cmd == "document":
+        out = args.out or f"{Path(args.source).stem or 'document'}.megacook-batch.json"
+        if args.dry_run:
+            print(json.dumps(batch_mod.dry_run_document(
+                args.source, args.task, chunk_chars=args.chunk_chars,
+                reduce_group=args.reduce_group, max_calls=args.max_calls), indent=2))
+            return 0
+        summary = batch_mod.run_document(args.source, args.task, out, client(),
+                                         state_dir=args.state_dir,
+                                         target_language=args.language,
+                                         chunk_chars=args.chunk_chars,
+                                         reduce_group=args.reduce_group, **common)
+    elif cmd == "resume":
+        summary = batch_mod.resume_batch(state_dir(), client(), **common)
+    elif cmd == "status":
+        print(json.dumps(batch_mod.batch_status(state_dir()), indent=2))
+        return 0
+    elif cmd == "cancel":
+        print(json.dumps(batch_mod.cancel_batch(state_dir()), indent=2))
+        return 0
+    else:
+        return 2
+    print(json.dumps(summary, indent=2))
+    return 0 if summary.get("status") == "complete" else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
@@ -366,6 +435,46 @@ def main(argv=None):
     vcheck = vsub.add_parser("check", help="verify spec.md acceptance checks map to tests and "
                                             "the DAG waves have no file conflicts")
     vcheck.add_argument("dir", help="vibe run directory to check")
+
+    batch = sub.add_parser("batch", help="resumable batch/document processing via the loopback router")
+    bsub = batch.add_subparsers(dest="batch_command", required=True)
+
+    def _batch_common(parser_, *, out_required=False, max_calls_default=1000):
+        parser_.add_argument("--out", required=out_required, help="output file")
+        parser_.add_argument("--state-dir", help="checkpoint directory (default: <out>.megacook-batch)")
+        parser_.add_argument("--router-url", help="loopback router URL (default: config port on 127.0.0.1)")
+        parser_.add_argument("--model", default="auto", help="model to request (default: auto, free models only)")
+        parser_.add_argument("--concurrency", type=int, default=4, help="bounded parallel calls (default: 4)")
+        parser_.add_argument("--max-calls", type=int, default=max_calls_default,
+                             help="maximum model calls for this batch, including retries (default: 1000)")
+        parser_.add_argument("--max-wait-seconds", type=float, default=3600.0,
+                             help="overall limit for waiting out quota Retry-After (default: 3600)")
+        parser_.add_argument("--new-batch", action="store_true",
+                             help="discard any checkpoint and start a new batch (required after inputs change)")
+
+    brun = bsub.add_parser("run", help="process a JSONL file, one model call per record")
+    brun.add_argument("input", help="input .jsonl; each record needs a stable id")
+    brun.add_argument("--prompt-file", required=True,
+                      help="template file with {field} placeholders (no code evaluation)")
+    brun.add_argument("--dry-run", action="store_true",
+                      help="report record count and estimated calls without contacting a model")
+    _batch_common(brun, out_required=True)
+    bdoc = bsub.add_parser("document", help="summarise/extract/translate text or Markdown, chunked map/reduce")
+    bdoc.add_argument("source", help="plain-text/Markdown file or directory")
+    bdoc.add_argument("--task", required=True, choices=["summarise", "extract", "translate"])
+    bdoc.add_argument("--language", help="target language for --task translate (default: English)")
+    bdoc.add_argument("--chunk-chars", type=int, default=6000, help="maximum chunk size (default: 6000)")
+    bdoc.add_argument("--reduce-group", type=int, default=4, help="chunks combined per reduce call (default: 4)")
+    bdoc.add_argument("--dry-run", action="store_true",
+                      help="report chunk count and estimated calls without contacting a model")
+    _batch_common(bdoc)
+    bresume = bsub.add_parser("resume", help="resume a paused/crashed batch, skipping completed records")
+    _batch_common(bresume, max_calls_default=None)
+    for name, help_text in (("status", "show batch progress from its checkpoint"),
+                            ("cancel", "ask a running batch to stop after in-flight calls")):
+        bcmd = bsub.add_parser(name, help=help_text)
+        bcmd.add_argument("--out", help="output file identifying the batch")
+        bcmd.add_argument("--state-dir", help="checkpoint directory")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -427,6 +536,13 @@ def main(argv=None):
                 return consult_main(args.consult_args)
             except SystemExit as e:  # argparse --help / usage errors
                 return e.code if isinstance(e.code, int) else 2
+        if args.command == "batch":
+            from .batch import BatchError
+            try:
+                return _batch_command(args)
+            except BatchError as e:
+                print(f"megacook: {e}", file=sys.stderr)
+                return 2
         if args.command == "vibe":
             # `vibe check` is pure file inspection; `vibe plan` loads config itself.
             from .vibe.cli import vibe_command

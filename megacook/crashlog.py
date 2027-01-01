@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import state_dir
+from .private_fs import atomic_write_text
 
 
 def _journal_lines(unit: str, limit: int = 30) -> list[str]:
@@ -44,12 +45,24 @@ def record_crash(cfg, unit, result=None, exit_code=None, exit_status=None,
         "log_lines": list(log_lines),
     }
     path = directory / "crash.log"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(path, 0o600)
-    latest = directory / "crash-latest.json"
-    latest.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-    os.chmod(latest, 0o600)
+    # Journal lines can carry anything a unit printed, so the record must be
+    # private before any of it is written: create 0600, tighten a
+    # pre-existing file via fchmod before writing, and refuse to follow a
+    # symlink planted at crash.log (O_NOFOLLOW) instead of appending to --
+    # and chmodding -- its target.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    # Atomic 0600 replace: a symlinked crash-latest.json is replaced rather
+    # than followed, and a crash mid-write cannot leave corrupt JSON behind.
+    atomic_write_text(directory / "crash-latest.json",
+                      json.dumps(record, indent=2, sort_keys=True) + "\n")
     return path

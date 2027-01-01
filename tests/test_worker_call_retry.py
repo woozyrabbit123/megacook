@@ -96,9 +96,9 @@ def test_pinned_go_model_429_fails_over_to_the_next_go_model(cfg, upstream, cloc
                     env={"OPENCODE_GO_API_KEY": "test-opencode-go"}, rand=lambda: 0.5,
                     sleep=lambda s: None)
     upstream.responses["opencode-go"] = [{"status": 429, "headers": {"Retry-After": "30"}}]
-    selected, _ = router.complete(request("opencode-go/muse-ember-1.1"), headers=LABEL)
+    selected, _ = router.complete(request("opencode-go/deepseek-v4.1-flash"), headers=LABEL)
     assert selected == "opencode-go/hy4-flash"
-    assert [c["body"]["model"] for c in upstream.calls] == ["muse-ember-1.1", "hy4-flash"]
+    assert [c["body"]["model"] for c in upstream.calls] == ["deepseek-v4.1-flash", "hy4-flash"]
 
 
 def test_pinned_model_cooling_from_an_earlier_429_still_fails_over(

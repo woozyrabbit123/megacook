@@ -14,6 +14,7 @@ state file fails closed: the tool refuses rather than silently resetting the cou
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -75,6 +76,12 @@ class RateLimiter:
         self.usage_path = self.home / "limits-usage.json"
         self._lock_path = self.home / ".limits.lock"
 
+    def _finite_now(self, now):
+        value = self.clock() if now is None else float(now)
+        if not math.isfinite(value):
+            raise UsageError("rate limiter clock returned a non-finite time")
+        return value
+
     # -- configuration ---------------------------------------------------------------
     def limits_for(self, surface: str) -> dict[str, float]:
         surface = resolve_surface(surface)
@@ -89,10 +96,19 @@ class RateLimiter:
             for key in ("min_gap_seconds", "max_per_hour", "max_per_day"):
                 if key in override:
                     try:
-                        base[key] = float(override[key])
+                        value = float(override[key])
                     except (TypeError, ValueError):
                         raise UsageError(
                             f"limits.json: {surface}.{key} must be a number") from None
+                    # NaN comparisons are all False, so a NaN limit silently
+                    # disabled every check; inf/negative are never a sane
+                    # human-pace limit either.  Fail closed like a corrupt file.
+                    if isinstance(override[key], bool) or not math.isfinite(value) \
+                            or value < 0:
+                        raise UsageError(
+                            f"limits.json: {surface}.{key} must be a finite, "
+                            "non-negative number")
+                    base[key] = value
         return base
 
     def _overrides(self) -> dict:
@@ -128,7 +144,10 @@ class RateLimiter:
                 raise UsageError(f"{self.usage_path}: usage for {surface} is not a list")
             cleaned: list[float] = []
             for ts in stamps:
-                if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+                        or not math.isfinite(ts):
+                    # An inf stamp never ages out of the day window and its
+                    # min-gap wait is inf: the surface would refuse forever.
                     raise UsageError(f"{self.usage_path}: bad timestamp for {surface}")
                 cleaned.append(float(ts))
             out[str(surface)] = cleaned
@@ -174,7 +193,7 @@ class RateLimiter:
         Read-only: never records a send.  Use :meth:`reserve` for the atomic
         check-and-record needed before actually sending.
         """
-        now = self.clock() if now is None else float(now)
+        now = self._finite_now(now)
         surface = resolve_surface(surface)
         lim = self.limits_for(surface)
         stamps = self._window(surface, now)
@@ -210,7 +229,7 @@ class RateLimiter:
         still have delivered and a refund could allow a second send past the
         limit.
         """
-        now = self.clock() if now is None else float(now)
+        now = self._finite_now(now)
         resolved = [resolve_surface(s) for s in surfaces]
         if len(set(resolved)) != len(resolved):
             raise ValueError(f"duplicate surfaces in reserve_many: {resolved}")
@@ -249,7 +268,7 @@ class RateLimiter:
         Unconditional (no limit check).  Callers that are about to send must
         use :meth:`reserve` so the check and record cannot race.
         """
-        now = self.clock() if now is None else float(now)
+        now = self._finite_now(now)
         surface = resolve_surface(surface)
         with self._locked():
             usage = self._load_usage()
@@ -258,7 +277,7 @@ class RateLimiter:
         return now
 
     def usage(self, surface: str, now: float | None = None) -> dict[str, int]:
-        now = self.clock() if now is None else float(now)
+        now = self._finite_now(now)
         surface = resolve_surface(surface)
         stamps = self._window(surface, now)
         return {
@@ -268,7 +287,7 @@ class RateLimiter:
         }
 
     def describe(self, surface: str, now: float | None = None) -> dict:
-        now = self.clock() if now is None else float(now)
+        now = self._finite_now(now)
         allowed, reason, wait = self.check(surface, now)
         lim = self.limits_for(surface)
         return {

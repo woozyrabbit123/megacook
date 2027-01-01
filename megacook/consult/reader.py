@@ -347,8 +347,14 @@ def _wait_persistent(tab, marker: str, end_marker: str | None = None, *,
 
 
 def submit_prompt(tab, prompt: str, marker: str, end_marker: str | None = None, *,
-                  sleep=time.sleep, clock=time.monotonic) -> dict:
-    """Type the prompt, submit it (Enter, then trusted click, then JS click), verify marker."""
+                  sleep=time.sleep, clock=time.monotonic, sendguard_store=None) -> dict:
+    """Type the prompt, submit it (Enter, then trusted click, then JS click), verify marker.
+
+    With ``sendguard_store`` set, the send is reserved through sendguard just
+    before submitting, keyed by the consult marker (stable per consult+seat):
+    a retried submit of the same consult returns ``duplicate-suppressed``
+    instead of posting the prompt to the surface a second time.
+    """
     focused = tab.eval(FOCUS_JS) or ""
     if focused == "NO-COMPOSER":
         return {"status": "not-sent", "detail": "no-composer"}
@@ -357,6 +363,11 @@ def submit_prompt(tab, prompt: str, marker: str, end_marker: str | None = None, 
     filled = tab.eval(COMPOSER_LEN_JS)
     if not isinstance(filled, (int, float)) or filled <= 0:
         return {"status": "not-sent", "detail": "composer-empty-after-insert"}
+    if sendguard_store is not None:
+        from ..sendguard import reserve_external_send
+        if not reserve_external_send(sendguard_store, f"consult:{marker}"):
+            return {"status": "duplicate-suppressed", "detail": "sendguard-key-already-used",
+                    "delivered": False}
 
     method = "enter"
     tab.press_enter()
@@ -436,10 +447,11 @@ def read_answer(tab, marker: str, end_marker: str | None = None, *,
 
 def deliver_and_read(tab, prompt: str, marker: str, end_marker: str | None = None, *,
                      answer_timeout: float = ANSWER_TIMEOUT, poll: float = POLL,
-                     sleep=time.sleep, clock=time.monotonic) -> dict:
+                     sleep=time.sleep, clock=time.monotonic, sendguard_store=None) -> dict:
     """Submit ``prompt`` and read the answer; never raises for surface-level failures."""
     try:
-        submitted = submit_prompt(tab, prompt, marker, end_marker, sleep=sleep, clock=clock)
+        submitted = submit_prompt(tab, prompt, marker, end_marker, sleep=sleep, clock=clock,
+                                  sendguard_store=sendguard_store)
     except Exception as exc:  # noqa: BLE001
         return {"status": "not-sent", "detail": f"{type(exc).__name__}: {exc}",
                 "delivered": False}

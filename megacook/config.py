@@ -49,10 +49,7 @@ FREE_IDS = {
     "kilo": frozenset({"kilo-auto/free"}),
     # OpenCode Go Plus is a flat subscription (no per-token billing on this endpoint).
     # Only ids verified against the Go catalogue are allowed; a paid Zen-only id is refused.
-    "opencode-go": frozenset({
-        "muse-ember-1.1", "hy4-flash", "deepseek-v4.1-flash",
-        "beam-contributor", "iceman-contributor-free",
-    }),
+    "opencode-go": frozenset({"hy4-flash", "deepseek-v4.1-flash"}),
 }
 
 # Models verified to train on request data (OpenCode Go "contributor" models,
@@ -63,7 +60,7 @@ FREE_IDS = {
 # The router refuses any request to a training = true model unless it passes the
 # public, credential-free hard filter in privacy.training_data_ok.
 TRAINING_MODELS = {
-    "opencode-go": frozenset({"beam-contributor", "iceman-contributor-free"}),
+    "opencode-go": frozenset(),
     "kilo": frozenset({"kilo-auto/free"}),
     "openrouter": frozenset({"openrouter/free"}),
 }
@@ -138,6 +135,10 @@ OPTIONAL_DEFAULTS = {
         "max_retries": 3,
         "retry_backoff_seconds": 30,
         "dead_letter_file": "",
+    },
+    "nodes": {
+        "join_token": "",
+        "stale_after_seconds": 90,
     },
 }
 
@@ -631,6 +632,18 @@ def validate(cfg: dict) -> dict:
         alert = cfg["alert"]
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
+
+        nodes = cfg.setdefault("nodes", {})
+        if not isinstance(nodes, dict):
+            raise ConfigError("nodes must be a table")
+        nodes.setdefault("join_token", "")
+        nodes.setdefault("stale_after_seconds", 90)
+        if not isinstance(nodes.get("join_token"), str):
+            raise ConfigError("nodes.join_token must be a string")
+        if nodes["join_token"] and not nodes["join_token"].strip():
+            raise ConfigError("nodes.join_token must not be whitespace-only")
+        _num(nodes, "stale_after_seconds", 0, True)
+
 
         sec = cfg.setdefault("security", {})
         if not isinstance(sec, dict):

@@ -258,11 +258,38 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     assert argv[0] == "bwrap"
     assert ["--ro-bind", "/", "/"] == argv[1:4]
     assert _has_flag(argv, "--tmpfs", "/home/someone")
+    # Sibling homes are masked individually; a tmpfs over /home itself would
+    # hide the real path of the run's own home on CI.
+    assert not _has_flag(argv, "--tmpfs", "/home")
+    home_root = Path("/home")
+    if home_root.is_dir():
+        for sibling in sorted(home_root.iterdir()):
+            if sibling.is_dir() and sibling != Path("/home/someone"):
+                assert _has_flag(argv, "--tmpfs", str(sibling))
+    assert _has_flag(argv, "--tmpfs", "/root")
     # /run carries the user + system D-Bus sockets and systemd control paths:
     # a read-only / does not stop connect() to a unix socket, so it is masked.
     assert _has_flag(argv, "--tmpfs", "/run")
     assert _has_flag(argv, "--tmpfs", "/tmp")
+    assert _has_flag(argv, "--tmpfs", "/var/tmp")
+    if Path("/etc/megacook").exists():
+        assert _has_flag(argv, "--tmpfs", "/etc/megacook")
     assert _has_flag(argv, "--bind", str(work))
+    # Mount ordering: every mask above must come before the explicit worktree
+    # bind, because a later bwrap mount is what wins at the same path.
+    def _pos(*flag):
+        for i, part in enumerate(argv):
+            if [part, *argv[i + 1:i + len(flag)]] == list(flag):
+                return i
+        return -1
+
+    bind_pos = _pos("--bind", str(work))
+    assert bind_pos > _pos("--tmpfs", "/tmp")
+    assert bind_pos > _pos("--tmpfs", "/var/tmp")
+    for sibling in sorted(Path("/home").iterdir()) if Path("/home").is_dir() else []:
+        if sibling.is_dir() and sibling != Path("/home/someone"):
+            assert bind_pos > _pos("--tmpfs", str(sibling)), sibling
+    assert _pos("--ro-bind", "/", "/") == 1
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv
     assert "--unshare-net" not in argv  # the model API needs the network
     assert "--setenv" in argv and "HOME" in argv
@@ -443,7 +470,12 @@ def test_command_worker_runs_inside_sandbox(tmp_path):
         "print('done')\n",
         encoding="utf-8",
     )
-    w = CommandWorker([sys.executable, str(script)], sandbox=True, home=home, timeout=60)
+    # The worker binary must live outside the masked home (the sandbox masks
+    # sibling homes and only re-binds the binary, not its stdlib tree), so use
+    # the system python here rather than this suite's venv under $HOME.
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else shutil.which("python3")
+    assert py
+    w = CommandWorker([py, str(script)], sandbox=True, home=home, timeout=60)
     res = w.run_with_failover("p", workdir=work)
     assert res.ok, res.error
     assert res.sandboxed is True

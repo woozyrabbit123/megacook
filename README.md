@@ -5,7 +5,7 @@
 >
 > Every change is judged against four criteria:
 >
-> - **Any Linux rig** — one-command install; auto-detects CPU/RAM/GPU/VRAM
+> - **Any rig** — one-command install on Linux; auto-detects CPU/RAM/GPU/VRAM
 >   and available keys, sets worker counts and local-model use. Raspberry Pi to big server.
 > - **Any task** — research, docs, data jobs, sign-up-free automations and builds through
 >   the same pipeline: spec, DAG, parallel workers, verify, prove.
@@ -38,6 +38,27 @@ written to the plan.
 A small, **free-only** local LLM router and quota-aware worker autoscaler for Linux.
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
+
+## Worker node join (registry slice)
+
+Register this machine with a running router (one command). This is registry/heartbeat only; it does **not** dispatch jobs to remote nodes.
+
+```bash
+# on the router: set a join token in config
+# [nodes] join_token = "..."   (keep config read-only; restart/reload as usual)
+
+# on the worker machine (router binds 127.0.0.1 by default; use an SSH tunnel
+# for remote workers: ssh -L 8787:127.0.0.1:8787 <router-host>, then use the
+# forwarded loopback URL below; do not expose the router on the LAN)
+export MEGACOOK_NODE_JOIN_TOKEN="..."
+megacook node join http://127.0.0.1:8787 --name "$(hostname)" --once   # register + one heartbeat (test/script)
+megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # register + heartbeat loop
+
+# leave
+megacook node leave http://127.0.0.1:8787 <node_id> --node-token <node_token>
+```
+
+`GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused. The join token comes from `--token`, else `MEGACOOK_NODE_JOIN_TOKEN`, else `[nodes] join_token` in the local config. Re-joining after a restart registers a new `node_id`; the old entry stays listed (stale) until removed with `node leave`.
 
 ## Quickstart
 
@@ -177,14 +198,22 @@ makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever
 
 `megacook doctor` reports the verdict for this machine:
 
-- `£0 mode: READY` - a routable free provider key is configured (no paid key involved).
-- `£0 mode: WARN` - no free key yet (a detected GPU can size a local model tier, but
-  no local model lane is wired into the router yet); megacook starts, but requests are
-  refused until a free key is configured.
-- `£0 mode: FAIL` - a paid or non-allowlisted provider is enabled (refused by design).
+- `£0 mode: READY` - proven, not assumed: a routable free provider key is configured,
+  every configured model on an enabled provider is on the free allowlist, no paid or
+  unaccounted API key names are present in the worker environment (names only, values
+  are never printed), every inference route goes through the gateway's pinned verified
+  endpoints, and the paid-spend field is populated (0 in £0 mode).
+- `£0 mode: WARN` - the proof passes but no free key is configured yet (a detected GPU
+  can size a local model tier, but no local model lane is wired into the router yet);
+  megacook starts, but requests are refused until a free key is configured.
+- `£0 mode: NOT READY` - a proof check failed, with the reason: a paid or
+  non-allowlisted provider/model is enabled, a paid API key name is present in the
+  worker environment, or an inference route bypasses the gateway (refused by design).
 
 It also checks that the default template loads with zero provider keys required and no
-paid provider enabled.
+paid provider enabled. The status/stats paid-spend field (`paid.spent_today_usd`,
+`paid.spent_lifetime_usd`) is always populated, as an explicit 0 when no paid spend
+is tracked.
 
 Free providers and their key variable names (names only, never values):
 
@@ -216,17 +245,19 @@ cd megacook-0.2.0
 bash install.sh
 ```
 
-`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`) and which provider keys are already set, prints the plan,
+`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`)
+and which provider keys are already set, prints the plan,
 and writes it into `[autoscaler]`: one worker per two logical CPUs, RAM after a reserve,
 hard cap 32 (`max_workers`, `worker_mb`, `reserve_mb`), plus a local-model tier
 (none / ~3B / ~8B / ~32B) reported from VRAM. It writes `~/.config/megacook/config.toml`
 (mode 0444, no sudo) and an empty `~/.config/megacook/env` (mode 0600) for your free-tier
 keys, installs the runtime under `~/.local/share/megacook`, and then:
 
-- **systemd user session**: installs, enables and starts the user units `megacook-router`,
-  `megacook-autoscaler` and the backup timer (`megacook-heartbeat` is installed but left disabled).
-- **No service manager** (containers): installs everything and prints the two commands that
-  start the router and autoscaler by hand.
+- **Linux with a systemd user session**: installs, enables and starts the user units
+  `megacook-router`, `megacook-autoscaler` and the backup timer
+  (`megacook-heartbeat` is installed but left disabled).
+- **No service manager** (containers): installs everything and prints the two commands
+  that start the router and autoscaler by hand.
 
 `bash install.sh --dry-run` prints detection and plan and writes nothing; `--no-start`
 writes units but starts nothing; `--force-config` rewrites an existing config. Add your
@@ -234,7 +265,7 @@ keys to `~/.config/megacook/env`, restart the services, then
 `~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config` with
 `MEGACOOK_DEV_CONFIG=1` set (the user layout's services set it too). See
 [INSTALL.md](INSTALL.md) for the root-owned `/etc/megacook/config.toml` layout
-(`bash install.sh --system`), and the detection table.
+(`bash install.sh --system`), the detection table, and manual-start notes.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.
@@ -246,10 +277,14 @@ calls a provider, never writes state, and never prints a credential value — ke
 reported `present`/`absent` with their source (`environment` or `env-file`), and the
 rendered text/JSON gets a final redaction sweep of every known credential value.
 
-The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`,
-which needs the development override on the command line; `/etc/megacook/config.toml` is
-the `--system` layout:
+The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`.
+The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
+`MEGACOOK_DEV_CONFIG=1` only for a bare invocation with no explicit `--config`
+or exported `MEGACOOK_CONFIG`, so plain `megacook doctor` works straight after
+install while an explicit config still goes through root-owned config checks.
+The `--system` layout keeps the `/etc/megacook/config.toml` default:
 
+    megacook doctor                                      # user layout, no flags needed
     MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor --json
@@ -780,6 +815,15 @@ pretending the seat took part.
 
 Tests use a local fake upstream and block external network connections. They never call a
 real provider and never read real keys.
+
+## Use of generative AI
+
+Peter Rankin-Sterry, the project's author, has fibromyalgia with limited hand use and
+uses AI as assistive technology. Most of the code, tests and documentation in this
+repository are written by AI agents working under his direction and review.
+
+Changes go through pull requests, Linux CI and review by a second AI agent before they
+are merged.
 
 ## License and security
 

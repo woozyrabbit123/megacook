@@ -406,12 +406,14 @@ def capture(url: str, out_dir, flow=None, *, viewports=None, wait_ms: int = 200,
 
     Screenshots land in ``out_dir`` as ``shot-<viewport>.png`` (before the
     flow) and ``shot-<viewport>-after.png`` (after it, when a flow is given);
-    ``see-report.json`` is written next to them.
+    ``see-report.json`` is written next to them.  Paths recorded in the
+    report (``screenshots``, ``report_path``) are absolute, even when
+    ``out_dir`` is relative, so a caller can use them from any directory.
     """
     if not isinstance(url, str) or not url.strip():
         raise SeeError("url must be a non-empty string")
     steps = validate_flow(flow)
-    out = Path(out_dir)
+    out = Path(out_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     names = list(viewports or VIEWPORTS)
     unknown = [n for n in names if n not in VIEWPORTS]
@@ -594,6 +596,7 @@ def main(argv=None) -> int:
 
     result = {"report": report}
     review = None
+    review_error = None
     if args.spec and not args.no_review:
         from .visual_review import review as run_review, ReviewError  # local import: optional use
         try:
@@ -601,12 +604,14 @@ def main(argv=None) -> int:
             review = run_review(report, spec_text, allow_vision=not args.no_vision,
                                 allow_direct_gemini=args.allow_direct_gemini,
                                 router_url=args.router_url)
-        except (OSError, ReviewError) as e:
-            print(f"REVIEW ERROR: {e}", file=sys.stderr)
-            result["review_error"] = str(e)
-        else:
             (Path(args.out) / "see-review.json").write_text(
                 json.dumps(review, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ReviewError) as e:
+            print(f"REVIEW ERROR: {e}", file=sys.stderr)
+            review = None
+            review_error = str(e)
+            result["review_error"] = review_error
+        else:
             result["review"] = review
 
     if args.json:
@@ -626,6 +631,11 @@ def main(argv=None) -> int:
 
     if review:
         return {"PASS": 0, "FAIL": 1}.get(review.get("verdict"), 2)
+    if review_error is not None:
+        # A review was requested but produced no verdict: that is
+        # UNVERIFIED/error (2), never a PASS.  A deterministic FAIL is
+        # already proved by the browser, so it still exits 1.
+        return 1 if report["deterministic_verdict"] == "FAIL" else 2
     return 0 if report["deterministic_verdict"] == "PASS" else 1
 
 

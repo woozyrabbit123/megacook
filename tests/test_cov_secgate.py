@@ -80,7 +80,11 @@ def test_parse_verdict_and_run_cli(monkeypatch, capsys):
     assert secgate.parse_verdict('noise {"verdict":"PASS","reason":"ok"} tail') == {
         "verdict": "pass", "reason": "ok", "findings": []}
     assert len(secgate.parse_verdict(json.dumps(
-        {"verdict": "warn", "reason": "r" * 800, "findings": "nope"}))["reason"]) == 500
+        {"verdict": "warn", "reason": "r" * 800, "findings": []}))["reason"]) == 500
+    # a non-list findings value is rejected, not silently dropped to []
+    with pytest.raises(ValueError, match="findings"):
+        secgate.parse_verdict(json.dumps(
+            {"verdict": "warn", "reason": "r", "findings": "nope"}))
     with pytest.raises(ValueError, match="no JSON"):
         secgate.parse_verdict("plain text")
     with pytest.raises(ValueError, match="bad verdict"):

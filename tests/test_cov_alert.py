@@ -75,8 +75,10 @@ def test_alert_hook_failure_is_logged_and_alert_still_open(cfg, monkeypatch, cap
 
     assert calls and calls[0]["command"] == ["/bin/true"]
     assert calls[0]["timeout"] == 7
-    assert calls[0]["extra"] == {"MEGACOOK_ALERT_KEY": "unit-failed:z.service",
-                                 "MEGACOOK_ALERT_MESSAGE": "boom"}
+    assert calls[0]["extra"]["MEGACOOK_ALERT_KEY"] == "unit-failed:z.service"
+    assert calls[0]["extra"]["MEGACOOK_ALERT_MESSAGE"] == "boom"
+    assert calls[0]["extra"]["MEGACOOK_IDEMPOTENCY_KEY"].startswith(
+        "alert:unit-failed:z.service:")
     assert "OPENROUTER_API_KEY" in calls[0]["hide"]
     assert "alert hook failed (RuntimeError)" in caplog.text
     assert read_alerts(cfg)["unit-failed:z.service"]["open"] is True

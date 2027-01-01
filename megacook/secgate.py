@@ -107,17 +107,55 @@ def _message(provider: str, model: str, messages: list, env: dict | None) -> str
     return (msg.get("content") or "").strip()
 
 
+_SEVERITIES = ("high", "medium", "low")
+_MAX_FINDINGS = 50
+
+
 def parse_verdict(text: str) -> dict:
+    """Parse and validate one gate reply; raise ``ValueError`` on anything
+    malformed or self-contradictory so ``check`` tries the next route and
+    ultimately blocks.  The reply is untrusted model output: a ``pass`` (or
+    ``warn``) that carries a high-severity finding, a ``pass`` with a medium
+    finding, a non-list ``findings`` value silently dropped to ``[]``, or a
+    finding with an unknown severity must never wave a checkpoint through."""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         raise ValueError("no JSON in gate reply")
     obj = json.loads(m.group(0))
+    if not isinstance(obj, dict):
+        raise ValueError("gate reply must be a JSON object")
     verdict = str(obj.get("verdict", "")).lower().strip()
     if verdict not in ("pass", "warn", "block"):
         raise ValueError(f"bad verdict {verdict!r}")
-    findings = obj.get("findings")
-    return {"verdict": verdict, "reason": str(obj.get("reason", ""))[:500],
-            "findings": findings if isinstance(findings, list) else []}
+    reason = obj.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("gate reply reason must be a non-empty string")
+    raw_findings = obj.get("findings", [])
+    if not isinstance(raw_findings, list) or len(raw_findings) > _MAX_FINDINGS:
+        raise ValueError(
+            f"gate reply findings must be a list of at most {_MAX_FINDINGS}")
+    findings = []
+    for i, finding in enumerate(raw_findings):
+        if not isinstance(finding, dict):
+            raise ValueError(f"gate reply findings[{i}] must be an object")
+        severity = finding.get("severity")
+        severity = severity.lower().strip() if isinstance(severity, str) else ""
+        issue = finding.get("issue")
+        if severity not in _SEVERITIES or not isinstance(issue, str) \
+                or not issue.strip():
+            raise ValueError(
+                f"gate reply findings[{i}] needs severity high|medium|low "
+                "and a non-empty issue")
+        findings.append({"severity": severity, "issue": issue.strip()[:500]})
+    severities = {f["severity"] for f in findings}
+    if "high" in severities and verdict != "block":
+        raise ValueError(
+            f"gate verdict {verdict!r} contradicts a high-severity finding")
+    if "medium" in severities and verdict == "pass":
+        raise ValueError(
+            "gate verdict 'pass' contradicts a medium-severity finding")
+    return {"verdict": verdict, "reason": reason.strip()[:500],
+            "findings": findings}
 
 
 def check(kind: str, text: str, env: dict | None = None) -> dict:

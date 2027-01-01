@@ -25,14 +25,14 @@ class VibeError(RuntimeError):
 VIBE_ROLES = ("intake", "spec", "dag")
 
 # Directive routing (MEGACOOK VIBE-CODING UPGRADE): spec and DAG are written by
-# Muse Ember (Go Plus) with DeepSeek V4.1 Flash as backup.  Both are listed
+# DeepSeek V4.1 Flash (Go Plus) with Hy4 Flash as backup.  Both are listed
 # first so they win as soon as the opencode-go provider is configured; when it
 # is not, the strongest configured free models follow and the router's own
 # failover still applies.  Only models that are configured, enabled and marked
 # ``free = true`` in the validated config are ever candidates.
 _SPEC_PREFS = [
-    "opencode-go/muse-ember-1.1",
     "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/hy4-flash",
     "cloudflare/@cf/openai/gpt-oss-20b",
     "gemini/gemini-3.5-flash-lite",
     "groq/openai/gpt-oss-120b",

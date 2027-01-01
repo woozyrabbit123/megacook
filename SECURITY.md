@@ -99,7 +99,14 @@ enforced by the router.
   derived from the task id. Do not generate a fresh UUID for each attempt. sendguard is
   **at-most-once**: a reserved key is not released after a crash. The caller must send
   the `VettedMessage` verbatim and must not add headers. If MIME is built, CR/LF in the
-  subject or any header value is rejected.
+  subject or any header value is rejected. Non-email sends use
+  `sendguard.reserve_external_send` with the same persisted store: the alert hook,
+  the heartbeat `on_peer_down`/`takeover_command` hooks, and consult browser submits
+  reserve a task-derived key before sending, so a retry cannot go out twice (the key
+  is also passed to hooks as `MEGACOOK_IDEMPOTENCY_KEY`). Remote-queue enqueue
+  deduplicates on a caller-supplied stable job id / `--idempotency-key`. Provider
+  inference POSTs are not delivery sends and are deliberately not at-most-once:
+  retry/failover there is quota-managed by the router.
 - **Cache identity is asserted, not authenticated.** Cache and coalescing keys include
   the caller-supplied agent identity and trust level. That is not per-agent isolation.
 - **Task labels are trusted.** Decision-class blocks rely on honest `X-Megacook-Task` or
@@ -117,6 +124,26 @@ enforced by the router.
 Operator personal data (health, benefits, identity details) must never be placed in this
 repository or sent in prompts to outside model providers. Keep such data off disk in
 this project, out of issues and pull requests, and out of requests to free tiers.
+
+## Worker node registry (additive scaling)
+
+`/v1/nodes/*` is a **registration and heartbeat registry only**. It does **not**
+execute commands on nodes and does **not** dispatch jobs to remote nodes.
+
+- Registration requires `nodes.join_token` from config (or the same value via
+  `Authorization: Bearer <token>`). If `join_token` is empty, registration is
+  disabled (`403 nodes_disabled`).
+- The join response returns a per-node `node_token`; heartbeat and leave require
+  both the join token and that node token. Only a SHA-256 digest of the node
+  token is stored (compared in constant time); the raw token is shown once, in
+  the join response, and is never logged.
+- A node is considered stale when its last heartbeat is older than
+  `nodes.stale_after_seconds` (default 90s). Stale nodes remain listed but are
+  reported as stale; they do not brick status/routing.
+- Node capabilities (CPU/RAM/GPU) are self-reported by the joining machine for
+  visibility/planning only; treat them as untrusted metadata.
+- The router still binds loopback only; exposing it beyond localhost is an operator
+  choice and outside this trust model.
 
 ## Reporting a vulnerability
 

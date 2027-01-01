@@ -77,9 +77,19 @@ OPENCODE_GO_API_KEY=
 
 Never commit or upload this file. megacook reads it at startup for values not already in the environment. A provider whose key is absent is skipped — never listed, never routed. The installer prints which providers are ready and which are still waiting for a key; it never prints a key value.
 
+### Which key goes where — `megacook freekeys`
+
+`megacook freekeys` prints, offline, every free provider megacook supports, the environment-variable name its key belongs in (names only, never a value) and a constant signup link for each. It makes no network call and needs no config:
+
+```bash
+megacook freekeys
+```
+
+The same guide is shown once at the end of an interactive `bash install.sh`; it is never shown in `--dry-run`, `--no-start` or when stdin is not a terminal. You can stay keyless: megacook installs and starts, but refuses requests with a clear message until a free key is configured for a provider that is **enabled** in `config.toml` (`megacook doctor` reports `zero_cost.mode` WARN and `providers.routable` fail in that state). A key for a provider shipped with `enabled = false` (nvidia, cohere, zai, opencode-go) does not by itself make £0 mode READY — enable that provider first; paid lanes stay refused. Megacook does not start a local model server itself, so a detected GPU alone does not make requests routable.
+
 ## 4. Service managers
 
-### systemd
+### systemd — Linux
 
 Installs the six unit templates into `~/.config/systemd/user` pointed at this layout's config, then `daemon-reload`, enables and starts `megacook-router.service` and `megacook-autoscaler.service`, starts `megacook-backup.timer`, and asks for `loginctl enable-linger` (if that fails it prints the `sudo loginctl enable-linger $USER` command to run). `megacook-heartbeat.service` is installed but left disabled until you configure it; `megacook-alert@.service` runs on failure.
 

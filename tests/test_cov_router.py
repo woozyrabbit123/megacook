@@ -556,13 +556,17 @@ def test_status_report_unreadable_autoscaler_and_paid(router, store, monkeypatch
     store.set_state("autoscaler", "{broken")
     report = router.status_report()
     assert report["workers"]["status"] == "unreadable"
-    assert report["paid"] is None
+    assert report["paid"]["model"] is None
+    assert report["paid"]["spent_today_usd"] == 0
+    assert report["paid"]["spent_lifetime_usd"] == 0
     assert report["free_only"] is True
 
     # A paid model without the store's spend methods must not break the report.
     monkeypatch.setattr(router, "paid_model", lambda: ("nous", {"id": "paid-x"}), raising=False)
     report = router.status_report()
-    assert report["paid"] is None
+    assert report["paid"]["model"] is None
+    assert report["paid"]["spent_today_usd"] == 0
+    assert report["paid"]["spent_lifetime_usd"] == 0
 
     monkeypatch.setattr(store, "paid_spent_since", lambda day: 0.1234567, raising=False)
     monkeypatch.setattr(store, "paid_spent_total", lambda: 1.2345678, raising=False)

@@ -483,7 +483,7 @@ def test_zero_cost_fail_when_paid_provider_enabled(tmp_path):
     report = doctor.run_doctor(config_file=str(path), env={"GROQ_API_KEY": "x"},
                                env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
     z = report["zero_cost"]
-    assert z["verdict"] == "£0 mode: FAIL"
+    assert z["verdict"] == "£0 mode: NOT READY"
     assert z["status"] == "fail"
     assert z["ok"] is False
     assert z["requires_paid"] is True
@@ -565,7 +565,7 @@ def test_zero_cost_non_allowlisted_provider_reason_not_mislabeled_paid(tmp_path)
     report = doctor.run_doctor(config_file=str(path), env={},
                                env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
     z = report["zero_cost"]
-    assert z["verdict"] == "£0 mode: FAIL"
+    assert z["verdict"] == "£0 mode: NOT READY"
     assert z["paid_providers_enabled"] == []
     assert "non-allowlisted provider enabled (refused): mystery" in z["reason"]
     assert "paid provider enabled" not in z["reason"]

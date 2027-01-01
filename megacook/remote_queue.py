@@ -702,7 +702,15 @@ class QueueClient:
     def job(self, job_id):
         return self.request("GET", "/job?id=" + urllib.parse.quote(str(job_id), safe=""))
 
-    def enqueue(self, prompt, **fields):
+    def enqueue(self, prompt, idempotency_key=None, **fields):
+        # A stable idempotency key (task-derived) becomes the job id: the
+        # store deduplicates on it, so a retried enqueue returns the existing
+        # job instead of dispatching the prompt twice. Without a key/id each
+        # call is a new job, by design (identical prompts may be intentional).
+        if idempotency_key is not None:
+            if fields.get("id") not in (None, idempotency_key):
+                raise ValueError("id and idempotency_key disagree")
+            fields["id"] = idempotency_key
         return self.request("POST", "/enqueue", {"prompt": prompt, **fields})
 
     def claim(self, node, worker_id, cap=1, accept_models=None):
@@ -1003,8 +1011,8 @@ def _cmd_submit(args):
     if not prompt:
         raise SystemExit("submit needs a prompt or --prompt-file")
     fields = {}
-    for key in ("id", "kind", "model", "max_attempts", "max_tokens"):
-        value = getattr(args, key)
+    for key in ("id", "kind", "model", "max_attempts", "max_tokens", "idempotency_key"):
+        value = getattr(args, key, None)
         if value is not None:
             fields[key] = value
     answer = client.enqueue(prompt, **fields)
@@ -1102,6 +1110,9 @@ def build_parser():
     submit.add_argument("--prompt-file")
     submit.add_argument("--id", help="job id (1-128 chars: letters, digits, '.', "
                                      "'_', '-'; no path separators or '..')")
+    submit.add_argument("--idempotency-key", dest="idempotency_key",
+                        help="stable task-derived key; a retried submit with the "
+                             "same key returns the existing job instead of a duplicate")
     submit.add_argument("--kind", default="prompt")
     submit.add_argument("--model")
     submit.add_argument("--max-attempts", type=int)

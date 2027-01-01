@@ -171,6 +171,11 @@ def _chmod_file(path: Path) -> None:
 def sqlite_backup(src: Path, dest: Path) -> None:
     if src.is_symlink() or not src.is_file():
         raise BackupError(f"refusing to back up non-regular database {src}")
+    # Backing a database up onto itself unlinks the source first and then
+    # hangs/corrupts in sqlite: refuse same-file (incl. hardlink) destinations.
+    if Path(dest).resolve() == Path(src).resolve() or (
+            Path(dest).exists() and os.path.samefile(src, dest)):
+        raise BackupError(f"refusing to back up {src} onto itself")
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if dest.exists():
         dest.unlink()
@@ -309,6 +314,10 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     if not _regular_file(src_cfg):
         raise BackupError(f"backup config {src_cfg} is missing or a symlink")
     state = _resolve(state_dest) if state_dest else _resolve(state_dir(cfg))
+    if state == _resolve(snap):
+        raise BackupError("restore refused: destination is the backup snapshot itself")
+    if config_dest is not None and _resolve(config_dest) == _resolve(src_cfg):
+        raise BackupError("restore refused: config destination is the backup config itself")
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
     live = state / "megacook.sqlite3"

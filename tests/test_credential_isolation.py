@@ -163,6 +163,85 @@ def test_selfbuild_sandbox_hides_real_home_env(tmp_path, monkeypatch):
     _assert_blocked(res.stdout, 1)
 
 
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
+def test_selfbuild_sandbox_masks_real_home_when_run_home_is_elsewhere(tmp_path, monkeypatch):
+    """With a rig-like /home, a sibling home (the real user's) is masked.
+
+    The run's own home is a fake directory under tmp_path, so the real home
+    directory is a sibling: bwrap_argv must mask it per child directory and the
+    canary inside it must be unreadable, while the workdir control stays readable.
+    """
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "canary-env-key")
+    home, creds = _fake_home(tmp_path)
+    real_home = Path.home()
+    if not real_home.is_dir() or str(real_home) == str(home.resolve()):
+        pytest.skip("no separate real home directory to use as a sibling")
+    if str(real_home) in str(tmp_path):
+        pytest.skip("tmp_path is inside the real home; cannot use it as sibling")
+    fd, canary = tempfile.mkstemp(prefix=".megacook-sibling-canary-", dir=str(real_home))
+    try:
+        os.write(fd, b"SIBLING-CANARY\n")
+        os.close(fd)
+        work = tmp_path / "work"
+        work.mkdir()
+        probe, control = _install_probe(work)
+        probe_creds = [*map(str, creds), canary]
+        # Negative control: unsandboxed, every canary including the sibling one is readable.
+        proc = subprocess.run(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            cwd=str(work), capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert len([ln for ln in proc.stdout.splitlines() if ln.startswith("LEAK ")]) == len(probe_creds)
+
+        res = sandbox.run_sandboxed(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            workdir=work, home=home, timeout=60,
+        )
+        assert res.returncode == 0, res.stderr
+        _assert_blocked(res.stdout, len(probe_creds))
+    finally:
+        try:
+            os.unlink(canary)
+        except FileNotFoundError:
+            pass
+
+
+@pytest.mark.skipif(not HAS_BWRAP, reason="bwrap not installed")
+def test_selfbuild_sandbox_masks_var_tmp_and_megacook_system_dirs(tmp_path, monkeypatch):
+    """/var/tmp canaries are hidden by the blanket mask, not by a home mask."""
+    if not os.access("/var/tmp", os.W_OK):
+        pytest.skip("/var/tmp is not writable")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "canary-env-key")
+    home, tmp_creds = _fake_home(tmp_path)
+    other = Path(tempfile.mkdtemp(prefix="megacook-other-home-", dir="/var/tmp"))
+    try:
+        other_creds = [other / ".ssh" / "id_ed25519", other / ".config" / "megacook" / "env"]
+        for i, path in enumerate(other_creds):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"OTHER-CANARY-{i}\n", encoding="utf-8")
+            path.chmod(0o600)
+        work = tmp_path / "work"
+        work.mkdir()
+        probe, control = _install_probe(work)
+        probe_creds = [*map(str, tmp_creds), *map(str, other_creds)]
+        proc = subprocess.run(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            cwd=str(work), capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert len([ln for ln in proc.stdout.splitlines() if ln.startswith("LEAK ")]) == len(probe_creds)
+
+        res = sandbox.run_sandboxed(
+            [SANDBOX_PYTHON, str(probe), str(home), str(control), *probe_creds],
+            workdir=work, home=home, timeout=60,
+        )
+        assert res.returncode == 0, res.stderr
+        _assert_blocked(res.stdout, len(probe_creds))
+    finally:
+        shutil.rmtree(other, ignore_errors=True)
+
+
 # --------------------------------------------------------------------------
 # council.verify (scoreboard answer children, #48/#50)
 
@@ -294,3 +373,107 @@ def test_opencode_worker_fails_closed_without_bwrap(tmp_path):
     )
     assert not result.success
     assert "bwrap" in (result.error or "")
+
+
+# --- #203 review blockers: one mask list, strict workdir, fail closed --------
+
+def test_validate_workdir_refuses_a_masked_or_containing_path(tmp_path, monkeypatch):
+    """A workdir that is, contains, or sits inside a masked path is refused."""
+    from megacook.selfbuild import sandbox
+    # Shared scratch roots are masked too; only a dedicated subdirectory under
+    # them may be a worktree, so host scratch itself is never re-exposed.
+    for scratch in ("/tmp", "/var/tmp"):
+        with pytest.raises(sandbox.SandboxError):
+            sandbox.validate_workdir(scratch, home="/home/someone")
+    scratch_wt = Path("/tmp") / "megacook-test-worktree-only"
+    assert sandbox.validate_workdir(scratch_wt, home="/home/someone") == scratch_wt
+    creds = tmp_path / "megacook-creds"
+    creds.mkdir()
+    monkeypatch.setattr(sandbox, "CREDENTIAL_MASKS", (str(creds),))
+    for bad in (creds, creds / "work", tmp_path):      # equal, inside, contains
+        with pytest.raises(sandbox.SandboxError):
+            sandbox.validate_workdir(bad, home=str(tmp_path / "home"))
+    # /run is masked; a dedicated /tmp subdir and the run's own home are the
+    # designed worktree homes.
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir("/run/user/1000", home=str(tmp_path / "home"))
+    ok = tmp_path / "home" / "wt"
+    ok.mkdir(parents=True)
+    assert sandbox.validate_workdir(ok, home=str(tmp_path / "home")) == ok.resolve()
+
+
+def test_validate_workdir_under_home_inside_a_masked_sibling_home(tmp_path, monkeypatch):
+    """Worktrees under a sibling-home mask containing the run's home are allowed.
+
+    On the rig TMPDIR lives under the real /home/<user>, so masked_paths() adds
+    /home/<user> as a sibling mask while the run's home is beneath it.  bwrap
+    recreates the parent dirs inside that tmpfs and the worktree bind comes
+    after the masks, so a dedicated workdir under it is safe; the ancestor mask
+    itself and other (non-home) masks inside it remain refused.
+    """
+    from megacook.selfbuild import sandbox
+    parent_mask = tmp_path / "home" / "zenith"
+    home = parent_mask / ".hermes" / "cache" / "scratch" / "runhome"
+    wt = home / "wt"
+    wt.mkdir(parents=True)
+    other = parent_mask / "other-wt"
+    other.mkdir(parents=True)
+    creds = parent_mask / "megacook-creds"
+    creds.mkdir()
+    monkeypatch.setattr(sandbox, "CREDENTIAL_MASKS", (str(creds),))
+    monkeypatch.setattr(sandbox, "masked_paths",
+                        lambda h=None, *, scratch=True: [parent_mask.resolve(),
+                                                         creds.resolve(), Path("/run")])
+    assert sandbox.validate_workdir(wt, home=home) == wt.resolve()
+    assert sandbox.validate_workdir(other, home=home) == other.resolve()
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(parent_mask, home=home)
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(creds / "work", home=home)
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(home, home=home)
+
+
+def test_runner_masked_by_sandbox_uses_the_shared_mask_list(tmp_path, monkeypatch):
+    """A venv under a sibling home or /root is masked, so it gets re-bound."""
+    from megacook.selfbuild import runner as R
+    home = tmp_path / "me"
+    home.mkdir()
+    monkeypatch.setattr(R, "masked_paths", lambda h=None: [Path("/sibling-home"), Path("/root")])
+    assert R._masked_by_sandbox(Path("/sibling-home/.venv/bin/python"), home) is True
+    assert R._masked_by_sandbox(Path("/root/.venv/bin/python"), home) is True
+    assert R._masked_by_sandbox(tmp_path / "wt" / "x", home) is False
+
+
+def test_masked_paths_fails_closed_when_home_cannot_be_listed(tmp_path, monkeypatch):
+    """An unreadable /home refuses instead of silently skipping sibling masks."""
+    from megacook.selfbuild import sandbox
+    real_iterdir = Path.iterdir
+
+    def fake_iterdir(self):
+        if str(self) == "/home":
+            raise PermissionError("denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.masked_paths(tmp_path / "home")
+
+
+def test_bwrap_argv_masks_every_listed_path_and_binds_the_worktree_last(tmp_path):
+    """The worktree bind is the last argv entry, after every tmpfs mask."""
+    from megacook.selfbuild import sandbox
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap not installed")
+    home = tmp_path / "home"
+    home.mkdir()
+    work = home / "wt"
+    work.mkdir()
+    argv = sandbox.bwrap_argv(["true"], workdir=work, home=home)
+    masks = [i for i, a in enumerate(argv) if a == "--tmpfs"]
+    assert masks, argv
+    work_bind = argv.index(str(work)) - 1
+    assert argv[work_bind] == "--bind"
+    assert work_bind > max(masks)          # the worktree bind wins over every mask
+    for m in sandbox.masked_paths(home):
+        assert str(m) in [argv[i + 1] for i in masks]

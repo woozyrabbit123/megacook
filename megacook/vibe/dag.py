@@ -213,22 +213,33 @@ def validate_tasks(obj) -> list[str]:
                     errs.append(f"task {tid}: unknown dependency {d}")
                 else:
                     graph[tid].add(d)
+        # Iterative DFS: the DAG comes from a model reply, so a dependency
+        # chain longer than the recursion limit must still return errors
+        # (or none), never raise RecursionError into the repair loop.
         mark: dict[str, int] = {}
-
-        def visit(node: str, stack: list[str]):
-            state = mark.get(node)
-            if state == 1:
-                errs.append("dependency cycle: " + " -> ".join(stack + [node]))
-                return
-            if state == 2:
-                return
-            mark[node] = 1
-            for d in sorted(graph.get(node, ())):
-                visit(d, stack + [node])
-            mark[node] = 2
-
         for tid in sorted(graph):
-            visit(tid, [])
+            if mark.get(tid) == 2:
+                continue
+            mark[tid] = 1
+            stack = [tid]
+            iters = [iter(sorted(graph.get(tid, ())))]
+            while iters:
+                advanced = False
+                for d in iters[-1]:
+                    state = mark.get(d)
+                    if state == 1:
+                        errs.append("dependency cycle: " + " -> ".join(stack + [d]))
+                        continue
+                    if state == 2:
+                        continue
+                    mark[d] = 1
+                    stack.append(d)
+                    iters.append(iter(sorted(graph.get(d, ()))))
+                    advanced = True
+                    break
+                if not advanced:
+                    mark[stack.pop()] = 2
+                    iters.pop()
     return list(dict.fromkeys(errs))
 
 

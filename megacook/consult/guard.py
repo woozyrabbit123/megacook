@@ -152,9 +152,16 @@ def check_pack(text: str, limit: int = MAX_PACK_CHARS, source: str = "") -> None
 
 
 def guard_path(path: str | Path) -> None:
-    """Refuse a context path that names a private credential store."""
+    """Refuse a context path that names a private credential store.
+
+    The resolved path is checked too: a symlink with an innocuous name
+    pointing into a private store (e.g. the megacook env file) must not
+    bypass the refusal, since the content scan does not recognise every
+    provider key format such a file can hold.
+    """
     p = str(path)
-    findings = scan(p)
+    resolved = str(Path(path).expanduser().resolve())
+    findings = scan(p) or (scan(resolved) if resolved != p else [])
     if findings:
         raise PolicyRefusal(
             f"refused: context path names a private credential store: {p}")

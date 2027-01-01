@@ -9,7 +9,11 @@
     { "id": "x01-idempotent-tick", "desc": "ticking the same date twice keeps one entry", "tests": ["x01: tick same date twice keeps one entry"] },
     { "id": "x01-sorted-distinct", "desc": "distinct dates accumulate sorted", "tests": ["x01: distinct dates accumulate sorted"] },
     { "id": "x01-untick-clean", "desc": "untick removes the date completely after repeated ticks", "tests": ["x01: untick after repeated ticks removes the date completely"] },
-    { "id": "x01-serialized-clean", "desc": "serialized state stores the date once", "tests": ["x01: serialize after a repeated tick stores the date once"] }
+    { "id": "x01-serialized-clean", "desc": "serialized state stores the date once", "tests": ["x01: serialize after a repeated tick stores the date once"] },
+    { "id": "x01-untick-keeps-others", "desc": "unticking one of several dates leaves the others sorted", "tests": ["x01: untick one of several dates leaves the others sorted"] },
+    { "id": "x01-untick-absent-noop", "desc": "unticking a date never ticked leaves ticks intact", "tests": ["x01: untick a date never ticked leaves ticks intact"] },
+    { "id": "x01-per-habit-ticks", "desc": "two habits can tick the same date independently", "tests": ["x01: two habits can tick the same date independently"] },
+    { "id": "x01-retick-after-untick", "desc": "re-ticking after untick stores the date once", "tests": ["x01: re-tick after untick stores the date once"] }
   ],
   "regression": { "id": "x01-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",
@@ -22,6 +26,22 @@
           ["if (!habit.ticks.includes(dateStr)) habit.ticks.push(dateStr);", "habit.ticks.push(dateStr); /* mutant: duplicates allowed */"]
         ],
         "expect_fail": ["x01-idempotent-tick"]
+      },
+      {
+        "id": "untick-clears-all",
+        "file": "src/habits.js",
+        "replace": [
+          ["habit.ticks = habit.ticks.filter((d) => d !== dateStr);", "habit.ticks = []; /* mutant: untick clears all */"]
+        ],
+        "expect_fail": ["x01-untick-keeps-others", "x01-untick-absent-noop"]
+      },
+      {
+        "id": "global-dedupe",
+        "file": "src/habits.js",
+        "replace": [
+          ["if (!habit.ticks.includes(dateStr)) habit.ticks.push(dateStr);", "if (!next.habits.some((h) => h.ticks.includes(dateStr))) habit.ticks.push(dateStr); /* mutant: global dedupe */"]
+        ],
+        "expect_fail": ["x01-per-habit-ticks"]
       }
     ]
   }

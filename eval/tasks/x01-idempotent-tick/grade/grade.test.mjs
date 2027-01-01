@@ -43,3 +43,48 @@ test("x01: serialize after a repeated tick stores the date once", () => {
   const saved = JSON.parse(lib.serialize(s));
   assert.deepEqual(saved.habits[0].ticks, ["2026-03-02"]);
 });
+
+test("x01: untick one of several dates leaves the others sorted", () => {
+  let s = oneHabit();
+  const id = s.habits[0].id;
+  s = lib.tick(s, id, "2026-03-03");
+  s = lib.tick(s, id, "2026-03-01");
+  s = lib.tick(s, id, "2026-03-02");
+  s = lib.tick(s, id, "2026-03-02");
+  s = lib.untick(s, id, "2026-03-02");
+  assert.deepEqual(s.habits[0].ticks, ["2026-03-01", "2026-03-03"]);
+});
+
+test("x01: untick a date never ticked leaves ticks intact", () => {
+  let s = oneHabit();
+  const id = s.habits[0].id;
+  s = lib.tick(s, id, "2026-03-02");
+  s = lib.tick(s, id, "2026-03-01");
+  s = lib.untick(s, id, "2026-03-03");
+  assert.deepEqual(s.habits[0].ticks, ["2026-03-01", "2026-03-02"]);
+});
+
+test("x01: two habits can tick the same date independently", () => {
+  let s = lib.addHabit(lib.emptyState(), "Read");
+  s = lib.addHabit(s, "Run");
+  const [a, b] = s.habits.map((h) => h.id);
+  s = lib.tick(s, a, "2026-03-02");
+  s = lib.tick(s, b, "2026-03-02");
+  s = lib.tick(s, b, "2026-03-02");
+  assert.deepEqual(s.habits[0].ticks, ["2026-03-02"]);
+  assert.deepEqual(s.habits[1].ticks, ["2026-03-02"]);
+  s = lib.untick(s, a, "2026-03-02");
+  assert.deepEqual(s.habits[0].ticks, []);
+  assert.deepEqual(s.habits[1].ticks, ["2026-03-02"]);
+});
+
+test("x01: re-tick after untick stores the date once", () => {
+  let s = oneHabit();
+  const id = s.habits[0].id;
+  s = lib.tick(s, id, "2026-03-02");
+  s = lib.untick(s, id, "2026-03-02");
+  s = lib.tick(s, id, "2026-03-02");
+  assert.deepEqual(s.habits[0].ticks, ["2026-03-02"]);
+  const saved = JSON.parse(lib.serialize(s));
+  assert.deepEqual(saved.habits[0].ticks, ["2026-03-02"]);
+});

@@ -50,6 +50,7 @@ import os
 import re
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,9 @@ MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 
 # Hard cap on a set/results JSONL file read into memory.  The shipped
 # nightly set is ~11 KiB; 64 MiB is generous headroom, not a target.
+# Reads are O_NOFOLLOW + regular-file/single-link fstat (mirroring
+# alert.read_alerts), so a planted symlink/hardlink/FIFO at the set or
+# results path is refused instead of followed or blocked on.
 MAX_JSONL_BYTES = 64 * 1024 * 1024
 
 # How much of the capped oracle output a cap-failure reason may show.
@@ -88,6 +92,29 @@ _ORACLE_ENV_ALLOWLIST = ("LANG", "LC_ALL", "LC_CTYPE")  # PATH sanitised separat
 
 class EvalSetError(ValueError):
     """Raised when an eval set or results file violates the schema."""
+
+
+def _no_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise EvalSetError(f"duplicate key {key!r} in JSON object")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise EvalSetError(f"invalid JSON constant {name!r}")
+
+
+def _strict_json_loads(text: str):
+    """json.loads that fails closed: no duplicate keys (never last-wins, so
+    a candidate file cannot overwrite its own wrong value into a pass), no
+    NaN/Infinity constants. Raises EvalSetError, JSONDecodeError (a
+    ValueError), or RecursionError on pathological nesting; callers map
+    those to their own error surface."""
+    return json.loads(text, object_pairs_hook=_no_duplicates,
+                      parse_constant=_reject_constant)
 
 
 def _rel_path(value: Any, where: str) -> str:
@@ -243,7 +270,9 @@ def validate_set(tasks: Any) -> list[dict]:
         extra = set(task) - ALLOWED_TOP_FIELDS
         if extra:
             raise EvalSetError(f"task {tid}: unknown field(s) {sorted(extra)}")
-        if not isinstance(task["id"], str) or not ID_RE.match(task["id"]):
+        # fullmatch, not match: the $ anchor would accept a trailing
+        # newline in the id, breaking list/log output carrying it.
+        if not isinstance(task["id"], str) or not ID_RE.fullmatch(task["id"]):
             raise EvalSetError(f"task {tid}: id must match {ID_RE.pattern}")
         if task["id"] in seen:
             raise EvalSetError(f"duplicate task id {task['id']!r}")
@@ -262,15 +291,39 @@ def validate_set(tasks: Any) -> list[dict]:
 
 def _read_jsonl(path: str | Path) -> list[Any]:
     p = Path(path)
-    if not p.is_file():
-        raise EvalSetError(f"file not found: {p}")
+    # O_NONBLOCK so opening a planted FIFO cannot hang the grader before
+    # the fstat below refuses it; it is a no-op for regular files.
     try:
-        with p.open("rb") as fh:
-            raw = fh.read(MAX_JSONL_BYTES + 1)
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise EvalSetError(f"file not found: {p}") from None
     except OSError as exc:
-        raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
+        raise EvalSetError(f"{p}: cannot open safely: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise EvalSetError(f"{p}: not a regular file")
+        if info.st_size > MAX_JSONL_BYTES:
+            raise EvalSetError(
+                f"{p}: {info.st_size} bytes, over the {MAX_JSONL_BYTES}-byte cap")
+        chunks = []
+        remaining = MAX_JSONL_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except EvalSetError:
+        raise
+    except OSError as exc:
+        raise EvalSetError(f"{p}: cannot read: {exc}") from exc
+    finally:
+        os.close(fd)
     if len(raw) > MAX_JSONL_BYTES:
-        raise EvalSetError(f"{p}: file exceeds {MAX_JSONL_BYTES} bytes")
+        raise EvalSetError(f"{p}: exceeds the {MAX_JSONL_BYTES}-byte cap")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -280,8 +333,12 @@ def _read_jsonl(path: str | Path) -> list[Any]:
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError as exc:
+            rows.append(_strict_json_loads(line))
+        except EvalSetError as exc:
+            raise EvalSetError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
+        except (ValueError, RecursionError) as exc:
+            # ValueError covers JSONDecodeError and oversized int literals;
+            # RecursionError is pathological nesting, not a grader crash.
             raise EvalSetError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
     return rows
 
@@ -494,10 +551,14 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
         if path not in files:
             return False, f"file missing: {path}"
         try:
-            actual = json.loads(files[path])
-        except json.JSONDecodeError as exc:
+            actual = _strict_json_loads(files[path])
+            equal = _strict_json_equal(actual, oracle["expected"])
+        except (ValueError, RecursionError) as exc:
+            # Duplicate keys / NaN / Infinity / deep nesting in candidate
+            # content fail this row; they must never pass by last-wins or
+            # crash the grader with a raw RecursionError.
             return False, f"file is not valid JSON: {path}: {exc}"
-        if _strict_json_equal(actual, oracle["expected"]):
+        if equal:
             return True, "ok"
         return False, f"JSON mismatch in {path}"
 

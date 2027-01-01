@@ -16,8 +16,11 @@ branch, with only its model endpoint reachable.  After the engine stops:
   * commits land on the job branch, and with --pr + `open_pr` the branch is
     pushed and a DRAFT PR is opened for Sentinel review.
 
-Branches named `main`/`master` or equal to the job's `base` are refused before
-any worktree, commit or push happens.
+Branches named `main`/`master` (any spelling) or equal to the job's `base`
+are refused before any worktree, commit or push happens; branch/base must be
+plain branch names (no `refs/...`, leading dash or refspec), job ids must be
+path-safe, duplicate ids/branches and empty jobs / `--parallel < 1` are
+refused up front, and a pre-existing branch is never force-reset (`-b`).
 
 Usage:
   crew.py run --jobs jobs.json [--parallel 5] [--out results.json] [--no-pr]
@@ -49,6 +52,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -79,15 +84,76 @@ def sh(cmd, cwd=None, env=None, timeout=120, check=False):
     return p
 
 
+MAX_JOBS = 100
+MAX_JOBS_BYTES = 1024 * 1024
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_ref(name, what: str) -> str:
+    """A plain branch name only: no refs/... spelling, dash, refspec, HEAD."""
+    if not isinstance(name, str) or not name or len(name) > 200 \
+            or not _REF_RE.match(name) or ".." in name or "//" in name \
+            or name.endswith(("/", ".")) or name.lower() == "head" \
+            or name.startswith("refs/"):
+        raise ValueError(f"refusing {what} {name!r}: not a plain branch name")
+    for part in name.split("/"):
+        if part.startswith(".") or part.lower().endswith(".lock"):
+            raise ValueError(f"refusing {what} {name!r}: not a plain branch name")
+    return name
+
+
 def validate_branch(branch: str, base: str) -> str:
-    """Refuse protected branches (main/master) and branch == base."""
-    b = (branch or "").strip()
-    if not b:
-        raise ValueError("branch must not be empty")
-    if b in PROTECTED_BRANCHES or b == (base or "").strip():
+    """Refuse protected branches (main/master, any spelling) and branch == base.
+
+    Both names must be plain branch names, so `refs/heads/main`, a leading
+    dash (option injection) or a `src:dst` refspec can never reach
+    `git worktree add` / `git push` and be force-reset or misparsed.
+    """
+    b = _validate_ref(branch, "branch")
+    base = _validate_ref(base, "base")
+    if b.lower() in PROTECTED_BRANCHES or b == base:
         raise ValueError(
             f"refusing to use branch {b!r}: protected branch or equal to base {base!r}")
     return b
+
+
+def validate_job_id(jid) -> str:
+    """Job ids become worktree/log path components: path-safe charset only."""
+    if not isinstance(jid, str) or not _JOB_ID_RE.match(jid) \
+            or ".." in jid or jid.endswith("."):
+        raise ValueError(f"refusing job id {jid!r}: not a path-safe id")
+    return jid
+
+
+def validate_jobs(jobs, parallel) -> None:
+    """Validate the whole jobs file before any worktree is created.
+
+    Duplicate ids/branches would race in parallel on the same worktree, log
+    and branch; empty jobs / --parallel < 1 must fail cleanly, not crash
+    the thread pool after partial setup.
+    """
+    if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
+        raise ValueError(f"--parallel must be >= 1, got {parallel!r}")
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("jobs must be a non-empty list")
+    if len(jobs) > MAX_JOBS:
+        raise ValueError(f"too many jobs: {len(jobs)} > {MAX_JOBS}")
+    ids, branches = set(), set()
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise ValueError(f"job must be an object, got {job!r}")
+        jid = validate_job_id(job.get("id"))
+        if not isinstance(job.get("engine"), str) or not job["engine"]:
+            raise ValueError(f"job {jid!r}: engine must be a non-empty string")
+        branch = validate_branch(job.get("branch", f"crew/{jid}"),
+                                 job.get("base", "main"))
+        if jid.casefold() in ids:
+            raise ValueError(f"duplicate job id {jid!r}")
+        if branch.casefold() in branches:
+            raise ValueError(f"duplicate branch {branch!r}")
+        ids.add(jid.casefold())
+        branches.add(branch.casefold())
 
 
 def safe_git(wt: Path, *argv: str, timeout: float = 60, env: dict | None = None):
@@ -150,17 +216,28 @@ def run_job(job: dict, args) -> dict:
     res = {"id": jid, "engine": engine, "model": model, "branch": branch, "repo": repo,
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     try:
+        jid = validate_job_id(jid)
         branch = validate_branch(branch, base)
+        base = _validate_ref(base, "base")
     except ValueError as e:
         res["error"] = str(e)
         res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         return res
+    res["branch"] = branch
+    log_path = str(Path(args.log_dir) / f"{jid}.log")
+    dc_log = Path(args.log_dir) / f"{jid}.donecheck.log"
+    if Path(args.log_dir).is_symlink() or Path(log_path).is_symlink() \
+            or dc_log.is_symlink():
+        res["error"] = f"refusing symlinked log path under {args.log_dir}"
+        res["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return res
     wt = Path(args.worktree_root) / jid
-    if wt.exists():
+    if os.path.lexists(wt):  # incl. broken symlink, which exists() misses
         res["error"] = f"worktree dir exists: {wt}"
         return res
     wt.parent.mkdir(parents=True, exist_ok=True)
-    p = sh(["git", "-C", repo, *GIT_SAFE, "worktree", "add", "-B", branch, str(wt), base],
+    # -b, never -B: refuse to force-reset a pre-existing branch.
+    p = sh(["git", "-C", repo, *GIT_SAFE, "worktree", "add", "-b", branch, str(wt), base],
            timeout=120)
     if p.returncode != 0:
         res["error"] = f"git worktree add failed: {p.stderr[-500:]}"
@@ -180,7 +257,6 @@ def run_job(job: dict, args) -> dict:
         prompt = job.get("prompt", "")
     session = f"crew-{jid}"
     cmd, env, allow, oc_auth = engine_spec(engine, model, prompt, session)
-    log_path = str(Path(args.log_dir) / f"{jid}.log")
     Path(args.log_dir).mkdir(parents=True, exist_ok=True)
     meta = run_sandbox(wt, cmd, allow=allow, env=env, opencode_auth=oc_auth,
                        timeout=timeout, job_id=f"crew-{jid}", quiet=True, log_path=log_path)
@@ -248,7 +324,8 @@ def run_job(job: dict, args) -> dict:
             res["push_error"] = f"refused: {e}"
         else:
             head = f"{args.head_owner}:{branch}"
-            push = safe_git(wt, "push", "-u", "origin", branch,
+            push = safe_git(wt, "push", "-u", "origin",
+                            f"refs/heads/{branch}:refs/heads/{branch}",
                             timeout=180, env={"GH_ALLOW_MUTATIONS": "1"})
             res["pushed"] = push.returncode == 0
             if not res["pushed"]:
@@ -286,7 +363,18 @@ def main():
     r.add_argument("--head-owner", default="Woozyrabbit")
     a = ap.parse_args()
 
-    jobs = json.loads(Path(a.jobs).read_text(encoding="utf-8"))["jobs"]
+    try:
+        raw = Path(a.jobs).read_bytes()
+        if len(raw) > MAX_JOBS_BYTES:
+            raise ValueError(f"jobs file too large: {len(raw)} > {MAX_JOBS_BYTES} bytes")
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("jobs file must be a JSON object with a 'jobs' list")
+        jobs = doc.get("jobs")
+        validate_jobs(jobs, a.parallel)
+    except (OSError, ValueError) as e:
+        print(f"crew: refusing to run: {e}", file=sys.stderr, flush=True)
+        return 2
     n = min(a.parallel, 5, len(jobs))
     print(f"crew: {len(jobs)} job(s), {n} parallel sandboxed worker(s)", flush=True)
     results = []

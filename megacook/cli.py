@@ -139,9 +139,28 @@ def _node_http_status(exc):
     return int(m.group(1)) if m else None
 
 
+# Node register/heartbeat/leave replies are small JSON objects. Anything
+# larger is a buggy or hostile endpoint, not a node answer, so the client
+# never buffers more than this (same bound as remote_queue's MAX_BODY_BYTES).
+_MAX_NODE_REPLY_BYTES = 256 * 1024
+
+
 def _node_http_json(method, url, token, body=None, timeout=10):
     import urllib.error
     import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        """Refuse redirects: tokens go only to the operator-chosen router.
+
+        Returning None makes urllib raise HTTPError for the 30x instead of
+        following it, so the join token (Authorization header) and node
+        token (JSON body) can never be forwarded to a redirect target the
+        operator did not choose.
+        """
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     data = None if body is None else json.dumps(body).encode()
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -149,17 +168,29 @@ def _node_http_json(method, url, token, body=None, timeout=10):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # ProxyHandler({}) so ambient http_proxy/https_proxy env can never route
+    # the tokens through a proxy the operator did not choose for megacook.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_NODE_REPLY_BYTES + 1)
     except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            obj = json.loads(raw.decode() or "{}")
-        except Exception:
-            obj = {"error": raw.decode(errors="replace")}
-        raise RuntimeError(f"HTTP {e.code}: {obj}") from None
-    return json.loads(raw.decode() or "{}")
+        # Never echo the upstream body: it may contain the tokens or
+        # terminal escape sequences, and heartbeat prints this to stderr
+        # every retry. The status alone drives _node_http_status (403/404).
+        raise RuntimeError(f"HTTP {e.code}: request failed") from None
+    if len(raw) > _MAX_NODE_REPLY_BYTES:
+        raise RuntimeError(
+            f"node reply too large (over {_MAX_NODE_REPLY_BYTES} bytes); "
+            "refusing")
+    try:
+        obj = json.loads(raw.decode() or "{}")
+    except (ValueError, RecursionError):
+        raise RuntimeError("node reply is not valid JSON; refusing") from None
+    if not isinstance(obj, dict):
+        raise RuntimeError("node reply is not a JSON object; refusing")
+    return obj
 
 
 def _node_config(args):

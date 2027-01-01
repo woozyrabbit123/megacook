@@ -686,3 +686,167 @@ class Inflight:
         if slot["error"] is not None:
             raise slot["error"]
         return copy.deepcopy(slot["result"])
+
+
+# -- prune report (read-only) ---------------------------------------------------
+# ResponseCache(directory=...) deletes expired/corrupt files on load and
+# `megacook cache clear` deletes everything; neither can answer "how much
+# would pruning reclaim" first. prune_report() scans a persistent cache
+# directory without constructing ResponseCache: it creates/deletes nothing,
+# follows no symlinks, returns no keys or cached bodies, and bounds its scan.
+# A record counts live/expired only if ResponseCache._load would accept it
+# (strict JSON, private regular file, filename bound to its key, usable
+# body); anything _load would discard is corrupt/reclaimable here too, so
+# the report never calls reclaimable bytes live. The one _load rule not
+# mirrored is the TTL window: the report has no configured TTL, so a
+# far-future expiry counts live.
+def prune_report(directory, *, now=None, limit=10000) -> dict:
+    if isinstance(now, bool) or (now is not None
+                                 and not isinstance(now, (int, float))):
+        raise ValueError("now must be a finite timestamp")
+    moment = time.time() if now is None else float(now)
+    if not math.isfinite(moment):
+        # A NaN/inf clock would silently report every expired file as live.
+        raise ValueError("now must be a finite timestamp")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    limit = max(1, min(limit, 1_000_000))
+    root = Path(directory).expanduser() if directory else None
+    out = {"directory": str(root) if root else None, "exists": False,
+           "files": 0, "live": 0, "expired": 0, "corrupt": 0, "other": 0,
+           "bytes_total": 0, "bytes_reclaimable": 0,
+           "oldest_expiry": None, "next_expiry": None, "truncated": False,
+           "deletes_nothing": True, "creates_nothing": True}
+    if root is None:
+        return out
+    # Open the directory itself with O_NOFOLLOW and scan/open entries
+    # relative to that fd: a root swapped for a symlink after a path check
+    # must not redirect the scan, and entries cannot escape the opened dir.
+    try:
+        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return out
+    try:
+        out["exists"] = True
+        try:
+            names = []
+            with os.scandir(root_fd) as it:
+                for entry in it:
+                    names.append(entry.name)
+                    if len(names) > limit:
+                        break
+            names.sort()
+        except OSError:
+            out["exists"] = False
+            return out
+        for name in names:
+            if out["files"] + out["other"] >= limit:
+                out["truncated"] = True
+                break
+            try:
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                out["files"] += 1
+                out["corrupt"] += 1
+                continue
+            if not stat.S_ISREG(info.st_mode) or not name.endswith(".json") \
+                    or len(name) <= len(".json"):
+                out["other"] += 1
+                continue
+            out["files"] += 1
+            size = info.st_size
+            try:
+                if size > 16 * 1024 * 1024:
+                    raise ValueError("cache record too large to inspect")
+                # O_NOFOLLOW + O_NONBLOCK + a bounded read on the opened fd:
+                # an entry swapped for a symlink/FIFO/huge file after stat
+                # must not be followed, block the scan, or be read unbounded.
+                fd = os.open(name, os.O_RDONLY
+                             | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+                try:
+                    opened = os.fstat(fd)
+                    size = opened.st_size
+                    if not stat.S_ISREG(opened.st_mode) \
+                            or opened.st_nlink != 1 \
+                            or size > 16 * 1024 * 1024:
+                        raise ValueError("unusable cache record file")
+                    chunks, total = [], 0
+                    while total <= 16 * 1024 * 1024:
+                        chunk = os.read(fd, min(65536,
+                                                16 * 1024 * 1024 + 1 - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    if total > 16 * 1024 * 1024:
+                        raise ValueError("cache record too large to inspect")
+                finally:
+                    os.close(fd)
+
+                def _reject_constant(constant):
+                    raise ValueError(f"non-finite JSON constant {constant}")
+
+                def _reject_duplicates(pairs):
+                    obj = {}
+                    for key, item in pairs:
+                        if key in obj:
+                            raise ValueError("duplicate key in cache record")
+                        obj[key] = item
+                    return obj
+
+                record = json.loads(b"".join(chunks).decode("utf-8"),
+                                    parse_constant=_reject_constant,
+                                    object_pairs_hook=_reject_duplicates)
+                if not isinstance(record, dict):
+                    raise ValueError("unusable cache record")
+                key, expires, value = (record["key"], record["expires"],
+                                       record["value"])
+                body = value.get("body") if isinstance(value, dict) else None
+                if not isinstance(key, str) or not key \
+                        or name != hashlib.sha256(key.encode()).hexdigest() \
+                        + ".json" \
+                        or isinstance(expires, bool) \
+                        or not isinstance(expires, (int, float)) \
+                        or not math.isfinite(expires) \
+                        or not isinstance(body, dict) \
+                        or body.get("error") or not body.get("choices"):
+                    raise ValueError("unusable cache record")
+                expires = float(expires)
+            except Exception:  # noqa: BLE001 - corrupt cache is a count
+                out["corrupt"] += 1
+                out["bytes_total"] += size
+                out["bytes_reclaimable"] += size
+                continue
+            out["bytes_total"] += size
+            if expires <= moment:
+                out["expired"] += 1
+                out["bytes_reclaimable"] += size
+                if out["oldest_expiry"] is None \
+                        or expires < out["oldest_expiry"]:
+                    out["oldest_expiry"] = expires
+            else:
+                out["live"] += 1
+                if out["next_expiry"] is None or expires < out["next_expiry"]:
+                    out["next_expiry"] = expires
+        return out
+    finally:
+        os.close(root_fd)
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.cache prune-report DIRECTORY`` (read-only)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.cache")
+    sub = parser.add_subparsers(dest="command", required=True)
+    pr = sub.add_parser("prune-report",
+                        help="expired/corrupt/reclaimable bytes; deletes nothing")
+    pr.add_argument("directory")
+    args = parser.parse_args(argv)
+    print(json.dumps(prune_report(args.directory), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

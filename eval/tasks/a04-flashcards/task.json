@@ -15,6 +15,38 @@
           ["if (known) quiz.correct += 1;", "quiz.correct += 1; /* mutant: every card scored right */"]
         ],
         "expect_fail": ["a04-flashcards-grading-advances-and-scores"]
+      },
+      {
+        "id": "grade-after-finish",
+        "file": "index.html",
+        "replace": [
+          ["if (!quiz || quiz.finished || !quiz.revealed) return;", "if (!quiz) return; /* mutant: grading after finish still scores */"]
+        ],
+        "expect_fail": ["a04-flashcards-grading-after-finish-is-ignored"]
+      },
+      {
+        "id": "restart-no-reset",
+        "file": "index.html",
+        "replace": [
+          ["quiz = { index: 0, correct: 0, revealed: false, finished: false };", "if (quiz) { quiz.finished = false; quiz.revealed = false; } else { quiz = { index: 0, correct: 0, revealed: false, finished: false }; } /* mutant: restart keeps stale index/score */"]
+        ],
+        "expect_fail": ["a04-flashcards-quiz-restart-resets-score"]
+      },
+      {
+        "id": "empty-deck-crash",
+        "file": "index.html",
+        "replace": [
+          ["    if (cards.length === 0) {\n      quiz = null;\n      renderQuiz();\n      return;\n    }", "    /* mutant: no empty-deck guard, cards[0].front throws */"]
+        ],
+        "expect_fail": ["a04-flashcards-quiz-start-empty-deck"]
+      },
+      {
+        "id": "wrong-answer-prefix",
+        "file": "index.html",
+        "replace": [
+          ["setText(\"quiz-answer\", quiz.revealed ? card.back : \"\");", "setText(\"quiz-answer\", quiz.revealed ? \"1\" + card.back : \"\"); /* mutant: wrong answer containing the right digit */"]
+        ],
+        "expect_fail": ["a04-flashcards-quiz-hides-answer-until-reveal"]
       }
     ]
   }

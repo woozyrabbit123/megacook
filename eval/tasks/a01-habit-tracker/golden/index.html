@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Habit Tracker</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; line-height: 1.4; }
+  main { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 8px; }
+  form { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+  input { flex: 1 1 180px; min-width: 0; padding: 8px; font-size: 1rem; }
+  button { padding: 8px 12px; font-size: 1rem; cursor: pointer; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid #8884; }
+  .habit-name { flex: 1 1 auto; overflow-wrap: anywhere; }
+  [data-testid="habit-streak"] { white-space: nowrap; font-size: 0.9rem; opacity: 0.85; }
+  .done { text-decoration: line-through; opacity: 0.7; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Habit Tracker</h1>
+  <p>Done today: <strong data-testid="done-count">0</strong></p>
+  <form id="add-form">
+    <input data-testid="habit-input" id="habit-input" placeholder="New habit" autocomplete="off" aria-label="New habit">
+    <button data-testid="habit-add" type="submit">Add</button>
+  </form>
+  <ul id="habit-list" aria-label="Habits"></ul>
+</main>
+<script>
+(function () {
+  "use strict";
+  var KEY = "habit-tracker-v1";
+  var habits = load();
+
+  function pad(n) { return String(n).padStart(2, "0"); }
+  function dateStr(d) {
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  }
+  var today = dateStr(new Date());
+
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(habits)); } catch (e) {}
+  }
+
+  function streakFor(habit) {
+    var set = {};
+    (habit.days || []).forEach(function (d) { set[d] = true; });
+    var cursor = new Date(today + "T00:00:00");
+    if (!set[today]) {
+      cursor.setDate(cursor.getDate() - 1);
+      if (!set[dateStr(cursor)]) return 0;
+    }
+    var n = 0;
+    while (set[dateStr(cursor)]) {
+      n += 1;
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return n;
+  }
+
+  function render() {
+    var list = document.getElementById("habit-list");
+    list.innerHTML = "";
+    var doneCount = 0;
+    habits.forEach(function (habit) {
+      var done = (habit.days || []).indexOf(today) !== -1;
+      if (done) doneCount += 1;
+
+      var li = document.createElement("li");
+      li.setAttribute("data-testid", "habit-row");
+      li.setAttribute("data-id", habit.id);
+
+      var name = document.createElement("span");
+      name.className = "habit-name" + (done ? " done" : "");
+      name.textContent = habit.name;
+
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("data-testid", "habit-tick");
+      btn.setAttribute("aria-pressed", done ? "true" : "false");
+      btn.textContent = done ? "Done" : "Mark done";
+      btn.addEventListener("click", function () {
+        toggleToday(habit.id);
+      });
+
+      var streak = document.createElement("span");
+      streak.setAttribute("data-testid", "habit-streak");
+      streak.textContent = streakFor(habit) + " day streak";
+
+      li.appendChild(name);
+      li.appendChild(btn);
+      li.appendChild(streak);
+      list.appendChild(li);
+    });
+    document.querySelector('[data-testid="done-count"]').textContent = String(doneCount);
+  }
+
+  function toggleToday(id) {
+    habits.forEach(function (habit) {
+      if (habit.id !== id) return;
+      habit.days = Array.isArray(habit.days) ? habit.days : [];
+      var i = habit.days.indexOf(today);
+      if (i === -1) habit.days.push(today);
+      else habit.days.splice(i, 1);
+    });
+    save();
+    render();
+  }
+
+  function addHabit(rawName) {
+    var name = String(rawName || "").trim();
+    if (!name) return;
+    habits.push({ id: "h" + Date.now() + Math.random().toString(36).slice(2, 6), name: name, days: [] });
+    save();
+    render();
+  }
+
+  document.getElementById("add-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var input = document.getElementById("habit-input");
+    addHabit(input.value);
+    input.value = "";
+    input.focus();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

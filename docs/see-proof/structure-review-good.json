@@ -1,0 +1,69 @@
+{
+  "stage": "see_review",
+  "verdict": "PASS",
+  "model_verdict": "PASS",
+  "deterministic_verdict": "PASS",
+  "overridden_by_deterministic": false,
+  "mode": "structure",
+  "vision": false,
+  "vision_error": null,
+  "target": "router:auto",
+  "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "Page shows heading 'Split the bill' and a one-line explanation",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Page structure shows h1: 'Split the bill' and visible text includes 'Add what each person paid and see who owes whom.' at both desktop and mobile"
+    },
+    {
+      "id": "A2",
+      "check": "Form has labelled Description text field, Amount number field, Paid by select (Ana, Ben), and Add expense button",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Page structure shows controls: input[Dinner]; input[60]; select[Ana Ben]; button[Add expense] and visible text 'Description Amount Paid by Ana Ben Add expense' at both viewports"
+    },
+    {
+      "id": "A3",
+      "check": "Desktop layout fits viewport, no horizontal scrollbar, all content fully visible",
+      "verdict": "pass",
+      "where": "desktop",
+      "evidence": "Desktop page structure: horizontal_overflow: False (scrollWidth 1280 vs viewport 1280), clipped text: none, offscreen elements: none, covered controls: none, low-contrast text: none"
+    },
+    {
+      "id": "A4",
+      "check": "Mobile layout is single column, fits viewport, no horizontal scrollbar, all content fully visible",
+      "verdict": "pass",
+      "where": "mobile",
+      "evidence": "Mobile page structure: horizontal_overflow: False (scrollWidth 390 vs viewport 390), clipped text: none, offscreen elements: none, covered controls: none, low-contrast text: none"
+    },
+    {
+      "id": "A5",
+      "check": "Main flow adds expense and shows correct list and balances",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Main flow 10/10 steps passed at both viewports; desktop_after and mobile_after page structures show 'Expenses Dinner (Ana) $60.00' and balances 'Total spent $60.00 Ana is owed $30.00 Ben owes $30.00'"
+    },
+    {
+      "id": "A6",
+      "check": "No console errors or uncaught page errors",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Console errors (0 distinct), Uncaught page errors (0), Failed requests (0)"
+    }
+  ],
+  "issues": [],
+  "deterministic_issues": [],
+  "attempts": [
+    {
+      "target": "router:auto",
+      "ok": true,
+      "round": 1,
+      "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+      "seconds": 4.25
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:49Z",
+  "spec_chars": 1199
+}

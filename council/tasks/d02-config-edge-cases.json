@@ -1,0 +1,76 @@
+{
+ "id": "d02-config-edge-cases",
+ "type": "design",
+ "title": "megacook config edge cases: predict which candidate edits validate",
+ "source": "megacook/config.py validate(), _extra_providers(), _loopback_http_host(), check_free() + the shipped megacook/config.toml template",
+ "evidence_kind": "live_code_outcome",
+ "prompt": "You are reviewing candidate edits to megacook's router config. Validation runs in megacook/config.py against the shipped megacook/config.toml template (which already contains [providers.openrouter], [providers.groq], [providers.cloudflare], [providers.gemini], [providers.cohere], [providers.zai]; it has no [extra_providers] table and no [roles] table).\n\nRelevant validation code (verbatim excerpts, ... marks omitted code):\n\ndef _loopback_http_host(host: str) -> bool:\n    \"\"\"Accepted: a literal loopback IP (127.0.0.0/8 or ::1), or the literal name \"localhost\"\n    when every address it resolves to is loopback. Every other hostname is refused, because\n    DNS can be re-pointed after the check (rebinding) — a name is not proof that the next\n    connection still lands on the loopback interface.\"\"\"\n    h = host.strip(\"[]\").lower()\n    try:\n        return ipaddress.ip_address(h).is_loopback\n    except ValueError:\n        pass\n    if h != \"localhost\":\n        return False\n    ...  # getaddrinfo(localhost) must all be loopback\n\ndef _extra_providers(cfg: dict) -> dict:\n    extra = cfg.get(\"extra_providers\", {})\n    for name, base in extra.items():\n        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):\n            raise ConfigError(f\"extra_providers: invalid provider name {name!r}\")\n        if name in PAID_PROVIDERS:                      # PAID_PROVIDERS = {\"nous\"}\n            raise ConfigError(f\"extra_providers: {name} is a paid provider and is refused\")\n        if name in OFFICIAL:                            # openrouter, groq, cloudflare, gemini, cohere, zai\n            raise ConfigError(f\"extra_providers: {name} is a built-in provider and cannot be redefined\")\n        base = base.rstrip(\"/\")\n        parts = urllib.parse.urlsplit(base)\n        if (parts.scheme not in (\"http\", \"https\") or not parts.hostname\n                or parts.username or parts.password\n                or parts.query or parts.fragment or \"@\" in base or \"\\\\\" in base\n                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in base)):\n            raise ConfigError(\n                f\"extra_providers.{name} must be an https base URL with no credentials, query or fragment\")\n        if parts.scheme == \"http\" and not _loopback_http_host(parts.hostname):\n            raise ConfigError(\n                f\"extra_providers.{name}: plain HTTP is only allowed for loopback (127.0.0.1 or ::1); \"\n                \"use https or a literal loopback IP\")\n        out[name] = base\n    return out\n\ndef validate(cfg: dict) -> dict:\n    ...\n    # roles: every role table is checked like this\n    for name, rc in roles.items():\n        if \"max_output_tokens\" in rc:\n            _int(rc, \"max_output_tokens\", 1, 10_000_000)\n        if \"model\" in rc and (not isinstance(rc[\"model\"], str) or not rc[\"model\"].strip()):\n            raise ConfigError(f\"roles.{name}.model must be a model id string\")\n        if \"reasoning_effort\" in rc and rc[\"reasoning_effort\"] not in (\n                \"low\", \"medium\", \"high\", \"minimal\", \"none\"):\n            raise ConfigError(f\"roles.{name}.reasoning_effort must be low/medium/high/none\")\n\n    allowed = {**OFFICIAL, **_extra_providers(cfg)}\n    for name, p in providers.items():\n        ...\n        raw_base = p.get(\"base_url\")\n        if not isinstance(raw_base, str):\n            raise ConfigError(f\"{name}.base_url must be a string\")\n        base = raw_base.rstrip(\"/\")\n        if base != allowed[name]:\n            raise ConfigError(f\"{name}: base_url must be the verified endpoint {allowed[name]}\")\n        p[\"base_url\"] = base\n        for m in p.get(\"models\", []):\n            check_free(name, m, extra=allowed)\n            # check_free: model id must be a non-empty string without whitespace, and\n            # model.get(\"free\") must be exactly True. Only openrouter requires the id to\n            # end in \":free\". FREE_IDS allowlists exist only for cohere and zai.\n            _int(m, \"rpm\")\n            _int(m, \"daily\")\n\n\nEach candidate edit A-F is appended to the otherwise valid shipped template and validated on its own by config.validate(). Decide for each whether it is ACCEPTED or REFUSED. If refused, give one distinctive word (3+ letters, lowercase) that appears in the ConfigError message that will be raised (for example \"loopback\"); if accepted give an empty keyword string.\n\nCandidate A:\n[extra_providers]\nlab = \"http://[::1]:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://[::1]:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n\nCandidate B:\n[extra_providers]\nlab = \"http://127.0.0.1.nip.io:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://127.0.0.1.nip.io:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n\nCandidate C:\n[extra_providers]\nnous = \"https://inference-api.nousresearch.com/v1\"\n\nCandidate D:\n[extra_providers]\nlab = \"https://api.lab.example/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"https://other.example/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n\nCandidate E:\n[roles.fast]\nmodel = \"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free\"\nreasoning_effort = \"minimal\"\n\nCandidate F:\n[extra_providers]\nlab = \"https://user:pass@api.lab.example/v1\"\n",
+ "answer_hint": "JSON shape: {\"A\": {\"accepted\": true|false, \"keyword\": \"<word or empty>\"}, \"B\": {...}, \"C\": {...}, \"D\": {...}, \"E\": {...}, \"F\": {...}}",
+ "ground_truth": "Running megacook.config.validate() on the shipped template plus each candidate: A is ACCEPTED (http://[::1]:8755/v1 is a literal IPv6 loopback address, and an extra provider's model id does not need a :free suffix); B is REFUSED with 'extra_providers.lab: plain HTTP is only allowed for loopback ...' (keyword: loopback) because only a literal loopback IP or the literal name localhost is accepted — 127.0.0.1.nip.io is not; C is REFUSED with 'extra_providers: nous is a paid provider and is refused' (keyword: paid); D is REFUSED with 'lab: base_url must be the verified endpoint https://api.lab.example/v1' (keyword: verified or endpoint) because [providers.lab].base_url must equal the URL declared in [extra_providers]; E is ACCEPTED because the reasoning_effort tuple includes \"minimal\" even though the error message text does not mention it; F is REFUSED with 'extra_providers.lab must be an https base URL with no credentials, query or fragment' (keyword: credentials).",
+ "oracle": {
+  "A": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "B": {
+   "accepted": false,
+   "keyword": "loopback"
+  },
+  "C": {
+   "accepted": false,
+   "keyword": "paid"
+  },
+  "D": {
+   "accepted": false,
+   "keyword": "verified"
+  },
+  "E": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "F": {
+   "accepted": false,
+   "keyword": "credential"
+  }
+ },
+ "wrong": {
+  "A": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "B": {
+   "accepted": false,
+   "keyword": "loopback"
+  },
+  "C": {
+   "accepted": false,
+   "keyword": "paid"
+  },
+  "D": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "E": {
+   "accepted": false,
+   "keyword": "reasoning_effort"
+  },
+  "F": {
+   "accepted": false,
+   "keyword": "credential"
+  }
+ },
+ "verify": {
+  "kind": "config_predictions",
+  "params": {
+   "base_template": "megacook/config.toml",
+   "cases": {
+    "A": "[extra_providers]\nlab = \"http://[::1]:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://[::1]:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n",
+    "B": "[extra_providers]\nlab = \"http://127.0.0.1.nip.io:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://127.0.0.1.nip.io:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n",
+    "C": "[extra_providers]\nnous = \"https://inference-api.nousresearch.com/v1\"\n",
+    "D": "[extra_providers]\nlab = \"https://api.lab.example/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"https://other.example/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"llama-3-8b\"\nfree = true\nrpm = 5\ndaily = 100\n",
+    "E": "[roles.fast]\nmodel = \"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free\"\nreasoning_effort = \"minimal\"\n",
+    "F": "[extra_providers]\nlab = \"https://user:pass@api.lab.example/v1\"\n"
+   }
+  }
+ }
+}

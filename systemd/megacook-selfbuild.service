@@ -1,0 +1,32 @@
+[Unit]
+Description=megacook self-build service (builds megacook from plain requests in its inbox)
+Wants=network-online.target
+After=network-online.target megacook-router.service
+# Stop crash loops: at most 5 starts per 5 minutes.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+OnFailure=megacook-alert@%n.service
+
+[Service]
+# Persistent by construction: the loop only exits on SIGTERM, a crash or OOM is
+# restarted 5 s later, and every build stage is checkpointed before the next one
+# starts, so a restarted process resumes the job it was running.  Installed with
+# `systemctl --user enable --now`, so a reboot brings it back.
+Type=simple
+EnvironmentFile=-%h/.config/megacook/env
+ExecStart=%h/.local/share/megacook/venv/bin/megacook selfbuild serve --state %h/.local/state/megacook-selfbuild --repo %h/bigz-work/mc-main --base upstream/main --base-branch main --pr-repo woozyrabbit123/megacook
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+# systemd watchdog: WATCHDOG=1 every 15 s from a background thread, so a long
+# model call cannot trip it; a dead or wedged service stops ticking and is
+# restarted.  The same tick rewrites <state>/service.heartbeat (cross-heartbeat
+# for anything that cannot see the notify socket).
+NotifyAccess=main
+WatchdogSec=180
+NoNewPrivileges=true
+UMask=0077
+ExecStopPost=-%h/.local/share/megacook/venv/bin/megacook --config %h/.config/megacook/config.toml record-crash --unit %n
+
+[Install]
+WantedBy=default.target

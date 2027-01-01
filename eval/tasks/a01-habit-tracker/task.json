@@ -1,0 +1,21 @@
+{
+  "id": "a01-habit-tracker",
+  "kind": "app",
+  "title": "Habit tracker",
+  "fixture": null,
+  "prompt": "Build a habit tracker as a single static web page: write `index.html` (inline CSS/JS is fine; no build step, no external network resources, no CDN, no frameworks). It must let the user type a habit name and add it, list today's habits, tick a habit done for today (clicking again unticks it), show each habit's current streak in days and a count of habits done today, and save everything in localStorage so it survives a reload; blank names are rejected. For automated grading the page must expose these `data-testid` hooks: `habit-input` (text input), `habit-add` (add button), `habit-row` (one per habit; its text includes the habit name), `habit-tick` (toggle button inside each row), `habit-streak` (element inside each row whose text contains the streak number), `done-count` (element whose text contains today's done count). The page must render cleanly at 1280x800 and at 390px wide (no horizontal overflow) with zero console errors.",
+  "grader": { "type": "node-run", "script": "grade/run.mjs" },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "persist-broken",
+        "file": "index.html",
+        "replace": [
+          ["try { localStorage.setItem(KEY, JSON.stringify(habits)); } catch (e) {}", "/* mutant: persistence disabled */"]
+        ],
+        "expect_fail": ["a01-habit-tracker-survives-reload"]
+      }
+    ]
+  }
+}

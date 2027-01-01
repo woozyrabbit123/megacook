@@ -1,0 +1,176 @@
+{
+  "stage": "see_review",
+  "verdict": "FAIL",
+  "model_verdict": "FAIL",
+  "deterministic_verdict": "FAIL",
+  "overridden_by_deterministic": false,
+  "mode": "vision",
+  "vision": true,
+  "vision_error": null,
+  "target": "direct-gemini:gemini-3.5-flash-lite",
+  "model": "gemini-3.5-flash-lite",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "The page shows the heading 'Split the bill' and a one-line explanation under it.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Heading 'Split the bill' and explanation 'Add what each person paid and see who owes whom.' are visible."
+    },
+    {
+      "id": "A2",
+      "check": "A form offers a labelled text field 'Description', a labelled number field 'Amount', a labelled select 'Paid by' (Ana, Ben) and a button labelled 'Add expense'.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "All specified form fields and button are present and correctly labelled."
+    },
+    {
+      "id": "A3",
+      "check": "Desktop (1280 wide): the layout is readable and fits the viewport \u2014 no horizontal scrollbar, and every label, heading, button and balance is fully visible.",
+      "verdict": "pass",
+      "where": "desktop",
+      "evidence": "No horizontal overflow, fully readable, layout fits desktop viewport."
+    },
+    {
+      "id": "A4",
+      "check": "Mobile (390 wide): the layout is a single column and fits the viewport \u2014 no horizontal scrollbar, and every label, heading, button and balance is fully visible.",
+      "verdict": "pass",
+      "where": "mobile",
+      "evidence": "Single column layout, fits mobile viewport without horizontal overflow."
+    },
+    {
+      "id": "A5",
+      "check": "Main flow: enter Description 'Dinner', Amount '60', Paid by 'Ana', press 'Add expense'. The Expenses list shows 'Dinner' and '$60.00', balances show totals.",
+      "verdict": "fail",
+      "where": "both",
+      "evidence": "Machine report shows steps 6-9 failed because 'Dinner', '$60.00', and updated balances were not found on the page after clicking 'Add expense'."
+    },
+    {
+      "id": "A6",
+      "check": "No console errors and no uncaught page errors occur while the page loads or during the main flow.",
+      "verdict": "fail",
+      "where": "both",
+      "evidence": "Console error 'addExpense: cannot read balance of undefined' and uncaught page errors 'Cannot read properties of null (reading 'breakRender')' occurred."
+    }
+  ],
+  "issues": [
+    {
+      "severity": "blocker",
+      "where": "page",
+      "what": "Uncaught page error 'Cannot read properties of null (reading 'breakRender')' and console error during add expense flow.",
+      "evidence": "Machine evidence reports page errors and console errors preventing expense addition."
+    },
+    {
+      "severity": "blocker",
+      "where": "both",
+      "what": "Main flow fails to add and display expenses or update balances.",
+      "evidence": "Machine evidence steps 6-9 failed (text not found for 'Dinner', '$60.00', and updated balances)."
+    }
+  ],
+  "deterministic_issues": [
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 6 (expect_text) failed: AssertionError: text not found on page: 'Dinner'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 7 (expect_text) failed: AssertionError: text not found on page: '$60.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 8 (expect_text) failed: AssertionError: text not found on page: 'Ana is owed $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 9 (expect_text) failed: AssertionError: text not found on page: 'Ben owes $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 6 (expect_text) failed: AssertionError: text not found on page: 'Dinner'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 7 (expect_text) failed: AssertionError: text not found on page: '$60.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 8 (expect_text) failed: AssertionError: text not found on page: 'Ana is owed $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 9 (expect_text) failed: AssertionError: text not found on page: 'Ben owes $30.00'"
+    },
+    {
+      "kind": "page_error",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "Cannot read properties of null (reading 'breakRender')"
+    },
+    {
+      "kind": "page_error",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "Cannot read properties of null (reading 'breakRender')"
+    },
+    {
+      "kind": "console_error",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "addExpense: cannot read balance of undefined"
+    },
+    {
+      "kind": "console_error",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "addExpense: cannot read balance of undefined"
+    }
+  ],
+  "attempts": [
+    {
+      "target": "router:gemini/gemini-3.5-flash-lite",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:gemini/gemini-3.5-flash-lite: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/nvidia/nemotron-3.5-super-vl:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 1.85,
+      "error": "router:openrouter/nvidia/nemotron-3.5-super-vl:free: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/google/gemma-4-31b-it:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/google/gemma-4-31b-it:free: HTTP 503"
+    },
+    {
+      "target": "direct-gemini:gemini-3.5-flash-lite",
+      "ok": true,
+      "round": 1,
+      "model": "gemini-3.5-flash-lite",
+      "seconds": 3.6
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:12Z",
+  "spec_chars": 1199
+}

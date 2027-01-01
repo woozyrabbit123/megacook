@@ -1,0 +1,90 @@
+{
+  "stage": "see_review",
+  "verdict": "PASS",
+  "model_verdict": "PASS",
+  "deterministic_verdict": "PASS",
+  "overridden_by_deterministic": false,
+  "mode": "vision",
+  "vision": true,
+  "vision_error": null,
+  "target": "direct-gemini:gemini-3.5-flash-lite",
+  "model": "gemini-3.5-flash-lite",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "The page shows the heading 'Split the bill' and a one-line explanation under it.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Visible in all desktop and mobile screenshots ('Split the bill' heading with explanation 'Add what each person paid and see who owes whom.')."
+    },
+    {
+      "id": "A2",
+      "check": "A form offers a labelled text field 'Description', a labelled number field 'Amount', a labelled select 'Paid by' (Ana, Ben) and a button labelled 'Add expense'.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Visible in screenshots showing form inputs with labels 'Description', 'Amount', 'Paid by', and button 'Add expense'."
+    },
+    {
+      "id": "A3",
+      "check": "Desktop (1280 wide): layout is readable, fits viewport, no horizontal scrollbar, fully visible elements.",
+      "verdict": "pass",
+      "where": "desktop",
+      "evidence": "Image 1 and 2 show a clean desktop layout fitting within 1280 wide viewport with no clipped elements."
+    },
+    {
+      "id": "A4",
+      "check": "Mobile (390 wide): single column layout, fits viewport, no horizontal scrollbar, fully visible elements.",
+      "verdict": "pass",
+      "where": "mobile",
+      "evidence": "Image 3 and 4 show a single column layout fitting within 390 wide mobile viewport cleanly."
+    },
+    {
+      "id": "A5",
+      "check": "Main flow: enter Description 'Dinner', Amount '60', Paid by 'Ana', press 'Add expense'. Expenses list shows 'Dinner' and '$60.00', and balances show 'Total spent' '$60.00', 'Ana is owed' '$30.00' and ",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Image 2 and 4 (after state) show Expenses list containing 'Dinner (Ana)' and '$60.00', with balances: Total spent $60.00, Ana is owed $30.00, Ben owes $30.00."
+    },
+    {
+      "id": "A6",
+      "check": "No console errors and no uncaught page errors occur while the page loads or during the main flow.",
+      "verdict": "pass",
+      "where": "page",
+      "evidence": "Machine evidence reports 0 console errors and 0 uncaught page errors."
+    }
+  ],
+  "issues": [],
+  "deterministic_issues": [],
+  "attempts": [
+    {
+      "target": "router:gemini/gemini-3.5-flash-lite",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:gemini/gemini-3.5-flash-lite: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/nvidia/nemotron-3.5-super-vl:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/nvidia/nemotron-3.5-super-vl:free: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/google/gemma-4-31b-it:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.0,
+      "error": "router:openrouter/google/gemma-4-31b-it:free: HTTP 503"
+    },
+    {
+      "target": "direct-gemini:gemini-3.5-flash-lite",
+      "ok": true,
+      "round": 1,
+      "model": "gemini-3.5-flash-lite",
+      "seconds": 5.23
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:26Z",
+  "spec_chars": 1199
+}

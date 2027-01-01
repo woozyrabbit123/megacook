@@ -5,17 +5,23 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import subprocess
+import sys
 import threading
 import urllib.request
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from .hooks import kill_and_reap
 from .router import NoRedirect, remaining_capacity
 
 log = logging.getLogger("megacook")
+
+# Bounded grace for reaping a timed-out adapter command; see hooks.kill_and_reap.
+_REAP_TIMEOUT_SECONDS = 5.0
 
 
 class WorkerAdapter(Protocol):
@@ -49,6 +55,9 @@ class GenericAdapter:
         self.kind = self.cfg["type"]
         self.timeout = cfg.get("adapter_timeout_seconds", 15)
         self.secret_names = cfg.get("_secret_names", [])
+        # The adapter never sets more workers than the configured ceiling: a
+        # hardcoded 8 here silently capped configs that legitimately ask for more.
+        self.max_workers = cfg.get("_max_workers", 8)
 
     def validate(self):
         field = "command" if self.kind == "command" else "url"
@@ -82,8 +91,7 @@ class GenericAdapter:
             try:
                 stdout, _ = proc.communicate(timeout=self.timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
+                kill_and_reap(proc, _REAP_TIMEOUT_SECONDS)
                 raise RuntimeError(f"adapter {name} timed out") from None
             if proc.returncode:
                 raise RuntimeError(f"adapter {name} exited with status {proc.returncode}")
@@ -121,8 +129,8 @@ class GenericAdapter:
         return parse_count(self._call("current_workers"), self.cfg["current_workers"].get("json_path", ""))
 
     def set_workers(self, n):
-        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 8:
-            raise ValueError("worker count must be an integer between 0 and 8")
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= self.max_workers:
+            raise ValueError(f"worker count must be an integer between 0 and {self.max_workers}")
         self._call("set_workers", n)
 
 
@@ -136,37 +144,157 @@ def make_adapter(cfg) -> WorkerAdapter:
     hidden = set()
     for p in cfg.get("providers", {}).values():
         hidden.update(p[k] for k in ("api_key_env", "account_id_env") if k in p)
-    adapter = GenericAdapter({**a, "_secret_names": sorted(hidden)})
+    heartbeat = cfg.get("heartbeat") or {}
+    if heartbeat.get("secret_env"):
+        hidden.add(heartbeat["secret_env"])
+    hidden.add("MEGACOOK_HEARTBEAT_SECRET")
+    adapter = GenericAdapter({**a, "_secret_names": sorted(hidden),
+                              "_max_workers": a["max_workers"]})
     adapter.validate()
     return adapter
 
 
+def _macos_run(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+
+def _is_finite_non_negative(value) -> bool:
+    """True only for a real, finite, non-negative measurement.
+
+    Bool, non-numeric, nan/inf, negative and overflowing (e.g. 10**400)
+    values are not measurements: comparisons against them are silently
+    False, which would disable the RAM/load brakes instead of engaging
+    them.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number >= 0
+
+
+def _parse_size_mb(raw: str):
+    """'2048.00M' / '512K' / '2G' (sysctl vm.swapusage units) -> MiB."""
+    raw = raw.strip()
+    scale = {"K": 1 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+    result = None
+    for suffix in ("T", "G", "M", "K"):
+        if raw.endswith(suffix):
+            try:
+                result = float(raw[:-1]) * scale[suffix]
+            except ValueError:
+                return None
+            break
+    else:
+        try:
+            result = float(raw) / (1024.0 * 1024.0)  # bare bytes
+        except ValueError:
+            return None
+    # 'infM' / 'nanM' / '1e999M' parse as floats but are not sizes.
+    return result if math.isfinite(result) else None
+
+
+def read_memory_darwin(run=None):
+    """macOS memory figures in the same shape as read_memory().
+
+    Total from ``sysctl hw.memsize``; swap from ``sysctl vm.swapusage``;
+    "available" approximates Linux MemAvailable as free + inactive +
+    speculative + purgeable pages reported by ``vm_stat``.
+    """
+    run = run or _macos_run
+    try:
+        total = run(["sysctl", "-n", "hw.memsize"])
+        if total.returncode != 0:
+            raise RuntimeError("sysctl hw.memsize failed")
+        total_mb = int((total.stdout or "").strip()) / (1024.0 * 1024.0)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError(f"cannot read macOS memory: {exc}") from None
+    swap_total = swap_free = 0.0
+    try:
+        swap = run(["sysctl", "-n", "vm.swapusage"])
+        body = swap.stdout or ""
+        m = re.search(r"total\s*=\s*(\S+)", body)
+        if m and _parse_size_mb(m.group(1)) is not None:
+            swap_total = _parse_size_mb(m.group(1))
+        m = re.search(r"free\s*=\s*(\S+)", body)
+        if m and _parse_size_mb(m.group(1)) is not None:
+            swap_free = _parse_size_mb(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    available = None
+    try:
+        stats = run(["vm_stat"])
+        text = stats.stdout or ""
+        page = re.search(r"page size of (\d+) bytes", text)
+        page_size = int(page.group(1)) if page else 16384
+        wanted = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
+        pages = 0
+        seen = 0
+        for line in text.splitlines():
+            key, _, rest = line.partition(":")
+            if key.strip() in wanted:
+                digits = "".join(ch for ch in rest if ch.isdigit())
+                if digits:
+                    pages += int(digits)
+                    seen += 1
+        if stats.returncode == 0 and seen:
+            available = pages * page_size / (1024.0 * 1024.0)
+    except (OSError, subprocess.SubprocessError):
+        available = None
+    if available is None:
+        available = max(0.0, total_mb - 2048.0)
+    return {"available_mb": available, "total_mb": total_mb,
+            "swap_total_mb": swap_total, "swap_free_mb": swap_free}
+
+
 def read_memory(path="/proc/meminfo"):
+    if path == "/proc/meminfo" and not Path(path).exists() and sys.platform == "darwin":
+        return read_memory_darwin()
     values = {}
     for line in Path(path).read_text().splitlines():
         key, _, rest = line.partition(":")
         parts = rest.split()
         if parts:
-            values[key] = int(parts[0]) / 1024.0
+            try:
+                values[key] = int(parts[0]) / 1024.0
+            except (OverflowError, ValueError):
+                raise RuntimeError(f"invalid memory figure in {path}") from None
     if "MemAvailable" not in values:
         raise RuntimeError("MemAvailable missing from /proc/meminfo")
     return {
         "available_mb": values["MemAvailable"],
+        "total_mb": values.get("MemTotal", 0.0),
         "swap_total_mb": values.get("SwapTotal", 0.0),
         "swap_free_mb": values.get("SwapFree", 0.0),
     }
 
 
+def read_loadavg(path="/proc/loadavg"):
+    """One-minute load average, or None when the host does not expose it."""
+    try:
+        load = float(Path(path).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    # A nan/inf/negative reading is not a measurement; reporting it would
+    # make `load > max_load` False and silently disable the load brake.
+    return load if _is_finite_non_negative(load) else None
+
+
 class Autoscaler:
-    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None):
+    def __init__(self, cfg, store, adapter=None, memory=read_memory, env=None, ramp_on_start=False,
+                 loadavg=read_loadavg):
         self.cfg = cfg
         self.a = cfg["autoscaler"]
         self.store = store
         self.adapter = adapter
         self.memory = memory
         self.env = env
+        self.loadavg = loadavg
         self.pending_direction = 0
         self.pending_count = 0
+        self.ramp_pending = bool(ramp_on_start)
 
     def reset(self):
         self.pending_direction = 0
@@ -184,6 +312,18 @@ class Autoscaler:
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ValueError("adapter returned an invalid count")
             mem = self.memory()
+            # Validate the memory figures like the adapter counts: a
+            # non-finite/bool/negative figure must fail closed (no scaling
+            # this cycle), not crash math.floor mid-tick or make the RAM
+            # brake / swap-pressure comparisons silently False.
+            # total_mb is optional (older callers omit it); the rest are not.
+            if not isinstance(mem, dict):
+                raise ValueError("memory reader returned an invalid result")
+            for key in ("available_mb", "total_mb", "swap_total_mb", "swap_free_mb"):
+                if key == "total_mb" and key not in mem:
+                    continue
+                if not _is_finite_non_negative(mem.get(key)):
+                    raise ValueError(f"memory figure {key} is invalid")
         except Exception:
             self.reset()
             raise
@@ -209,12 +349,57 @@ class Autoscaler:
         desired = max(a["min_workers"], min(a["max_workers"], demand))
         target = min(desired, safety)
 
+        # Optional automatic back-off brakes. Each key is opt-in: absent means
+        # the brake is disabled, so older configs keep their exact behaviour.
+        brakes = []
+        ram_used_fraction = None
+        if mem.get("total_mb"):
+            ram_used_fraction = 1.0 - mem["available_mb"] / mem["total_mb"]
+            if a.get("ram_brake_fraction") is not None and ram_used_fraction >= a["ram_brake_fraction"]:
+                brakes.append("ram")
+        load1 = None
+        if a.get("max_load") is not None:
+            raw_load = self.loadavg()
+            if raw_load is not None:
+                if not _is_finite_non_negative(raw_load):
+                    # Fail closed: an unreadable-as-a-number load (nan/inf/
+                    # negative/bool) engages the brake instead of disabling
+                    # it. load1 stays None so the decision stays valid JSON.
+                    brakes.append("load")
+                else:
+                    load1 = raw_load
+                    if load1 > a["max_load"]:
+                        brakes.append("load")
+        recent_rate_limits = None
+        if a.get("rate_limit_brake") is not None:
+            recent_rate_limits = self.store.recent_rate_limits(
+                a.get("rate_limit_window_seconds", 600))
+            if recent_rate_limits >= a["rate_limit_brake"]:
+                brakes.append("rate_limits")
+        if brakes:
+            # At most halve the pool, never below one worker, and cut now
+            # instead of waiting out the scale-down hysteresis.
+            target = min(target, max(1, current // 2))
+
         apply = False
         reason = "unchanged"
-        if target == current:
+        restart_ramp = False
+        if self.ramp_pending:
+            # After a process restart, start at the floor and ramp up later so a
+            # restart storm cannot immediately restore a large worker pool.
+            restart_ramp = True
+            target = min(target, a["min_workers"])
+            self.ramp_pending = False
+            if target != current:
+                apply, reason = True, "restart ramp: start low"
+            else:
+                reason = "restart ramp: already low"
             self.reset()
-        elif target < current and current > safety:
-            apply, reason = True, "immediate safety or ceiling reduction"
+        elif target == current:
+            self.reset()
+        elif target < current and (current > safety or brakes):
+            apply, reason = True, ("immediate brake: " + ",".join(brakes)) if brakes else (
+                "immediate safety or ceiling reduction")
             self.reset()
         else:
             direction = 1 if target > current else -1
@@ -235,6 +420,11 @@ class Autoscaler:
             "ram_cap": ram_cap, "quota_cap": quota_cap,
             "remaining_daily_requests": remaining, "swap_pressure": swap_pressure,
             "reserve_mb": reserve, "apply": apply, "applied": False, "reason": reason,
+            "restart_ramp": restart_ramp,
+            "brakes": brakes, "ram_used_fraction": (
+                round(ram_used_fraction, 4) if ram_used_fraction is not None else None),
+            "load1": round(load1, 2) if load1 is not None else None,
+            "recent_rate_limits": recent_rate_limits,
         }
         if apply and not dry:
             self.adapter.set_workers(target)

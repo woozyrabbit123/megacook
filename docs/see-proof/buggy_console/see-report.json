@@ -1,0 +1,699 @@
+{
+  "stage": "see",
+  "url": "tests/fixtures/see/buggy_console.html",
+  "generated_at": "2026-12-30T05:20:06Z",
+  "playwright_version": "1.66.1",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844
+    }
+  },
+  "screenshots": {
+    "desktop": "docs/see-proof/buggy_console/shot-desktop.png",
+    "desktop_after": "docs/see-proof/buggy_console/shot-desktop-after.png",
+    "mobile": "docs/see-proof/buggy_console/shot-mobile.png",
+    "mobile_after": "docs/see-proof/buggy_console/shot-mobile-after.png"
+  },
+  "flow": {
+    "desktop": [
+      {
+        "index": 0,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Split the bill",
+        "ms": 1
+      },
+      {
+        "index": 1,
+        "op": "expect_visible",
+        "ok": true,
+        "error": null,
+        "ms": 6
+      },
+      {
+        "index": 2,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#desc",
+        "ms": 6
+      },
+      {
+        "index": 3,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#amount",
+        "ms": 6
+      },
+      {
+        "index": 4,
+        "op": "select",
+        "ok": true,
+        "error": null,
+        "selector": "#payer",
+        "ms": 4
+      },
+      {
+        "index": 5,
+        "op": "click",
+        "ok": true,
+        "error": null,
+        "selector": "#add",
+        "ms": 22
+      },
+      {
+        "index": 6,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Dinner'",
+        "text": "Dinner",
+        "ms": 1
+      },
+      {
+        "index": 7,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: '$60.00'",
+        "text": "$60.00",
+        "ms": 0
+      },
+      {
+        "index": 8,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Ana is owed $30.00'",
+        "text": "Ana is owed $30.00",
+        "ms": 0
+      },
+      {
+        "index": 9,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Ben owes $30.00'",
+        "text": "Ben owes $30.00",
+        "ms": 0
+      }
+    ],
+    "mobile": [
+      {
+        "index": 0,
+        "op": "expect_text",
+        "ok": true,
+        "error": null,
+        "text": "Split the bill",
+        "ms": 0
+      },
+      {
+        "index": 1,
+        "op": "expect_visible",
+        "ok": true,
+        "error": null,
+        "ms": 3
+      },
+      {
+        "index": 2,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#desc",
+        "ms": 7
+      },
+      {
+        "index": 3,
+        "op": "fill",
+        "ok": true,
+        "error": null,
+        "selector": "#amount",
+        "ms": 5
+      },
+      {
+        "index": 4,
+        "op": "select",
+        "ok": true,
+        "error": null,
+        "selector": "#payer",
+        "ms": 5
+      },
+      {
+        "index": 5,
+        "op": "click",
+        "ok": true,
+        "error": null,
+        "selector": "#add",
+        "ms": 18
+      },
+      {
+        "index": 6,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Dinner'",
+        "text": "Dinner",
+        "ms": 1
+      },
+      {
+        "index": 7,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: '$60.00'",
+        "text": "$60.00",
+        "ms": 1
+      },
+      {
+        "index": 8,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Ana is owed $30.00'",
+        "text": "Ana is owed $30.00",
+        "ms": 0
+      },
+      {
+        "index": 9,
+        "op": "expect_text",
+        "ok": false,
+        "error": "AssertionError: text not found on page: 'Ben owes $30.00'",
+        "text": "Ben owes $30.00",
+        "ms": 0
+      }
+    ]
+  },
+  "flow_steps": 10,
+  "console_errors": [
+    {
+      "viewport": "desktop",
+      "at": "flow",
+      "text": "addExpense: cannot read balance of undefined"
+    },
+    {
+      "viewport": "mobile",
+      "at": "flow",
+      "text": "addExpense: cannot read balance of undefined"
+    }
+  ],
+  "console_warnings": [],
+  "page_errors": [
+    {
+      "viewport": "desktop",
+      "at": "flow",
+      "text": "Cannot read properties of null (reading 'breakRender')"
+    },
+    {
+      "viewport": "mobile",
+      "at": "flow",
+      "text": "Cannot read properties of null (reading 'breakRender')"
+    }
+  ],
+  "failed_requests": [],
+  "structure": {
+    "desktop": {
+      "url": "tests/fixtures/see/buggy_console.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "scrollWidth": 1280,
+        "scrollHeight": 800,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 337,
+            "y": 183,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 224
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 337,
+            "y": 261,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 302
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 337,
+            "y": 339,
+            "width": 606,
+            "height": 42,
+            "right": 943,
+            "bottom": 381
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 337,
+            "y": 393,
+            "width": 606,
+            "height": 43,
+            "right": 943,
+            "bottom": 436
+          }
+        }
+      ],
+      "clipped": [],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    },
+    "desktop_after": {
+      "url": "tests/fixtures/see/buggy_console.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "document": {
+        "scrollWidth": 1280,
+        "scrollHeight": 800,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 337,
+            "y": 183,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 224
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 337,
+            "y": 261,
+            "width": 606,
+            "height": 41,
+            "right": 943,
+            "bottom": 302
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 337,
+            "y": 339,
+            "width": 606,
+            "height": 42,
+            "right": 943,
+            "bottom": 381
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 337,
+            "y": 393,
+            "width": 606,
+            "height": 43,
+            "right": 943,
+            "bottom": 436
+          }
+        }
+      ],
+      "clipped": [],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    },
+    "mobile": {
+      "url": "tests/fixtures/see/buggy_console.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "scrollWidth": 390,
+        "scrollHeight": 844,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 29,
+            "y": 192,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 233
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 29,
+            "y": 270,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 311
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 29,
+            "y": 348,
+            "width": 332,
+            "height": 42,
+            "right": 361,
+            "bottom": 390
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 29,
+            "y": 402,
+            "width": 332,
+            "height": 43,
+            "right": 361,
+            "bottom": 445
+          }
+        }
+      ],
+      "clipped": [],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    },
+    "mobile_after": {
+      "url": "tests/fixtures/see/buggy_console.html",
+      "title": "Split the bill",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document": {
+        "scrollWidth": 390,
+        "scrollHeight": 844,
+        "horizontal_overflow": false
+      },
+      "headings": [
+        {
+          "tag": "h1",
+          "text": "Split the bill"
+        },
+        {
+          "tag": "h2",
+          "text": "Add an expense"
+        },
+        {
+          "tag": "h2",
+          "text": "Expenses"
+        },
+        {
+          "tag": "h2",
+          "text": "Who owes whom"
+        }
+      ],
+      "controls": [
+        {
+          "tag": "input",
+          "path": "input#desc",
+          "text": "Dinner",
+          "id": "desc",
+          "name": "desc",
+          "type": "text",
+          "box": {
+            "x": 29,
+            "y": 192,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 233
+          }
+        },
+        {
+          "tag": "input",
+          "path": "input#amount",
+          "text": "60",
+          "id": "amount",
+          "name": "amount",
+          "type": "number",
+          "box": {
+            "x": 29,
+            "y": 270,
+            "width": 332,
+            "height": 41,
+            "right": 361,
+            "bottom": 311
+          }
+        },
+        {
+          "tag": "select",
+          "path": "select#payer",
+          "text": "Ana Ben",
+          "id": "payer",
+          "name": "payer",
+          "type": null,
+          "box": {
+            "x": 29,
+            "y": 348,
+            "width": 332,
+            "height": 42,
+            "right": 361,
+            "bottom": 390
+          }
+        },
+        {
+          "tag": "button",
+          "path": "button#add",
+          "text": "Add expense",
+          "id": "add",
+          "name": null,
+          "type": "submit",
+          "box": {
+            "x": 29,
+            "y": 402,
+            "width": 332,
+            "height": 43,
+            "right": 361,
+            "bottom": 445
+          }
+        }
+      ],
+      "clipped": [],
+      "offscreen": [],
+      "covered": [],
+      "low_contrast": [],
+      "text": "Split the bill Add what each person paid and see who owes whom. Add an expense Description Amount Paid by Ana Ben Add expense Expenses Nothing yet. Who owes whom Total spent $0.00 Ana is owed $0.00 Ben owes $0.00"
+    }
+  },
+  "issues": [
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 6 (expect_text) failed: AssertionError: text not found on page: 'Dinner'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 7 (expect_text) failed: AssertionError: text not found on page: '$60.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 8 (expect_text) failed: AssertionError: text not found on page: 'Ana is owed $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "step 9 (expect_text) failed: AssertionError: text not found on page: 'Ben owes $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 6 (expect_text) failed: AssertionError: text not found on page: 'Dinner'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 7 (expect_text) failed: AssertionError: text not found on page: '$60.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 8 (expect_text) failed: AssertionError: text not found on page: 'Ana is owed $30.00'"
+    },
+    {
+      "kind": "flow_step_failed",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "step 9 (expect_text) failed: AssertionError: text not found on page: 'Ben owes $30.00'"
+    },
+    {
+      "kind": "page_error",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "Cannot read properties of null (reading 'breakRender')"
+    },
+    {
+      "kind": "page_error",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "Cannot read properties of null (reading 'breakRender')"
+    },
+    {
+      "kind": "console_error",
+      "severity": "blocker",
+      "where": "desktop",
+      "detail": "addExpense: cannot read balance of undefined"
+    },
+    {
+      "kind": "console_error",
+      "severity": "blocker",
+      "where": "mobile",
+      "detail": "addExpense: cannot read balance of undefined"
+    }
+  ],
+  "deterministic_verdict": "FAIL",
+  "ok": false
+}

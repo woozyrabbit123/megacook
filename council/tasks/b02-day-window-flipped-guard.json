@@ -1,0 +1,67 @@
+{
+ "id": "b02-day-window-flipped-guard",
+ "type": "bug",
+ "title": "megacook day_window returns the wrong daily quota window",
+ "source": "megacook/store.py day_window (single-operator mutation of the shipped function)",
+ "evidence_kind": "behavioural_checks",
+ "prompt": "Bug report — megacook quota bookkeeping (Python 3.11+, stdlib only).\n\nContract: day_window(now, tz, reset) returns the (start, end) timestamps of the daily quota window in timezone `tz` that starts at `reset` (HH:MM) and contains `now`. If `now` is before today's reset boundary it belongs to the window that started on the previous day at `reset`. Days that cross a DST change are 23 or 25 hours long.\n\nReported behaviour with the code below: with tz=\"UTC\" and reset=\"06:30\", at 2026-12-29T08:00:00Z it returns the window starting 2026-12-28T06:30:00Z instead of 2026-12-29T06:30:00Z, and at 2026-12-29T05:00:00Z it returns the window starting 2026-12-29T06:30:00Z instead of 2026-12-28T06:30:00Z.\n\nThe function as shipped (lines numbered; use these numbers in your answer):\n\n  1| def day_window(now: float, tz: str = \"UTC\", reset: str = \"00:00\") -> tuple[float, float]:\n  2|     zone = ZoneInfo(tz)\n  3|     today = datetime.fromtimestamp(now, zone).date()\n  4|     hh, mm = map(int, reset.split(\":\"))\n  5| \n  6|     def boundary(d):\n  7|         return datetime(d.year, d.month, d.day, hh, mm, tzinfo=zone).timestamp()\n  8| \n  9|     if now > boundary(today):\n 10|         today -= timedelta(days=1)\n 11|     return boundary(today), boundary(today + timedelta(days=1))\n\nExactly one line is wrong.",
+ "answer_hint": "JSON shape: {\"line\": <int>, \"old\": \"<exact current text of that line>\", \"new\": \"<replacement line text>\"}",
+ "ground_truth": "Line 9 must read `    if now < boundary(today):`. The shipped line uses `>` which is inverted: when now is after today's boundary it wrongly subtracts a day, and when now is before the boundary it fails to. With `<`: stz UTC reset 06:30 at 2026-12-29T08:00:00Z gives [2026-12-29T06:30:00Z, 2026-12-30T06:30:00Z]; at 2026-12-29T05:00:00Z gives [2026-12-28T06:30:00Z, 2026-12-29T06:30:00Z]; on 2026-03-08 in America/Los_Angeles (DST start) the day is 23 hours long; and at an exact boundary instant `now` is inside the new window. Any other single-line change is wrong unless it satisfies all four checks.",
+ "oracle": {
+  "line": 9,
+  "old": "    if now > boundary(today):",
+  "new": "    if now < boundary(today):"
+ },
+ "wrong": {
+  "line": 9,
+  "old": "    if now > boundary(today):",
+  "new": "    if now <= boundary(today):"
+ },
+ "verify": {
+  "kind": "bug_py_behaviour",
+  "params": {
+   "snippet": "def day_window(now: float, tz: str = \"UTC\", reset: str = \"00:00\") -> tuple[float, float]:\n    zone = ZoneInfo(tz)\n    today = datetime.fromtimestamp(now, zone).date()\n    hh, mm = map(int, reset.split(\":\"))\n\n    def boundary(d):\n        return datetime(d.year, d.month, d.day, hh, mm, tzinfo=zone).timestamp()\n\n    if now > boundary(today):\n        today -= timedelta(days=1)\n    return boundary(today), boundary(today + timedelta(days=1))\n",
+   "checks": [
+    {
+     "claim": "UTC reset 06:30, now 08:00Z -> window starts 06:30Z the same day",
+     "desc": "2026-12-29T08:00:00Z tz=UTC reset=06:30",
+     "now": "2026-12-29T08:00:00+00:00",
+     "tz": "UTC",
+     "reset": "06:30",
+     "start_iso": "2026-12-29T06:30:00+00:00",
+     "duration_s": 86400,
+     "contains_now": true
+    },
+    {
+     "claim": "UTC reset 06:30, now 05:00Z -> window started 06:30Z the previous day",
+     "desc": "2026-12-29T05:00:00Z tz=UTC reset=06:30",
+     "now": "2026-12-29T05:00:00+00:00",
+     "tz": "UTC",
+     "reset": "06:30",
+     "start_iso": "2026-12-28T06:30:00+00:00",
+     "duration_s": 86400,
+     "contains_now": true
+    },
+    {
+     "claim": "DST start day in America/Los_Angeles is a 23-hour window",
+     "desc": "2026-03-08T12:00:00Z tz=America/Los_Angeles reset=00:00",
+     "now": "2026-03-08T12:00:00+00:00",
+     "tz": "America/Los_Angeles",
+     "reset": "00:00",
+     "duration_s": 82800,
+     "contains_now": true
+    },
+    {
+     "claim": "now exactly at the reset boundary belongs to the new window",
+     "desc": "2026-01-01T00:00:00Z tz=UTC reset=00:00",
+     "now": "2026-01-01T00:00:00+00:00",
+     "tz": "UTC",
+     "reset": "00:00",
+     "start_iso": "2026-01-01T00:00:00+00:00",
+     "duration_s": 86400,
+     "contains_now": true
+    }
+   ]
+  }
+ }
+}

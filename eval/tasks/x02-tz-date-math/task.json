@@ -1,0 +1,28 @@
+{
+  "id": "x02-tz-date-math",
+  "kind": "fix",
+  "title": "Fix timezone-dependent date arithmetic",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Bug report: streaks are off by one for users in timezones ahead of UTC (for example Asia/Tokyo) because date arithmetic uses local-time Date objects and formats them in UTC. Fix `src/habits.js` so `streak()`, `completionRate()` and `summary()` do timezone-independent calendar-day arithmetic on the plain YYYY-MM-DD strings. Do not change the exported API or break the tests in tests/. Acceptance (checked under TZ=Asia/Tokyo): ticks 2026-02-28..2026-03-02 give streak 3 ending 2026-03-02; ticks 2026-03-01..2026-03-02 give streak 2 with today 2026-03-03; a fully ticked 7-day window gives completionRate 1; and summary().longestStreak matches the streak for 2026-03-08..2026-03-10.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs", "env": { "TZ": "Asia/Tokyo" } },
+  "checks": [
+    { "id": "x02-streak-month-boundary", "desc": "streak counts consecutive days across a month boundary in UTC+9", "tests": ["x02: streak counts consecutive days across a month boundary"] },
+    { "id": "x02-streak-yesterday-grace", "desc": "streak stays alive when today is unticked but yesterday is ticked", "tests": ["x02: streak stays alive when today is unticked but yesterday is ticked"] },
+    { "id": "x02-completion-rate-tz", "desc": "completionRate window is correct in a UTC+9 timezone", "tests": ["x02: completionRate window is correct in a UTC+9 timezone"] },
+    { "id": "x02-summary-streak-tz", "desc": "summary longestStreak is correct in a UTC+9 timezone", "tests": ["x02: summary longestStreak is correct in a UTC+9 timezone"] }
+  ],
+  "regression": { "id": "x02-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "local-time-daybefore",
+        "file": "src/habits.js",
+        "replace": [
+          ["return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);", "const dt = new Date(y, m - 1, d); dt.setDate(dt.getDate() - 1); return dt.toISOString().slice(0, 10); /* mutant: local-time arithmetic */"]
+        ],
+        "expect_fail": ["x02-streak-month-boundary"]
+      }
+    ]
+  }
+}

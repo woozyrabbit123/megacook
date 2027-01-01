@@ -1,0 +1,29 @@
+{
+  "id": "f03-archive-restore",
+  "kind": "feature",
+  "title": "Archive and restore habits",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Feature: add archive and restore to the habit library (`src/habits.js`). Export `archiveHabit(state, habitId)`, `restoreHabit(state, habitId)` and `activeHabits(state)` (ids of non-archived habits in state order). Archived habits keep their data but are excluded from `summary()` (total, doneToday and longestStreak count only active habits), and `tick()` on an archived habit must throw an Error. Unknown habit ids throw RangeError. Do not change other exports and keep the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "f03-archive-active", "desc": "archiveHabit archives and activeHabits excludes", "tests": ["f03: archiveHabit marks the habit archived and activeHabits excludes it"] },
+    { "id": "f03-restore", "desc": "restoreHabit brings an archived habit back", "tests": ["f03: restoreHabit brings an archived habit back"] },
+    { "id": "f03-summary-excludes-archived", "desc": "summary ignores archived habits", "tests": ["f03: summary excludes archived habits from total, doneToday and longestStreak"] },
+    { "id": "f03-tick-archived-throws", "desc": "tick on an archived habit throws", "tests": ["f03: tick on an archived habit throws"] },
+    { "id": "f03-archive-isolated", "desc": "archiving one habit leaves others tickable", "tests": ["f03: archiving one habit leaves the others tickable and active"] }
+  ],
+  "regression": { "id": "f03-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "summary-counts-archived",
+        "file": "src/habits.js",
+        "replace": [
+          ["const habits = (state.habits ?? []).filter((h) => !h.archived);", "const habits = state.habits ?? []; /* mutant: archived habits counted */"]
+        ],
+        "expect_fail": ["f03-summary-excludes-archived"]
+      }
+    ]
+  }
+}

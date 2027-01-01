@@ -1,0 +1,3 @@
+include LICENSE README.md INSTALL.md
+include install.sh uninstall.sh
+recursive-include systemd *

@@ -74,7 +74,13 @@ class CheckpointError(RuntimeError):
 
 
 def _sensitive_job_key(key) -> bool:
-    k = str(key).strip().lower().replace("-", "_")
+    # Normalise camelCase/acronym and dotted spellings to snake_case first:
+    # lowercasing alone turned "accessToken" into "accesstoken", which the
+    # boundary-anchored regex below cannot match, so the credential was
+    # persisted in the on-disk job spec.
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+                    "_", str(key).strip())
+    k = re.sub(r"[^A-Za-z0-9]+", "_", spaced).strip("_").lower()
     return k in _DROP_JOB_KEYS or bool(_SENSITIVE_KEY_RE.search(k))
 
 

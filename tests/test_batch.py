@@ -654,3 +654,30 @@ def test_manifest_rejects_lone_surrogate_strings(tmp_path):
     state = _write_manifest(tmp_path, _valid_manifest(batch_id="\ud800"))
     with pytest.raises(BatchError, match="corrupt"):
         batch.load_manifest(state)
+
+
+@pytest.mark.parametrize("text", [
+    '{"version": 1, "pad": 1e999}',
+    '{"version": 1, "pad": -1e999}',
+    '{"version": 1, "results": {"a": {"status": "ok", "result": "x",'
+    ' "pad": 1e999}}, "order": ["a"]}',
+])
+def test_overflow_float_manifest_is_corrupt(tmp_path, text):
+    # Milk review #372: 1e999 loaded as inf and self-corrupted on rewrite.
+    state = _write_manifest(tmp_path, text)
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)
+
+
+@pytest.mark.parametrize("field", ["out", "input", "prompt_file", "source"])
+def test_nul_in_resume_path_field_is_corrupt(tmp_path, field):
+    state = _write_manifest(tmp_path, _valid_manifest(**{field: "/tmp/a\x00b"}))
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)
+
+
+def test_nul_in_result_string_still_loads(tmp_path):
+    manifest = _valid_manifest(results={
+        "a": {"status": "ok", "result": "model text\x00here"}})
+    state = _write_manifest(tmp_path, manifest)
+    assert batch.load_manifest(state)["results"]["a"]["result"].endswith("here")

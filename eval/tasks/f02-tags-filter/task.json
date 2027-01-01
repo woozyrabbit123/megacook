@@ -10,7 +10,10 @@
     { "id": "f02-tag-validation", "desc": "setTags rejects non-arrays and non-string entries without mutating input", "tests": ["f02: setTags rejects non-arrays and non-string entries without mutating the input"] },
     { "id": "f02-filter-by-tag", "desc": "filterByTag matches case-insensitively and keeps state order", "tests": ["f02: filterByTag is case-insensitive and returns ids in state order"] },
     { "id": "f02-filter-validation", "desc": "filterByTag rejects a non-string tag", "tests": ["f02: filterByTag rejects a non-string tag"] },
-    { "id": "f02-tags-replace", "desc": "setTags replaces and clears an existing tag list", "tests": ["f02: setTags can replace an existing tag list and clear it"] }
+    { "id": "f02-tags-replace", "desc": "setTags replaces and clears an existing tag list", "tests": ["f02: setTags can replace an existing tag list and clear it"] },
+    { "id": "f02-tag-first-seen-order", "desc": "setTags dedupes preserving first-seen order, not sorted order", "tests": ["f02: setTags preserves first-seen order, not sorted order"] },
+    { "id": "f02-filter-untagged-habits", "desc": "filterByTag skips habits that were never tagged", "tests": ["f02: filterByTag skips habits that were never tagged"] },
+    { "id": "f02-filter-empty-tag", "desc": "filterByTag returns [] for an empty or whitespace-only tag", "tests": ["f02: filterByTag returns [] for an empty or whitespace-only tag"] }
   ],
   "regression": { "id": "f02-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",
@@ -23,6 +26,22 @@
           ["const tag = raw.trim().toLowerCase();", "const tag = raw.trim(); /* mutant: no lowercase */"]
         ],
         "expect_fail": ["f02-tag-normalisation"]
+      },
+      {
+        "id": "tags-sorted-not-first-seen",
+        "file": "src/habits.js",
+        "replace": [
+          ["  habit.tags = cleaned;", "  habit.tags = [...cleaned].sort(); /* mutant: sorted, not first-seen order */"]
+        ],
+        "expect_fail": ["f02-tag-first-seen-order"]
+      },
+      {
+        "id": "filter-crashes-on-untagged",
+        "file": "src/habits.js",
+        "replace": [
+          ["    .filter((h) => (h.tags ?? []).includes(want))", "    .filter((h) => h.tags.includes(want)) /* mutant: crashes on never-tagged habits */"]
+        ],
+        "expect_fail": ["f02-filter-untagged-habits", "f02-filter-empty-tag"]
       }
     ]
   }

@@ -40,6 +40,32 @@ test("f02: filterByTag rejects a non-string tag", () => {
   assert.throws(() => lib.filterByTag(twoHabits(), null), TypeError);
 });
 
+test("f02: setTags preserves first-seen order, not sorted order", () => {
+  let s = twoHabits();
+  const id = s.habits[0].id;
+  s = lib.setTags(s, id, ["zebra", "Apple", "zebra", " mango ", "ZEBRA"]);
+  assert.deepEqual(s.habits[0].tags, ["zebra", "apple", "mango"]);
+});
+
+test("f02: filterByTag skips habits that were never tagged", () => {
+  let s = twoHabits();
+  s = lib.addHabit(s, "Run");
+  const read = s.habits[1];
+  s = lib.setTags(s, read.id, ["health"]);
+  assert.equal(s.habits[0].tags, undefined);
+  assert.equal(s.habits[2].tags, undefined);
+  assert.deepEqual(lib.filterByTag(s, "health"), [read.id]);
+  assert.deepEqual(lib.filterByTag(s, "missing"), []);
+});
+
+test("f02: filterByTag returns [] for an empty or whitespace-only tag", () => {
+  let s = twoHabits();
+  const [gym] = s.habits;
+  s = lib.setTags(s, gym.id, ["health"]);
+  assert.deepEqual(lib.filterByTag(s, ""), []);
+  assert.deepEqual(lib.filterByTag(s, "  "), []);
+});
+
 test("f02: setTags can replace an existing tag list and clear it", () => {
   let s = twoHabits();
   const id = s.habits[0].id;

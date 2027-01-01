@@ -309,9 +309,7 @@ megacook opencode models
 
 `megacook vibe plan "<request>"` turns a plain request into intake, spec.md and a
 task DAG. `--out` sets the run directory (default: state dir `/vibe/<run-id>`)
-and `--run-id` sets the run id (default: `vibe-<UTC second>-<random hex>`, claimed
-atomically under the state dir; reusing an existing run id is refused rather than
-overwriting the earlier run).
+and `--run-id` sets the run id (default: derived from time and request).
 
 ```bash
 megacook vibe plan "add a retry loop to the fetch worker"

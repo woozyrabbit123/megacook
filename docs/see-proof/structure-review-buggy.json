@@ -1,0 +1,203 @@
+{
+  "stage": "see_review",
+  "verdict": "FAIL",
+  "model_verdict": "FAIL",
+  "deterministic_verdict": "FAIL",
+  "overridden_by_deterministic": false,
+  "mode": "structure",
+  "vision": false,
+  "vision_error": null,
+  "target": "router:auto",
+  "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "Page shows heading 'Split the bill' and a one-line explanation",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Page structure shows h1: 'Split the bill' and visible text includes 'Add what each person paid and see who owes whom.' on both desktop and mobile"
+    },
+    {
+      "id": "A2",
+      "check": "Form has labelled Description text field, Amount number field, Paid by select (Ana, Ben), and Add expense button",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Page structure shows controls: input[Dinner]; input[60]; select[Ana Ben]; button[Add expense] and visible text 'Description Amount Paid by Ana Ben Add expense' on both viewports"
+    },
+    {
+      "id": "A3",
+      "check": "Desktop layout readable, fits viewport, no horizontal scrollbar, nothing clipped/covered/too faint",
+      "verdict": "fail",
+      "where": "desktop",
+      "evidence": "Machine report shows text_clipped: '$0.00' and '$60.00'/'$30.00' clipped by span#total, span#ana-amount, span#ben-amount (scroll 41-50px > box 37px); low_contrast: 'Ben owes' and amounts at 1.24:1 < 4.5:1"
+    },
+    {
+      "id": "A4",
+      "check": "Mobile layout single column, fits viewport, no horizontal scrollbar, nothing clipped/covered/too faint",
+      "verdict": "fail",
+      "where": "mobile",
+      "evidence": "Machine report shows same text_clipped and low_contrast issues on mobile and mobile_after viewports"
+    },
+    {
+      "id": "A5",
+      "check": "Main flow adds expense and shows correct list and balances",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Main flow 10/10 steps passed on both viewports; page_structure_after shows 'Expenses Dinner (Ana) $60.00' and balances 'Total spent $60.00 Ana is owed $30.00 Ben owes $30.00'"
+    },
+    {
+      "id": "A6",
+      "check": "No console errors or uncaught page errors",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Console errors (0 distinct), Uncaught page errors (0), Failed requests (0)"
+    }
+  ],
+  "issues": [
+    {
+      "severity": "major",
+      "where": "both",
+      "what": "Balance amount text is clipped in its container spans (total, ana-amount, ben-amount) \u2014 scroll width exceeds box width",
+      "evidence": "text_clipped: '$0.00' scroll 41>box 37 initially; '$60.00'/'$30.00' scroll 50>box 37 after add expense on both desktop and mobile"
+    },
+    {
+      "severity": "minor",
+      "where": "both",
+      "what": "Low contrast on 'Ben owes' label and Ben's amount text (1.24:1 vs required 4.5:1)",
+      "evidence": "low_contrast: 'Ben owes' (span#ben-label) and '$0.00'/'$30.00' (span#ben-amount) ratio 1.24:1 on both viewports"
+    }
+  ],
+  "deterministic_issues": [
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    }
+  ],
+  "attempts": [
+    {
+      "target": "router:auto",
+      "ok": true,
+      "round": 1,
+      "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+      "seconds": 3.87
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:45Z",
+  "spec_chars": 1199
+}

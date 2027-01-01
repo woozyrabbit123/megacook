@@ -1,0 +1,58 @@
+{
+ "id": "d01-free-provider-config",
+ "type": "design",
+ "title": "megacook free-only config: predict which candidate edits validate",
+ "source": "megacook/config.py validate() + the shipped megacook/config.toml template",
+ "evidence_kind": "live_code_outcome",
+ "prompt": "You are extending megacook's router config with free providers. Validation runs in megacook/config.py. The shipped template already contains [providers.openrouter], [providers.groq], [providers.cloudflare], [providers.gemini], [providers.cohere] and [providers.zai]; it has no [extra_providers] table and no [providers.nous] section.\n\nRelevant validation rules (verbatim excerpts):\n\nPAID_PROVIDERS = frozenset({\"nous\"})\n\ndef _extra_providers(cfg: dict) -> dict:\n    \"\"\"Read the optional [extra_providers] table: provider name -> https base URL\n    (plain HTTP is allowed only for loopback).\"\"\"\n    extra = cfg.get(\"extra_providers\", {})\n    ...\n    for name, base in extra.items():\n        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):\n            raise ConfigError(f\"extra_providers: invalid provider name {name!r}\")\n        if name in PAID_PROVIDERS:\n            raise ConfigError(f\"extra_providers: {name} is a paid provider and is refused\")\n        if name in OFFICIAL:\n            raise ConfigError(f\"extra_providers: {name} is a built-in provider and cannot be redefined\")\n        ...\n        parts = urllib.parse.urlsplit(base)\n        ...\n        if parts.scheme == \"http\" and not _loopback_http_host(parts.hostname):\n            raise ConfigError(\n                f\"extra_providers.{name}: plain HTTP is only allowed for loopback \"\n                \"(127.0.0.1 or ::1); use https or a literal loopback IP\"\n            )\n        out[name] = base\n    return out\n\n# then, in validate():\n    allowed = {**OFFICIAL, **_extra_providers(cfg)}\n    providers = cfg[\"providers\"]\n    for name, p in providers.items():\n        if name in PAID_PROVIDERS:\n            if not isinstance(p, dict):\n                raise ConfigError(f\"providers.{name} must be a table\")\n            if p.get(\"enabled\", True):\n                raise ConfigError(f\"{name}: paid provider refused — not on the free allowlist\")\n            continue  # disabled stanza: kept for reference, never routed\n        if name not in allowed:\n            raise ConfigError(f\"unknown provider {name}; allowed: {', '.join(OFFICIAL)}\")\n        ...\n        # base_url must equal the allowed endpoint (trailing slash ignored)\n        # every model needs free = true plus integer rpm and daily\n\nOFFICIAL = {openrouter, groq, cloudflare, gemini, cohere, zai}.  _loopback_http_host: 127.0.0.0/8, ::1 or localhost.\n\nEach candidate edit A-D below is appended to the otherwise valid shipped template and validated on its own by config.validate(). Decide for each whether it is ACCEPTED or REFUSED. If refused, give one distinctive word (3+ letters, lowercase) that appears in the ConfigError message that will be raised (for example \"loopback\"); if accepted give an empty keyword string.\n\nCandidate A:\n[extra_providers]\nlab = \"http://127.0.0.1:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://127.0.0.1:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"lab-model-1\"\nfree = true\nrpm = 5\ndaily = 100\n\nCandidate B:\n[extra_providers]\nlab = \"http://api.z.ai/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://api.z.ai/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"lab-model-1\"\nfree = true\nrpm = 5\ndaily = 100\n\nCandidate C:\n[providers.nous]\nenabled = true\nbase_url = \"https://inference-api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\nrpm = 5\ndaily = 30\n\n[[providers.nous.models]]\nid = \"hermes-4-405b:free\"\nfree = true\nrpm = 5\ndaily = 30\n\nCandidate D:\n[providers.nous]\nenabled = false\nbase_url = \"https://inference-api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\nrpm = 5\ndaily = 30\n\n[[providers.nous.models]]\nid = \"hermes-4-405b:free\"\nfree = true\nrpm = 5\ndaily = 30\n",
+ "answer_hint": "JSON shape: {\"A\": {\"accepted\": true|false, \"keyword\": \"<word or empty>\"}, \"B\": {...}, \"C\": {...}, \"D\": {...}}",
+ "ground_truth": "Running megacook.config.validate() on the shipped template plus each candidate: A is ACCEPTED (plain HTTP is allowed for loopback 127.0.0.1; extra provider name `lab` and matching base_url are valid); B is REFUSED with ConfigError 'extra_providers.lab: plain HTTP is only allowed for loopback (127.0.0.1 or ::1); use https or a literal loopback IP' (keyword: loopback); C is REFUSED with ConfigError 'nous: paid provider refused — not on the free allowlist' (keyword: paid); D is ACCEPTED because a disabled [providers.nous] stanza is tolerated.",
+ "oracle": {
+  "A": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "B": {
+   "accepted": false,
+   "keyword": "loopback"
+  },
+  "C": {
+   "accepted": false,
+   "keyword": "paid"
+  },
+  "D": {
+   "accepted": true,
+   "keyword": ""
+  }
+ },
+ "wrong": {
+  "A": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "B": {
+   "accepted": false,
+   "keyword": "loopback"
+  },
+  "C": {
+   "accepted": true,
+   "keyword": ""
+  },
+  "D": {
+   "accepted": true,
+   "keyword": ""
+  }
+ },
+ "verify": {
+  "kind": "config_predictions",
+  "params": {
+   "base_template": "megacook/config.toml",
+   "cases": {
+    "A": "[extra_providers]\nlab = \"http://127.0.0.1:8755/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://127.0.0.1:8755/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"lab-model-1\"\nfree = true\nrpm = 5\ndaily = 100\n",
+    "B": "[extra_providers]\nlab = \"http://api.z.ai/v1\"\n\n[providers.lab]\nenabled = true\nbase_url = \"http://api.z.ai/v1\"\napi_key_env = \"LAB_API_KEY\"\nrpm = 5\ndaily = 100\n\n[[providers.lab.models]]\nid = \"lab-model-1\"\nfree = true\nrpm = 5\ndaily = 100\n",
+    "C": "[providers.nous]\nenabled = true\nbase_url = \"https://inference-api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\nrpm = 5\ndaily = 30\n\n[[providers.nous.models]]\nid = \"hermes-4-405b:free\"\nfree = true\nrpm = 5\ndaily = 30\n",
+    "D": "[providers.nous]\nenabled = false\nbase_url = \"https://inference-api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\nrpm = 5\ndaily = 30\n\n[[providers.nous.models]]\nid = \"hermes-4-405b:free\"\nfree = true\nrpm = 5\ndaily = 30\n"
+   }
+  }
+ }
+}

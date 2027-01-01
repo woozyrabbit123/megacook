@@ -21,7 +21,8 @@ Two things will get a pull request closed regardless of quality:
    a free tier, do not add billing or payment code, and do not add an option that lets a
    paid model be routed.
 2. **Do not weaken the allowlist.** Every model must stay explicitly listed with
-   `free = true`, and OpenRouter/Nous model IDs must keep ending in `:free`. Do not relax
+   `free = true`, and OpenRouter model IDs must keep ending in `:free`. A provider
+   outside the built-in free allowlist (e.g. Nous) must stay refused. Do not relax
    that validation, add a wildcard or "any model" escape hatch, or disable the check for
    a provider.
 
@@ -46,8 +47,10 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 - Add or update tests for the behaviour you change. A bug fix should come with a test that
   fails before it and passes after it.
-- Run `~/.local/bin/megacook check-config` (or `python3 -m megacook --config
-  megacook/config.toml check-config`) if you touched configuration or validation.
+- If you touched configuration or validation, run `MEGACOOK_DEV_CONFIG=1 python3 -m
+  megacook --config ~/.config/megacook/dev/config.toml check-config` (make that read-only
+  copy as in the README quickstart; the checkout's `megacook/config.toml` is writable and
+  is refused).
 - Keep the change focused. One concern per pull request; unrelated cleanup belongs in its
   own pull request.
 - Match the existing style: standard library, small functions, explicit validation errors,

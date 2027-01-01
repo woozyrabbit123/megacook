@@ -1,0 +1,54 @@
+{
+  "id": "1230-212124-077a",
+  "ts": "2026-12-30T21:21:24Z",
+  "item": "",
+  "question": "Sanity check: in Python, is the assert statement stripped when running python -O? Reply with the MECHANISM/FALSIFIER/TEST/PREDICTION/CONFIDENCE shape.",
+  "rounds": 1,
+  "context_files": [],
+  "pack_chars": 220,
+  "seats": [
+    {
+      "name": "perplexity",
+      "role": "propose"
+    },
+    {
+      "name": "grok",
+      "role": "alternatives"
+    }
+  ],
+  "results": [
+    {
+      "surface": "perplexity",
+      "role": "propose",
+      "status": "answered",
+      "text": "MECHANISM: Running python -O sets __debug__ to False, and the compiler omits assert statements entirely, so they do not execute or raise (UNVERIFIED — standard Python behavior, absent from the context pack).\nFALSIFIER: If python -O -c \"assert False\" exits nonzero with an AssertionError, the mechanism is wrong.\nTEST: Run python -O -c \"assert False; print('ok')\" and check the exit code. Pass threshold: exit code 0 and stdout contains ok.\nPREDICTION: The command exits 0 and prints ok, because the assert is stripped.\nCONFIDENCE: high - this is long-documented CPython behavior tied to the -O optimization flag.\nRun the test and check the result\nPropose a falsifier for an edge case\nChallenge the confidence score\nCheck behavior with custom exception classes",
+      "sent_at": "2026-12-30T21:21:25Z",
+      "delivered": true,
+      "submit": "enter",
+      "quiet_reads": 3,
+      "screenshot": {
+        "path": "/home/big-zenith/bigz-work/jarvis-consult-evidence/runs/1230-212124-077a/screen-perplexity.png",
+        "bytes": 204998,
+        "sha256": "3a4441e6c3a82756867d00964a34da5ae538cf07ad4ae587f7085dfa5925d111"
+      }
+    },
+    {
+      "surface": "grok",
+      "role": "alternatives",
+      "status": "answered",
+      "text": "MECHANISM: UNVERIFIED: python -O/-OO sets optimize, so the compiler drops assert and __debug__ blocks. Alternatives: (1) plain if not cond: raise AssertionError(...) — differs by surviving -O; cost: verbosity; test: run both under -O and count raised exceptions (threshold: assert=0, if=1). (2) runtime if not cond and not sys.flags.optimize: raise — differs by explicit flag check; cost: call overhead; test: time 1e6 iterations (threshold: <2× plain if). (3) framework assertions",
+      "sent_at": "2026-12-30T21:21:28Z",
+      "delivered": true,
+      "submit": "click",
+      "quiet_reads": 6,
+      "screenshot": {
+        "path": "/home/big-zenith/bigz-work/jarvis-consult-evidence/runs/1230-212124-077a/screen-grok.png",
+        "bytes": 134699,
+        "sha256": "7cce1341932801d779418c70653f9658bec274613752d13cb5f897df3897a0ee"
+      }
+    }
+  ],
+  "run_dir": "/home/big-zenith/bigz-work/jarvis-consult-evidence/runs/1230-212124-077a",
+  "screens_dir": "/home/big-zenith/bigz-work/jarvis-consult-evidence/runs/1230-212124-077a",
+  "sent": true
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=megacook quota database and config backup
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/megacook/env
+ExecStart=%h/.local/share/megacook/venv/bin/megacook --config /etc/megacook/config.toml backup
+Nice=10
+MemoryMax=64M
+NoNewPrivileges=true
+UMask=0077

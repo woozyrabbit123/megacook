@@ -1,0 +1,28 @@
+{
+  "id": "x01-idempotent-tick",
+  "kind": "fix",
+  "title": "Fix duplicate ticks",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Bug report: marking the same habit done twice on the same day creates duplicate entries in that habit's tick list. Fix `src/habits.js` so `tick()` is idempotent for a date (no duplicates), `untick()` removes the date completely, distinct dates still accumulate in sorted order, and the saved JSON (`serialize`) contains each date once. Do not change the exported API or break the existing tests in tests/ (run with `node --test tests/`).",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "x01-idempotent-tick", "desc": "ticking the same date twice keeps one entry", "tests": ["x01: tick same date twice keeps one entry"] },
+    { "id": "x01-sorted-distinct", "desc": "distinct dates accumulate sorted", "tests": ["x01: distinct dates accumulate sorted"] },
+    { "id": "x01-untick-clean", "desc": "untick removes the date completely after repeated ticks", "tests": ["x01: untick after repeated ticks removes the date completely"] },
+    { "id": "x01-serialized-clean", "desc": "serialized state stores the date once", "tests": ["x01: serialize after a repeated tick stores the date once"] }
+  ],
+  "regression": { "id": "x01-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "duplicates-allowed",
+        "file": "src/habits.js",
+        "replace": [
+          ["if (!habit.ticks.includes(dateStr)) habit.ticks.push(dateStr);", "habit.ticks.push(dateStr); /* mutant: duplicates allowed */"]
+        ],
+        "expect_fail": ["x01-idempotent-tick"]
+      }
+    ]
+  }
+}

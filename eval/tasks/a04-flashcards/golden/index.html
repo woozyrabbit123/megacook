@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flashcards</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; line-height: 1.45; }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 8px; }
+  h2 { font-size: 1.05rem; margin: 18px 0 6px; }
+  input, button { font-size: 1rem; padding: 7px; box-sizing: border-box; min-width: 0; max-width: 100%; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row input { flex: 1 1 140px; }
+  button { cursor: pointer; }
+  ul { list-style: none; padding: 0; margin: 6px 0 0; }
+  li { padding: 6px 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
+  .quiz-box { border: 1px solid #8886; border-radius: 8px; padding: 10px 12px; }
+  .quiz-box p { margin: 6px 0; overflow-wrap: anywhere; }
+  .quiz-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Flashcards</h1>
+
+  <h2>Deck</h2>
+  <div class="row">
+    <input data-testid="card-front" id="card-front" placeholder="Front (question)" autocomplete="off" aria-label="Card front">
+    <input data-testid="card-back" id="card-back" placeholder="Back (answer)" autocomplete="off" aria-label="Card back">
+    <button data-testid="card-add" id="card-add" type="button">Add card</button>
+  </div>
+  <ul data-testid="card-list" id="card-list" aria-label="Cards"></ul>
+
+  <h2>Quiz</h2>
+  <div class="quiz-box">
+    <p>Question: <strong data-testid="quiz-question" id="quiz-question"></strong></p>
+    <div class="quiz-buttons">
+      <button data-testid="quiz-start" id="quiz-start" type="button">Start quiz</button>
+      <button data-testid="quiz-reveal" id="quiz-reveal" type="button">Show answer</button>
+    </div>
+    <p>Answer: <strong data-testid="quiz-answer" id="quiz-answer"></strong></p>
+    <div class="quiz-buttons">
+      <button data-testid="quiz-right" id="quiz-right" type="button">I knew it</button>
+      <button data-testid="quiz-wrong" id="quiz-wrong" type="button">I missed it</button>
+    </div>
+    <p>Score: <strong data-testid="quiz-score" id="quiz-score"></strong></p>
+  </div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var KEY = "flashcards-v1";
+  var cards = load();
+  var quiz = null; // {index, correct, revealed, finished}
+
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return [];
+      var p = JSON.parse(raw);
+      return Array.isArray(p) ? p : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(cards)); } catch (e) {}
+  }
+  function setText(id, value) {
+    var el = document.querySelector('[data-testid="' + id + '"]');
+    if (el) el.textContent = value;
+  }
+
+  function renderDeck() {
+    var list = document.getElementById("card-list");
+    list.innerHTML = "";
+    cards.forEach(function (card) {
+      var li = document.createElement("li");
+      li.setAttribute("data-testid", "card-item");
+      li.textContent = card.front + " → " + card.back;
+      list.appendChild(li);
+    });
+  }
+
+  function renderQuiz() {
+    if (!quiz) {
+      setText("quiz-question", "");
+      setText("quiz-answer", "");
+      setText("quiz-score", "");
+      return;
+    }
+    if (quiz.finished) {
+      setText("quiz-question", "");
+      setText("quiz-answer", "");
+      setText("quiz-score", quiz.correct + " / " + cards.length);
+      return;
+    }
+    var card = cards[quiz.index];
+    setText("quiz-question", card.front);
+    setText("quiz-answer", quiz.revealed ? card.back : "");
+    setText("quiz-score", "");
+  }
+
+  document.getElementById("card-add").addEventListener("click", function () {
+    var frontEl = document.getElementById("card-front");
+    var backEl = document.getElementById("card-back");
+    var front = frontEl.value.trim();
+    var back = backEl.value.trim();
+    if (!front || !back) return;
+    cards.push({ id: "c" + Date.now() + Math.random().toString(36).slice(2, 6), front: front, back: back });
+    save();
+    frontEl.value = "";
+    backEl.value = "";
+    renderDeck();
+  });
+
+  document.getElementById("quiz-start").addEventListener("click", function () {
+    if (cards.length === 0) {
+      quiz = null;
+      renderQuiz();
+      return;
+    }
+    quiz = { index: 0, correct: 0, revealed: false, finished: false };
+    renderQuiz();
+  });
+
+  document.getElementById("quiz-reveal").addEventListener("click", function () {
+    if (!quiz || quiz.finished) return;
+    quiz.revealed = true;
+    renderQuiz();
+  });
+
+  function grade(known) {
+    if (!quiz || quiz.finished || !quiz.revealed) return;
+    if (known) quiz.correct += 1;
+    quiz.index += 1;
+    quiz.revealed = false;
+    if (quiz.index >= cards.length) {
+      quiz.index = cards.length - 1;
+      quiz.finished = true;
+    }
+    renderQuiz();
+  }
+  document.getElementById("quiz-right").addEventListener("click", function () { grade(true); });
+  document.getElementById("quiz-wrong").addEventListener("click", function () { grade(false); });
+
+  renderDeck();
+  renderQuiz();
+})();
+</script>
+</body>
+</html>

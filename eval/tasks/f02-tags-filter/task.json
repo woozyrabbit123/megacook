@@ -1,0 +1,29 @@
+{
+  "id": "f02-tags-filter",
+  "kind": "feature",
+  "title": "Habit tags and filtering",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Feature: add tags to the habit library (`src/habits.js`). Export `setTags(state, habitId, tags)` and `filterByTag(state, tag)`. `setTags` stores a tag list on the habit: trim each tag, lowercase it, drop empties, dedupe preserving first-seen order; reject non-arrays or non-string entries with TypeError without mutating the input. `filterByTag` returns the ids (in state order) of habits whose stored tags include the given tag (trimmed, lowercased); reject non-string tags with TypeError. Do not change existing exports and keep the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "f02-tag-normalisation", "desc": "setTags trims, lowercases, drops empties and dedupes", "tests": ["f02: setTags trims, lowercases, drops empties and dedupes"] },
+    { "id": "f02-tag-validation", "desc": "setTags rejects non-arrays and non-string entries without mutating input", "tests": ["f02: setTags rejects non-arrays and non-string entries without mutating the input"] },
+    { "id": "f02-filter-by-tag", "desc": "filterByTag matches case-insensitively and keeps state order", "tests": ["f02: filterByTag is case-insensitive and returns ids in state order"] },
+    { "id": "f02-filter-validation", "desc": "filterByTag rejects a non-string tag", "tests": ["f02: filterByTag rejects a non-string tag"] },
+    { "id": "f02-tags-replace", "desc": "setTags replaces and clears an existing tag list", "tests": ["f02: setTags can replace an existing tag list and clear it"] }
+  ],
+  "regression": { "id": "f02-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "tags-not-lowercased",
+        "file": "src/habits.js",
+        "replace": [
+          ["const tag = raw.trim().toLowerCase();", "const tag = raw.trim(); /* mutant: no lowercase */"]
+        ],
+        "expect_fail": ["f02-tag-normalisation"]
+      }
+    ]
+  }
+}

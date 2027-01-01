@@ -1,0 +1,230 @@
+{
+ "schema": "council-rollup/1",
+ "generated_at": "2026-12-30T07:19:51Z",
+ "rows_total": 8,
+ "tasks_scored": 6,
+ "totals": {
+  "council_wins": 0,
+  "solo_wins": 0,
+  "ties": 6,
+  "council_win_rate_all_tasks": 0.0,
+  "council_win_rate_decisive": null,
+  "mean_score": {
+   "solo": 1.0,
+   "council": 1.0
+  },
+  "agree_rate": 0.8333,
+  "blind_grader_agreement_rate": 1.0
+ },
+ "cost": {
+  "free_only": true,
+  "usd": 0.0,
+  "calls": {
+   "solo": 6,
+   "council": 18,
+   "grader": 6
+  },
+  "calls_per_win": {
+   "solo": null,
+   "council": null
+  },
+  "seconds": {
+   "council": 87.14,
+   "solo": 19.66,
+   "grader": 83.64
+  },
+  "seconds_per_win": {
+   "solo": null,
+   "council": null
+  },
+  "usd_per_win": null,
+  "note": "Cost is model calls and wall seconds; the transports recorded per row (megacook free-only router, OpenCode Go Plus allowance, local arbiter) bill nothing per call at the margin, so USD is 0."
+ },
+ "roles": {
+  "proposer_only_kept": 6,
+  "arbiter_changed": 0,
+  "arbiter_change_improved": 0,
+  "arbiter_change_hurt": 0,
+  "falsifier_flagged": 0,
+  "falsifier_flagged_then_improved": 0,
+  "falsifier_verdicts": {
+   "SOUND": 6
+  }
+ },
+ "models": {
+  "go/claude-haiku-5-5": {
+   "roles": [
+    "arbiter"
+   ],
+   "tasks": 6,
+   "wins": 0,
+   "losses": 0,
+   "ties": 6
+  },
+  "go/glm-5.3-flash": {
+   "roles": [
+    "falsifier"
+   ],
+   "tasks": 6,
+   "wins": 0,
+   "losses": 0,
+   "ties": 6
+  },
+  "go/gpt-6-luna": {
+   "roles": [
+    "proposer",
+    "solo"
+   ],
+   "tasks": 12,
+   "wins": 0,
+   "losses": 0,
+   "ties": 12
+  },
+  "go/qwen3.8-flash": {
+   "roles": [
+    "grader"
+   ],
+   "tasks": 0,
+   "wins": 0,
+   "losses": 0,
+   "ties": 0
+  }
+ },
+ "routing": {
+  "bug": {
+   "council": 0,
+   "solo": 0,
+   "tie": 2,
+   "recommend": "hold"
+  },
+  "design": {
+   "council": 0,
+   "solo": 0,
+   "tie": 2,
+   "recommend": "hold"
+  },
+  "research": {
+   "council": 0,
+   "solo": 0,
+   "tie": 2,
+   "recommend": "hold"
+  }
+ },
+ "by_task": [
+  {
+   "task_id": "b01-habit-tick-idempotent",
+   "task_type": "bug",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": false,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 5.25,
+    "council": 15.83
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  },
+  {
+   "task_id": "b02-day-window-flipped-guard",
+   "task_type": "bug",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": true,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 1.61,
+    "council": 8.41
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  },
+  {
+   "task_id": "d01-free-provider-config",
+   "task_type": "design",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": true,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 1.89,
+    "council": 11.54
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  },
+  {
+   "task_id": "d02-config-edge-cases",
+   "task_type": "design",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": true,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 2.42,
+    "council": 11.75
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  },
+  {
+   "task_id": "r01-ranking-score",
+   "task_type": "research",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": true,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 7.04,
+    "council": 32.2
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  },
+  {
+   "task_id": "r02-providers-doc-facts",
+   "task_type": "research",
+   "winner": "tie",
+   "score_solo": 1.0,
+   "score_council": 1.0,
+   "proposal_score": 1.0,
+   "agree": true,
+   "grader_agrees": true,
+   "calls_solo": 1,
+   "calls_council": 3,
+   "time_s": {
+    "solo": 1.45,
+    "council": 7.41
+   },
+   "falsifier_verdict": "SOUND",
+   "arbiter_changed": false
+  }
+ ],
+ "keep": [
+  "blind grader: agreed with the verified evidence on 6/6 tasks"
+ ],
+ "drop": [
+  "arbiter: never changed the final answer in 6 tasks; the proposal always stood",
+  "falsifier: 0 FLAWED flags produced no verified improvement"
+ ]
+}

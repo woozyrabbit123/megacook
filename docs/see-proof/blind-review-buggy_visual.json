@@ -1,0 +1,97 @@
+{
+  "stage": "see_review",
+  "verdict": "FAIL",
+  "model_verdict": "FAIL",
+  "deterministic_verdict": "PASS",
+  "overridden_by_deterministic": false,
+  "mode": "vision",
+  "vision": true,
+  "vision_error": null,
+  "target": "direct-gemini:gemini-3.5-flash-lite",
+  "model": "gemini-3.5-flash-lite",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "The page shows the heading 'Split the bill' and a one-line explanation under it.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Heading 'Split the bill' and explanation 'Add what each person paid and see who owes whom.' are visible in desktop and mobile screenshots."
+    },
+    {
+      "id": "A2",
+      "check": "A form offers a labelled text field 'Description', a labelled number field 'Amount', a labelled select 'Paid by' (Ana, Ben) and a button labelled 'Add expense'.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "All form fields and button are correctly labelled and present in the screenshots."
+    },
+    {
+      "id": "A3",
+      "check": "Desktop (1280 wide): layout readable/fits viewport, no horizontal scrollbar, labels/headings/buttons/balances fully visible.",
+      "verdict": "pass",
+      "where": "desktop",
+      "evidence": "Desktop screenshots show a clean layout fitting the viewport without clipping or horizontal scrollbars."
+    },
+    {
+      "id": "A4",
+      "check": "Mobile (390 wide): layout single column, fits viewport, no horizontal scrollbar, everything fully visible.",
+      "verdict": "pass",
+      "where": "mobile",
+      "evidence": "Mobile screenshots show a single-column layout fitting the 390 width viewport properly."
+    },
+    {
+      "id": "A5",
+      "check": "Main flow: enter Description 'Dinner', Amount '60', Paid by 'Ana', press 'Add expense'. Expenses list shows 'Dinner' and '$60.00', balances show 'Total spent' '$60.00', 'Ana is owed' '$30.00' and 'Ben",
+      "verdict": "fail",
+      "where": "both",
+      "evidence": "In the 'after' screenshots (desktop_after and mobile_after), the balance amounts are clipped and truncated on the right side (showing '$60.(' and '$30.(' instead of full currency amounts)."
+    },
+    {
+      "id": "A6",
+      "check": "No console errors and no uncaught page errors occur while the page loads or during the main flow.",
+      "verdict": "pass",
+      "where": "page",
+      "evidence": "Machine report confirms 0 console errors and 0 uncaught page errors."
+    }
+  ],
+  "issues": [
+    {
+      "severity": "major",
+      "where": "both",
+      "what": "Balance amounts are truncated/clipped on the right in the 'Who owes whom' section.",
+      "evidence": "In desktop_after and mobile_after screenshots, amounts read '$60.(' and '$30.(' with the currency trailing digits cut off."
+    }
+  ],
+  "deterministic_issues": [],
+  "attempts": [
+    {
+      "target": "router:gemini/gemini-3.5-flash-lite",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:gemini/gemini-3.5-flash-lite: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/nvidia/nemotron-3.5-super-vl:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/nvidia/nemotron-3.5-super-vl:free: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/google/gemma-4-31b-it:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/google/gemma-4-31b-it:free: HTTP 503"
+    },
+    {
+      "target": "direct-gemini:gemini-3.5-flash-lite",
+      "ok": true,
+      "round": 1,
+      "model": "gemini-3.5-flash-lite",
+      "seconds": 10.21
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:37Z",
+  "spec_chars": 1199
+}

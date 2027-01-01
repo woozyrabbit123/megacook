@@ -1,0 +1,403 @@
+{
+  "ts": "2026-12-30T05:27:19Z",
+  "suite_version": "1.0.0",
+  "sections": {
+    "validation": {
+      "ok": true,
+      "kinds": {
+        "app": 4,
+        "feature": 4,
+        "fix": 4
+      },
+      "problems": [],
+      "suite_sha256": "09ecb307264cc0dc56c25a2a38215c6073176e0361fc353b9785b2484ebc8909",
+      "tasks": [
+        "a01-habit-tracker",
+        "a02-expense-splitter",
+        "a03-markdown-notes",
+        "a04-flashcards",
+        "f01-weekly-schedule",
+        "f02-tags-filter",
+        "f03-archive-restore",
+        "f04-range-report",
+        "x01-idempotent-tick",
+        "x02-tz-date-math",
+        "x03-completion-window",
+        "x04-deserialize-validation"
+      ]
+    },
+    "oracle": {
+      "ok": true,
+      "rows": 12,
+      "tasks_failed": [],
+      "pass_rates": {
+        "a01-habit-tracker": 1.0,
+        "a02-expense-splitter": 1.0,
+        "a03-markdown-notes": 1.0,
+        "a04-flashcards": 1.0,
+        "f01-weekly-schedule": 1.0,
+        "f02-tags-filter": 1.0,
+        "f03-archive-restore": 1.0,
+        "f04-range-report": 1.0,
+        "x01-idempotent-tick": 1.0,
+        "x02-tz-date-math": 1.0,
+        "x03-completion-window": 1.0,
+        "x04-deserialize-validation": 1.0
+      }
+    },
+    "noop": {
+      "ok": true,
+      "rows": 12,
+      "tasks_passed": [],
+      "pass_rates": {
+        "a01-habit-tracker": 0.1667,
+        "a02-expense-splitter": 0.1538,
+        "a03-markdown-notes": 0.1667,
+        "a04-flashcards": 0.1818,
+        "f01-weekly-schedule": 0.4737,
+        "f02-tags-filter": 0.6842,
+        "f03-archive-restore": 0.4737,
+        "f04-range-report": 0.4737,
+        "x01-idempotent-tick": 0.5294,
+        "x02-tz-date-math": 0.5294,
+        "x03-completion-window": 0.5294,
+        "x04-deserialize-validation": 0.4286
+      },
+      "tasks_without_any_failing_check": []
+    },
+    "mutants": {
+      "ok": true,
+      "cases": [
+        {
+          "task": "a01-habit-tracker",
+          "mutant": "persist-broken",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "a01-habit-tracker-survives-reload"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "a01-habit-tracker-survives-reload"
+          ],
+          "errors": []
+        },
+        {
+          "task": "a02-expense-splitter",
+          "mutant": "split-wrong",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "a02-expense-splitter-first-expense-splits-equally"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "a02-expense-splitter-first-expense-splits-equally",
+            "a02-expense-splitter-second-expense-updates-balances",
+            "a02-expense-splitter-survives-reload"
+          ],
+          "errors": []
+        },
+        {
+          "task": "a03-markdown-notes",
+          "mutant": "search-title-only",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "a03-markdown-notes-search-filters-notes"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "a03-markdown-notes-blank-title-rejected",
+            "a03-markdown-notes-search-filters-notes"
+          ],
+          "errors": []
+        },
+        {
+          "task": "a04-flashcards",
+          "mutant": "always-right",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "a04-flashcards-grading-advances-and-scores"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "a04-flashcards-grading-advances-and-scores"
+          ],
+          "errors": []
+        },
+        {
+          "task": "f01-weekly-schedule",
+          "mutant": "weekday-hardcoded",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "f01-due-on-weekday"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "f01-due-on-unscheduled",
+            "f01-due-on-weekday",
+            "f01: dueOn includes habits with no schedule every day",
+            "f01: dueOn returns ids of habits scheduled for that weekday"
+          ],
+          "errors": []
+        },
+        {
+          "task": "f02-tags-filter",
+          "mutant": "tags-not-lowercased",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "f02-tag-normalisation"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "f02-tag-normalisation",
+            "f02: setTags trims, lowercases, drops empties and dedupes"
+          ],
+          "errors": []
+        },
+        {
+          "task": "f03-archive-restore",
+          "mutant": "summary-counts-archived",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "f03-summary-excludes-archived"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "f03-summary-excludes-archived",
+            "f03: summary excludes archived habits from total, doneToday and longestStreak"
+          ],
+          "errors": []
+        },
+        {
+          "task": "f04-range-report",
+          "mutant": "inverted-range-accepted",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "f04-range-validation"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "f04-range-validation",
+            "f04: report rejects fromDate after toDate and invalid dates"
+          ],
+          "errors": []
+        },
+        {
+          "task": "x01-idempotent-tick",
+          "mutant": "duplicates-allowed",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "x01-idempotent-tick"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "x01-idempotent-tick",
+            "x01-serialized-clean",
+            "x01-sorted-distinct",
+            "x01: distinct dates accumulate sorted",
+            "x01: serialize after a repeated tick stores the date once",
+            "x01: tick same date twice keeps one entry"
+          ],
+          "errors": []
+        },
+        {
+          "task": "x02-tz-date-math",
+          "mutant": "local-time-daybefore",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "x02-streak-month-boundary"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "x02-completion-rate-tz",
+            "x02-streak-month-boundary",
+            "x02-streak-yesterday-grace",
+            "x02-summary-streak-tz",
+            "x02: completionRate window is correct in a UTC+9 timezone",
+            "x02: streak counts consecutive days across a month boundary",
+            "x02: streak stays alive when today is unticked but yesterday is ticked",
+            "x02: summary longestStreak is correct in a UTC+9 timezone"
+          ],
+          "errors": []
+        },
+        {
+          "task": "x03-completion-window",
+          "mutant": "window-starts-yesterday",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "x03-counts-today"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "x03-counts-today",
+            "x03-excludes-before-window",
+            "x03-full-window-one",
+            "x03-single-day-window",
+            "x03: completionRate counts today in the window",
+            "x03: completionRate excludes the day before the window",
+            "x03: completionRate for a fully ticked window including today is 1.0",
+            "x03: completionRate with days=1 checks only today"
+          ],
+          "errors": []
+        },
+        {
+          "task": "x04-deserialize-validation",
+          "mutant": "nextid-reset",
+          "ok": true,
+          "pass": false,
+          "expected_fail": [
+            "x04-preserves-next-id"
+          ],
+          "missing_fail": [],
+          "failing_checks": [
+            "x04-preserves-next-id",
+            "x04: deserialize round-trip preserves nextId so the next added habit gets a fresh id"
+          ],
+          "errors": []
+        }
+      ]
+    },
+    "gate": {
+      "ok": true,
+      "cases": [
+        {
+          "name": "pass-up",
+          "ok": true,
+          "decision": "KEEP",
+          "rc": 0,
+          "want_decision": "KEEP",
+          "want_rc": 0,
+          "stderr_tail": null
+        },
+        {
+          "name": "pass-down",
+          "ok": true,
+          "decision": "REVERT",
+          "rc": 1,
+          "want_decision": "REVERT",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "time-drop",
+          "ok": true,
+          "decision": "KEEP",
+          "rc": 0,
+          "want_decision": "KEEP",
+          "want_rc": 0,
+          "stderr_tail": null
+        },
+        {
+          "name": "tokens-drop",
+          "ok": true,
+          "decision": "KEEP",
+          "rc": 0,
+          "want_decision": "KEEP",
+          "want_rc": 0,
+          "stderr_tail": null
+        },
+        {
+          "name": "both-rose",
+          "ok": true,
+          "decision": "REVERT",
+          "rc": 1,
+          "want_decision": "REVERT",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "time-noise-within-tol",
+          "ok": true,
+          "decision": "REVERT",
+          "rc": 1,
+          "want_decision": "REVERT",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "tokens-missing-time-rose",
+          "ok": true,
+          "decision": "REVERT",
+          "rc": 1,
+          "want_decision": "REVERT",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "tokens-missing-time-flat",
+          "ok": true,
+          "decision": "REVERT",
+          "rc": 1,
+          "want_decision": "REVERT",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "suite-mismatch",
+          "ok": true,
+          "decision": "INVALID",
+          "rc": 2,
+          "want_decision": "INVALID",
+          "want_rc": 2,
+          "stderr_tail": null
+        },
+        {
+          "name": "task-set-mismatch",
+          "ok": true,
+          "decision": "INVALID",
+          "rc": 2,
+          "want_decision": "INVALID",
+          "want_rc": 2,
+          "stderr_tail": null
+        },
+        {
+          "name": "variant-b-pass-higher",
+          "ok": true,
+          "decision": "PREFER_B",
+          "rc": 1,
+          "want_decision": "PREFER_B",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "variant-b-time-lower",
+          "ok": true,
+          "decision": "PREFER_B",
+          "rc": 1,
+          "want_decision": "PREFER_B",
+          "want_rc": 1,
+          "stderr_tail": null
+        },
+        {
+          "name": "variant-tie",
+          "ok": true,
+          "decision": "TIE",
+          "rc": 0,
+          "want_decision": "TIE",
+          "want_rc": 0,
+          "stderr_tail": null
+        },
+        {
+          "name": "variant-a-tokens-lower",
+          "ok": true,
+          "decision": "PREFER_A",
+          "rc": 0,
+          "want_decision": "PREFER_A",
+          "want_rc": 0,
+          "stderr_tail": null
+        }
+      ]
+    }
+  },
+  "all_ok": true
+}

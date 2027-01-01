@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Markdown Notes</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; line-height: 1.45; }
+  main { max-width: 680px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 10px; }
+  h2 { font-size: 1.05rem; margin: 18px 0 6px; }
+  input, textarea, button { font-size: 1rem; padding: 7px; box-sizing: border-box; min-width: 0; max-width: 100%; }
+  input[type="text"], input:not([type]) { width: 100%; margin-bottom: 6px; }
+  textarea { width: 100%; min-height: 7em; resize: vertical; font-family: ui-monospace, monospace; }
+  button { cursor: pointer; }
+  ul { list-style: none; padding: 0; margin: 6px 0 0; }
+  li { padding: 6px 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
+  .note-item { display: block; cursor: pointer; }
+  .note-item .tags { opacity: 0.75; font-size: 0.9rem; }
+  [data-testid="preview"] { border: 1px solid #8886; border-radius: 6px; padding: 8px 10px; min-height: 3em; overflow-wrap: anywhere; }
+  [data-testid="preview"] h1 { font-size: 1.2rem; margin: 0 0 6px; }
+  [data-testid="preview"] p { margin: 6px 0; }
+  [data-testid="note-list"] { padding: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Markdown Notes</h1>
+
+  <h2>Search</h2>
+  <input data-testid="search" id="search" placeholder="Search title, body or tags" autocomplete="off" aria-label="Search notes">
+
+  <h2>Note</h2>
+  <input data-testid="note-title" id="note-title" placeholder="Title" autocomplete="off" aria-label="Note title">
+  <input data-testid="note-tags" id="note-tags" placeholder="Tags (comma separated)" autocomplete="off" aria-label="Note tags">
+  <textarea data-testid="note-body" id="note-body" placeholder="Write markdown: # heading, **bold**, - list item" aria-label="Note body"></textarea>
+  <button data-testid="note-save" id="note-save" type="button">Save note</button>
+
+  <h2>Preview</h2>
+  <div data-testid="preview" id="preview"></div>
+
+  <h2>Notes</h2>
+  <ul data-testid="note-list" id="note-list" aria-label="Notes"></ul>
+</main>
+<script>
+(function () {
+  "use strict";
+  var KEY = "markdown-notes-v1";
+  var notes = load();
+  var selectedId = null;
+
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return [];
+      var p = JSON.parse(raw);
+      return Array.isArray(p) ? p : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(notes)); } catch (e) {}
+  }
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function inline(s) {
+    return s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+  function renderMarkdown(src) {
+    var lines = esc(src).split(/\r?\n/);
+    var html = [];
+    var inList = false;
+    lines.forEach(function (line) {
+      var li = /^\s*-\s+(.*)$/.exec(line);
+      if (li) {
+        if (!inList) { html.push("<ul>"); inList = true; }
+        html.push("<li>" + inline(li[1]) + "</li>");
+        return;
+      }
+      if (inList) { html.push("</ul>"); inList = false; }
+      var h = /^\s*#\s+(.*)$/.exec(line);
+      if (h) { html.push("<h1>" + inline(h[1]) + "</h1>"); return; }
+      if (line.trim() === "") return;
+      html.push("<p>" + inline(line) + "</p>");
+    });
+    if (inList) html.push("</ul>");
+    return html.join("");
+  }
+  function parseTags(raw) {
+    var out = [];
+    String(raw || "").split(",").forEach(function (t) {
+      var v = t.trim().toLowerCase();
+      if (v && out.indexOf(v) === -1) out.push(v);
+    });
+    return out;
+  }
+  function currentBody() {
+    return document.getElementById("note-body").value;
+  }
+  function updatePreview() {
+    document.getElementById("preview").innerHTML = renderMarkdown(currentBody());
+  }
+
+  function renderList() {
+    var q = document.getElementById("search").value.trim().toLowerCase();
+    var list = document.getElementById("note-list");
+    list.innerHTML = "";
+    notes.forEach(function (note) {
+      if (q) {
+        var hay = (note.title + " " + note.body + " " + (note.tags || []).join(" ")).toLowerCase();
+        if (hay.indexOf(q) === -1) return;
+      }
+      var li = document.createElement("li");
+      li.className = "note-item";
+      li.setAttribute("data-testid", "note-item");
+      li.setAttribute("data-id", note.id);
+
+      var title = document.createElement("div");
+      title.textContent = note.title;
+      li.appendChild(title);
+
+      var tags = document.createElement("div");
+      tags.className = "tags";
+      tags.textContent = (note.tags || []).map(function (t) { return "#" + t; }).join(" ");
+      li.appendChild(tags);
+
+      li.addEventListener("click", function () {
+        selectedId = note.id;
+        document.getElementById("note-title").value = note.title;
+        document.getElementById("note-tags").value = (note.tags || []).join(", ");
+        document.getElementById("note-body").value = note.body;
+        updatePreview();
+      });
+
+      list.appendChild(li);
+    });
+  }
+
+  document.getElementById("note-body").addEventListener("input", updatePreview);
+  document.getElementById("search").addEventListener("input", renderList);
+
+  document.getElementById("note-save").addEventListener("click", function () {
+    var title = document.getElementById("note-title").value.trim();
+    if (!title) return;
+    var body = currentBody();
+    var tags = parseTags(document.getElementById("note-tags").value);
+    var note = { id: "n" + Date.now() + Math.random().toString(36).slice(2, 6), title: title, body: body, tags: tags };
+    notes.push(note);
+    selectedId = note.id;
+    save();
+    renderList();
+  });
+
+  renderList();
+  updatePreview();
+})();
+</script>
+</body>
+</html>

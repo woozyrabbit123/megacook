@@ -138,4 +138,4 @@ def test_cli_usage_prints_usage_and_tasks(monkeypatch, capsys, cfg, router):
     assert cli.main(["--config", "/nonexistent", "usage", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     # The per-provider ledger and adaptive health ride along with the usage report.
-    assert set(payload) == {"usage", "tasks", "providers", "provider_health"}
+    assert set(payload) == {"usage", "tasks", "providers", "provider_health", "priority"}

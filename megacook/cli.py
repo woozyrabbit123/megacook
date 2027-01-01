@@ -910,9 +910,13 @@ def main(argv=None):
             tasks = live.get("tasks") or {}
             providers = live.get("provider_usage") or {}
             health = live.get("provider_health") or {}
+            # .get: an older running router without the priority block
+            # must not crash the CLI.
+            priority = live.get("priority") or {}
             if args.json:
                 print(json.dumps({"usage": data, "tasks": tasks, "providers": providers,
-                                  "provider_health": health}, indent=2))
+                                  "provider_health": health,
+                                  "priority": priority}, indent=2))
             else:
                 empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
                                            "completion_tokens", "reasoning_tokens", "cached_tokens")},
@@ -963,6 +967,34 @@ def main(argv=None):
                               f"{row.get('total_tokens', 0):11d} "
                               f"{('-' if mean is None else f'{float(mean):.2f}'):>8} "
                               f"{('-' if rate is None else f'{float(rate):.3f}'):>10}  {state}")
+                by_priority = priority.get("usage_by_priority") or {}
+                if by_priority:
+                    print()
+                    print(f"{'PRIORITY':55} {'REQUESTS':>7} {'OK':>7} {'TOKENS':>11}")
+                    for name in ("interactive", "normal", "background", "unknown"):
+                        row = by_priority.get(name)
+                        if row:
+                            print(f"{name:55} {row.get('requests', 0):7d} "
+                                  f"{row.get('successful', 0):7d} "
+                                  f"{row.get('total_tokens', 0):11d}")
+                reserve = priority.get("reserve") or {}
+                reserve_lines = []
+                for provider in sorted(reserve):
+                    for bucket_key in sorted(reserve[provider] or {}):
+                        bucket = reserve[provider][bucket_key] or {}
+                        if bucket.get("reserve_interactive") or bucket.get("reserve_normal"):
+                            reserve_lines.append(
+                                f"{bucket_key}: remaining "
+                                f"interactive={bucket.get('remaining_interactive')} "
+                                f"normal={bucket.get('remaining_normal')} "
+                                f"background={bucket.get('remaining_background')} "
+                                f"(reserve interactive={bucket.get('reserve_interactive')} "
+                                f"normal={bucket.get('reserve_normal')})")
+                if reserve_lines:
+                    print()
+                    print("PRIORITY RESERVE REMAINING")
+                    for reserve_line in reserve_lines:
+                        print(reserve_line)
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)

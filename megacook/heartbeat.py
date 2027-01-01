@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import signal
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -529,3 +533,189 @@ class Heartbeat:
                 stop.wait(self.h["interval_seconds"] if self.h.get("enabled") else 30)
         finally:
             self.stop_server()
+
+
+# --- Peer inventory report -------------------------------------------------
+# `heartbeat --once` answers "is my one configured peer alive?".  Operators
+# running several nodes sharing one heartbeat directory had no way to list
+# every peer that has ever published there, how old each record is, or which
+# records are corrupt/forged.  peers_report() is that read-only inventory:
+# it never publishes, never runs hooks, and never trusts a record whose
+# HMAC does not verify (fail-closed: flagged "corrupt", timestamps withheld).
+
+
+MAX_PEER_RECORD = 65536
+_STATUS = {"healthy": "ok", "degraded": "stale", "down": "down", "unknown": "unknown"}
+
+
+def _corrupt(peer_id, error):
+    return {"peer_id": peer_id, "status": "corrupt", "classification": "corrupt",
+            "trusted": False, "last_seen": None, "age_seconds": None,
+            "seq": None, "error": error}
+
+
+def _read_peer_record(path, peer_id, secret, now, max_skew):
+    """Return (ts, seq) for a verified record, else raise HeartbeatError."""
+    if not secret:
+        raise HeartbeatError("no secret configured; record cannot be trusted")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise HeartbeatError(f"unreadable record ({type(e).__name__})") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise HeartbeatError("record is not a regular file")
+        if info.st_size > MAX_PEER_RECORD:
+            raise HeartbeatError("record too large")
+        raw = os.read(fd, MAX_PEER_RECORD + 1)
+    except OSError as e:
+        raise HeartbeatError(f"unreadable record ({type(e).__name__})") from e
+    finally:
+        os.close(fd)
+    try:
+        message = json.loads(raw)
+    except ValueError as e:
+        raise HeartbeatError("record is not valid JSON") from e
+    if not isinstance(message, dict):
+        raise HeartbeatError("record is not an object")
+    mac = message.get("mac")
+    if not isinstance(mac, str) or not mac or not mac.isascii():
+        raise HeartbeatError("record mac missing")
+    try:
+        matched = hmac.compare_digest(mac, sign_payload(message, secret))
+    except (TypeError, ValueError):
+        matched = False
+    if not matched:
+        raise HeartbeatError("record mac mismatch (forged or wrong secret)")
+    if message.get("node_id") != peer_id:
+        raise HeartbeatError("record node_id does not match its file name")
+    ts, seq = message.get("ts"), message.get("seq")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        raise HeartbeatError("record timestamp is invalid")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+        raise HeartbeatError("record sequence is invalid")
+    if not isinstance(message.get("status"), dict):
+        raise HeartbeatError("record status must be an object")
+    if ts - now > max_skew:
+        raise HeartbeatError("record timestamp is in the future beyond allowed skew")
+    return float(ts), seq
+
+
+def peers_report(shared_dir, *, now=None, interval=15.0, miss_threshold=3,
+                 down_threshold=6, secret=None, expected=(), max_skew=60.0):
+    """Inventory every peer heartbeat record in *shared_dir*.
+
+    Known peers are the union of ``<peer_id>.json`` records found on disk and
+    *expected* ids (reported ``unknown`` when no record exists).  Each entry
+    carries last-seen time, age, and an ok/stale/down status derived from
+    classify_peer().  Corrupt, forged, symlinked, future-dated or
+    unverifiable records are fail-closed: status ``corrupt``, ``trusted``
+    False, and their claimed timestamps are withheld.
+    """
+    now = time.time() if now is None else float(now)
+    if not math.isfinite(now):
+        raise HeartbeatError("now must be finite")
+    for name, value in (("interval", interval), ("miss_threshold", miss_threshold),
+                        ("down_threshold", down_threshold), ("max_skew", max_skew)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value <= 0:
+            raise HeartbeatError(f"{name} must be a positive number")
+    if down_threshold < miss_threshold:
+        raise HeartbeatError("down_threshold must be >= miss_threshold")
+    expected_ids = []
+    for peer_id in expected or ():
+        if not isinstance(peer_id, str) or not peer_id or not peer_id.isascii() \
+                or "/" in peer_id or peer_id in (".", ".."):
+            raise HeartbeatError(f"invalid expected peer id: {peer_id!r}")
+        if peer_id not in expected_ids:
+            expected_ids.append(peer_id)
+    directory = Path(shared_dir).expanduser()
+    found = {}
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.json")):
+            found[path.stem] = path
+    peers = []
+    for peer_id in sorted(set(found) | set(expected_ids)):
+        path = found.get(peer_id)
+        if path is None:
+            peers.append({"peer_id": peer_id, "status": "unknown",
+                          "classification": "unknown", "trusted": False,
+                          "last_seen": None, "age_seconds": None, "seq": None,
+                          "error": "no heartbeat record found"})
+            continue
+        try:
+            ts, seq = _read_peer_record(path, peer_id, secret, now, max_skew)
+        except HeartbeatError as e:
+            peers.append(_corrupt(peer_id, str(e)))
+            continue
+        classification = classify_peer(ts, now, interval, miss_threshold, down_threshold)
+        peers.append({"peer_id": peer_id, "status": _STATUS[classification],
+                      "classification": classification, "trusted": True,
+                      "last_seen": ts, "age_seconds": max(0.0, now - ts),
+                      "seq": seq, "error": None})
+    summary = {"total": len(peers), "ok": 0, "stale": 0, "down": 0,
+               "unknown": 0, "corrupt": 0}
+    for peer in peers:
+        summary[peer["status"]] += 1
+    return {"generated_at": now, "shared_dir": str(directory),
+            "peers": peers, "summary": summary}
+
+
+def render_peers_report(report):
+    lines = [f"heartbeat peers in {report['shared_dir']} "
+             f"({report['summary']['total']} known)"]
+    for peer in report["peers"]:
+        peer_id = "".join(c if c.isprintable() else "?" for c in peer["peer_id"])
+        age = "-" if peer["age_seconds"] is None else f"{peer['age_seconds']:.1f}s"
+        line = f"{peer_id:24} {peer['status']:8} age={age}"
+        if peer["seq"] is not None:
+            line += f" seq={peer['seq']}"
+        if peer["error"]:
+            line += f"  ({peer['error']})"
+        lines.append(line)
+    s = report["summary"]
+    lines.append(f"summary: ok={s['ok']} stale={s['stale']} down={s['down']} "
+                 f"unknown={s['unknown']} corrupt={s['corrupt']}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="python -m megacook.heartbeat",
+        description="read-only peer heartbeat inventory (never publishes or runs hooks)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    peers = sub.add_parser("peers", help="list known peers with age and ok/stale/down status")
+    peers.add_argument("--shared-dir", default="~/.local/state/megacook/heartbeat")
+    peers.add_argument("--secret-env", default="MEGACOOK_HEARTBEAT_SECRET",
+                       help="env var holding the heartbeat HMAC secret")
+    peers.add_argument("--interval", type=float, default=15.0)
+    peers.add_argument("--miss-threshold", type=float, default=3)
+    peers.add_argument("--down-threshold", type=float, default=6)
+    peers.add_argument("--max-skew", type=float, default=60.0)
+    peers.add_argument("--peer", action="append", default=[],
+                       help="expected peer id (repeatable); missing peers report unknown")
+    peers.add_argument("--now", type=float, help="override current time (epoch seconds)")
+    peers.add_argument("--json", action="store_true", help="print the report as JSON")
+    args = parser.parse_args(argv)
+    secret = (os.environ.get(args.secret_env) or "").strip()
+    if not secret:
+        print(f"megacook: heartbeat secret environment variable {args.secret_env} "
+              "is missing; refusing to trust any peer record", file=sys.stderr)
+        return 2
+    try:
+        report = peers_report(args.shared_dir, now=args.now, interval=args.interval,
+                              miss_threshold=args.miss_threshold,
+                              down_threshold=args.down_threshold, secret=secret,
+                              expected=args.peer, max_skew=args.max_skew)
+    except HeartbeatError as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True) if args.json
+          else render_peers_report(report))
+    summary = report["summary"]
+    return 0 if summary["total"] and summary["ok"] == summary["total"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

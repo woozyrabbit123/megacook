@@ -24,6 +24,7 @@ import fcntl
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -117,6 +118,59 @@ class SelfbuildService:
         raise ServiceStop(f"signal {signum}")
 
     # -- work source -----------------------------------------------------
+    def _move_request(self, src: Path, dest_dir: Path, name: str | None = None) -> Path:
+        """Move a request file into ``dest_dir`` without ever overwriting one.
+
+        A bare rename silently replaces an earlier request of the same name
+        (e.g. the parked request a human was meant to read).  Claim the
+        destination with ``os.link``/``O_EXCL`` instead, suffixing
+        ``-1``, ``-2`` ... until a free name is found; the copy fallback
+        covers a custom inbox on another filesystem (``EXDEV``), where a
+        rename would raise and crash-loop the service.
+        """
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        name = name or src.name
+        stem, suffix = (name[:-len(".request")], ".request") \
+            if name.endswith(".request") else (Path(name).stem, Path(name).suffix)
+        for n in range(1000):
+            dest = dest_dir / (name if n == 0 else f"{stem}-{n}{suffix}")
+            if dest.is_dir() and not dest.is_symlink():
+                raise IsADirectoryError(f"destination is a directory: {dest}")
+            try:
+                os.link(src, dest)
+            except FileExistsError:
+                continue
+            except OSError:
+                try:
+                    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                try:
+                    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                        shutil.copyfileobj(inp, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    raise
+            try:
+                src.unlink()
+            except OSError:
+                dest.unlink(missing_ok=True)
+                raise
+            return dest
+        raise OSError(f"no free request filename in {dest_dir} for {name}")
+
+    def _park_request_file(self, req: Path, reason: str) -> None:
+        """Move a bad request to parked/; a failed move must not brick the loop."""
+        self.log(f"bad request {req.name}: {reason}")
+        try:
+            self._move_request(req, self.parked_dir)
+        except OSError as e:
+            # Leave it in the inbox for the next poll rather than crashing;
+            # later requests still get processed in this pass.
+            self.log(f"could not park {req.name}: {e}")
+
     def _claim(self, job: dict) -> bool:
         """Optional external claim (e.g. zc) before work starts."""
         if not self.claim_cmd:
@@ -152,30 +206,47 @@ class SelfbuildService:
         for req in requests:
             try:
                 text = req.read_text(encoding="utf-8")
+            except UnicodeDecodeError as e:
+                # Poison file: letting this escape crash-loops the service
+                # (systemd Restart=always) on the same file forever, blocking
+                # every later job.  Park it like any other bad request.
+                self._park_request_file(req, f"not valid UTF-8: {e}")
+                continue
             except OSError:
                 continue
             try:
                 job = self.store.create(text, repo=self.cfg.repo, base=self.cfg.base,
                                         base_branch=self.cfg.base_branch)
             except CheckpointError as e:
-                self.log(f"bad request {req.name}: {e}")
-                req.rename(self.parked_dir / req.name)
+                self._park_request_file(req, str(e))
                 continue
             if job.get("status") != "active":
                 # Same request already finished or parked: don't build it twice.
                 self.log(f"duplicate request {job['id']} ({job.get('status')}); moving to done/")
-                req.rename(self.done_dir / req.name)
+                try:
+                    self._move_request(req, self.done_dir)
+                except OSError as e:
+                    self.log(f"could not move duplicate {req.name} to done/: {e}")
                 continue
             if not self._claim(job):
                 job["status"] = "parked"
                 job["parked_reason"] = "claim refused"
                 job["result"] = {"status": "parked", "reason": "claim refused"}
                 self.store.event(job, "parked", reason="claim refused")
-                req.rename(self.parked_dir / f"{job['id']}.request")
+                try:
+                    self._move_request(req, self.parked_dir, f"{job['id']}.request")
+                except OSError as e:
+                    self.log(f"could not park {req.name}: {e}")
                 self.log(f"{job['id']} parked: claim refused")
                 continue
-            dest = self.active_dir / f"{job['id']}.request"
-            req.rename(dest)
+            try:
+                dest = self._move_request(req, self.active_dir, f"{job['id']}.request")
+            except OSError as e:
+                # The checkpoint is active and the claim already ran; build
+                # the job anyway rather than crashing and re-claiming on
+                # restart.  The request file stays where it is.
+                self.log(f"could not move {req.name} to active/: {e}")
+                dest = req
             job["request_file"] = str(dest)
             self.store.event(job, "queued", request_file=str(dest))
             self.log(f"{job['id']} picked up: {job['title']}")
@@ -187,9 +258,8 @@ class SelfbuildService:
         if not src or not src.exists():
             return
         dest_dir = self.done_dir if job.get("status") == "done" else self.parked_dir
-        dest = dest_dir / f"{job['id']}.request"
         try:
-            src.rename(dest)
+            dest = self._move_request(src, dest_dir, f"{job['id']}.request")
             job["request_file"] = str(dest)
             self.store.save(job)
         except OSError:

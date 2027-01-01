@@ -10,7 +10,9 @@
     { "id": "f03-restore", "desc": "restoreHabit brings an archived habit back", "tests": ["f03: restoreHabit brings an archived habit back"] },
     { "id": "f03-summary-excludes-archived", "desc": "summary ignores archived habits", "tests": ["f03: summary excludes archived habits from total, doneToday and longestStreak"] },
     { "id": "f03-tick-archived-throws", "desc": "tick on an archived habit throws", "tests": ["f03: tick on an archived habit throws"] },
-    { "id": "f03-archive-isolated", "desc": "archiving one habit leaves others tickable", "tests": ["f03: archiving one habit leaves the others tickable and active"] }
+    { "id": "f03-archive-isolated", "desc": "archiving one habit leaves others tickable", "tests": ["f03: archiving one habit leaves the others tickable and active"] },
+    { "id": "f03-archive-unknown-id", "desc": "archiveHabit rejects unknown habit ids with RangeError", "tests": ["f03: archiveHabit throws RangeError on an unknown habit id"] },
+    { "id": "f03-restore-unknown-id", "desc": "restoreHabit rejects unknown habit ids with RangeError", "tests": ["f03: restoreHabit throws RangeError on an unknown habit id"] }
   ],
   "regression": { "id": "f03-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",
@@ -23,6 +25,23 @@
           ["const habits = (state.habits ?? []).filter((h) => !h.archived);", "const habits = state.habits ?? []; /* mutant: archived habits counted */"]
         ],
         "expect_fail": ["f03-summary-excludes-archived"]
+      },
+      {
+        "id": "summary-longest-streak-counts-archived",
+        "file": "src/habits.js",
+        "replace": [
+          ["    longestStreak: habits.reduce((max, h) => Math.max(max, streak(h.ticks ?? [], today)), 0),", "    longestStreak: (state.habits ?? []).reduce((max, h) => Math.max(max, streak(h.ticks ?? [], today)), 0), /* mutant: archived habits counted in longestStreak only */"]
+        ],
+        "expect_fail": ["f03-summary-excludes-archived"]
+      },
+      {
+        "id": "archive-restore-unknown-id-noop",
+        "file": "src/habits.js",
+        "replace": [
+          ["export function archiveHabit(state, habitId) {\n  const next = clone(state);\n  const habit = findHabit(next, habitId);", "export function archiveHabit(state, habitId) {\n  const next = clone(state);\n  const habit = (next.habits ?? []).find((h) => h.id === habitId); if (!habit) return next; /* mutant: unknown id silently ignored */"],
+          ["export function restoreHabit(state, habitId) {\n  const next = clone(state);\n  const habit = findHabit(next, habitId);", "export function restoreHabit(state, habitId) {\n  const next = clone(state);\n  const habit = (next.habits ?? []).find((h) => h.id === habitId); if (!habit) return next; /* mutant: unknown id silently ignored */"]
+        ],
+        "expect_fail": ["f03-archive-unknown-id", "f03-restore-unknown-id"]
       }
     ]
   }

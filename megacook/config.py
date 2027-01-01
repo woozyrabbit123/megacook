@@ -890,40 +890,60 @@ def _discovered_config_exists(candidate: Path) -> bool:
 
     A missing path is a normal miss; anything unreadable, dangling, looping or
     non-regular raises ConfigError instead of silently dropping a user config
-    (and with it a custom kill_switch_path).
+    (and with it a custom kill_switch_path). Intermediate components are
+    checked root-down so a dangling parent symlink cannot masquerade as ENOENT.
     """
-    try:
-        st = candidate.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as e:
-        raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
-    if stat.S_ISLNK(st.st_mode):
+    chain = [p for p in candidate.parents if str(p) != candidate.anchor]
+    chain.reverse()
+    chain.append(candidate)
+    for part in chain:
         try:
-            st = candidate.stat()
+            st = part.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
         except OSError as e:
-            raise ConfigError(f"cannot resolve config symlink {candidate}: {e}") from e
-    if not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"config candidate {candidate} is not a regular file")
-    return True
+            raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                st = part.stat()
+            except OSError as e:
+                raise ConfigError(f"cannot resolve config symlink {part}: {e}") from e
+        if part == candidate:
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"config candidate {candidate} is not a regular file")
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
 
 
 def config_path(path=None, env=None) -> Path:
     if path is not None:
         return Path(path).expanduser()
-    environ = os.environ if env is None else env
+    if env is None:
+        environ = os.environ
+        raw_home = environ.get("HOME")
+        try:
+            home = Path(raw_home) if raw_home else Path.home()
+        except RuntimeError:
+            home = None
+    else:
+        environ = env
+        raw_home = environ.get("HOME")
+        home = Path(raw_home) if raw_home else None
     override = environ.get("MEGACOOK_CONFIG")
     if override:
         return Path(override).expanduser()
     xdg_home = environ.get("XDG_CONFIG_HOME")
     candidates = []
     if xdg_home:
-        expanded = Path(xdg_home).expanduser()
-        # XDG base-directory spec: relative paths must be ignored.
+        # XDG base-directory spec: the value must be absolute; tilde and
+        # relative values are ignored, never expanded against process HOME.
+        expanded = Path(xdg_home)
         if expanded.is_absolute():
             candidates.append(expanded / "megacook" / "config.toml")
-    home = Path(environ.get("HOME") or Path.home()).expanduser()
-    candidates.append(home / ".config" / "megacook" / "config.toml")
+    if home is not None and home.is_absolute():
+        candidates.append(home / ".config" / "megacook" / "config.toml")
     for candidate in candidates:
         if _discovered_config_exists(candidate):
             return candidate

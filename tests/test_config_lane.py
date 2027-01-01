@@ -218,6 +218,30 @@ class TestConfigPath:
             config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
                              "HOME": str(tmp_path / "empty-home")})
 
+    @pytest.mark.parametrize("xdg", ["~/myxdg", "~no_such_user_xyz/xdg", "relative-xdg"])
+    def test_tilde_and_relative_xdg_are_ignored(self, xdg, tmp_path):
+        # XDG spec requires an absolute path; never expand against process HOME.
+        assert config_path(env={"XDG_CONFIG_HOME": xdg,
+                                "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
+
+    @pytest.mark.parametrize("env", [
+        {}, {"HOME": ""}, {"HOME": "relhome"}, {"HOME": "~no_such_user_xyz"},
+    ])
+    def test_missing_or_non_absolute_home_never_leaks_process_home(self, env, tmp_path):
+        assert config_path(env=env) == DEFAULT_TEMPLATE
+
+    def test_dangling_parent_symlink_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        (xdg / "megacook").symlink_to(tmp_path / "missing-target")
+        with pytest.raises(ConfigError, match="cannot resolve config symlink"):
+            config_path(env={"XDG_CONFIG_HOME": str(xdg),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_missing_plain_parent_dir_is_a_normal_miss(self, tmp_path):
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "no-such-xdg"),
+                                "HOME": str(tmp_path / "no-such-home")}) == DEFAULT_TEMPLATE
+
 
 class TestEnvFilePath:
     def test_default_path(self):

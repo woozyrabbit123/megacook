@@ -73,6 +73,40 @@ def model_key(provider: str, mid: str) -> str:
     return f"{provider}/{mid}"
 
 
+PRIORITIES = ("interactive", "normal", "background")
+
+# Providers whose rate-limit headers describe one pool shared by all their
+# free models (config.toml documents this for OpenRouter), so the persisted
+# header view is scoped to the provider, not the model.
+SHARED_RATE_LIMIT_PROVIDERS = frozenset({"openrouter"})
+
+
+def _fraction(value, default=0.0):
+    """A config fraction, defensively: bool/non-finite/out-of-range -> default/clamp.
+
+    validate() rejects these in config files; this guards Store use with an
+    unvalidated cfg so reserve arithmetic can never see NaN/inf.
+    """
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return min(max(f, 0.0), 1.0)
+
+
+def _protected(bucket, priority):
+    """Daily units of `bucket` that `priority` may not consume (the reserve)."""
+    if priority == "interactive":
+        return 0
+    if priority == "normal":
+        return bucket["reserve_interactive"]
+    return bucket["reserve_interactive"] + bucket["reserve_normal"]
+
+
 LEDGER_DEFAULTS = {
     "requests": 0, "successes": 0, "failures": 0, "rate_limits": 0,
     "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
@@ -132,9 +166,49 @@ class Store:
                 task_id TEXT, role TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS usage_model ON usage(model, id)")
             columns = {r[1] for r in db.execute("PRAGMA table_info(usage)")}
-            for name in ("task_id", "role"):
+            for name in ("task_id", "role", "priority"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {name} TEXT")
+            # Bounded provider rate-limit header view (issue #246): one row
+            # per model, or per provider for shared pools (OpenRouter).
+            # Additive only; existing counters are never rewritten.
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_quota_headers (
+                scope TEXT PRIMARY KEY, provider TEXT NOT NULL,
+                remaining_requests INTEGER, limit_requests INTEGER,
+                remaining_tokens INTEGER, limit_tokens INTEGER,
+                reset_at REAL, updated_at REAL NOT NULL)""")
+            # Usage-by-priority counters (issue #246): one bounded row per
+            # priority. A separate counter table, rather than writing a
+            # usage row for every attempt, preserves the existing usage
+            # semantics exactly (usage.requests counts usage-bearing rows;
+            # a failed/bad-usage attempt still leaves no usage row).
+            db.execute("""CREATE TABLE IF NOT EXISTS priority_usage (
+                priority TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0,
+                successful INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                no_usage INTEGER NOT NULL DEFAULT 0,
+                measured_success INTEGER NOT NULL DEFAULT 0)""")
+            if db.execute("SELECT COUNT(*) FROM priority_usage").fetchone()[0] == 0:
+                # Seed "unknown" from retained legacy usage rows (priority
+                # NULL): reported honestly, never fabricated as normal.
+                legacy = db.execute(
+                    "SELECT COUNT(*) FROM usage WHERE priority IS NULL").fetchone()[0]
+                if legacy:
+                    db.execute("""INSERT INTO priority_usage
+                        SELECT 'unknown', COUNT(*), COALESCE(SUM(success),0),
+                          COALESCE(SUM(CASE WHEN success=1 THEN prompt_tokens ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN success=1 THEN completion_tokens ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN success=1 THEN total_tokens ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN success=1 THEN reasoning_tokens ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN success=1 THEN cached_tokens ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN total_tokens IS NULL THEN 1 ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN success=1 AND total_tokens IS NOT NULL
+                                            THEN 1 ELSE 0 END),0)
+                        FROM usage WHERE priority IS NULL""")
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                 task_id TEXT PRIMARY KEY, ts REAL NOT NULL, success INTEGER NOT NULL, role TEXT)
                 """)
@@ -253,6 +327,23 @@ class Store:
             minute_remaining = max(0, min(int(tokens + 1e-9), rpm - recent))
             minute_available = minute_remaining >= 1
         daily_remaining = max(0.0, daily - used)
+        # Priority reserve (issue #246): floor(daily * fraction) units of
+        # this daily bucket are protected from lower priorities. A positive
+        # interactive fraction on a tiny quota still reserves 1 (daily >= 2);
+        # the total reserve is capped at daily - 1 so rounding alone never
+        # locks background out entirely. Fractions 0 (the default) reserve
+        # nothing and admission is exactly as before.
+        pr = self.cfg.get("priority") or {}
+        fi = _fraction(pr.get("interactive_reserve_fraction", 0.0))
+        fn = _fraction(pr.get("normal_reserve_fraction", 0.0))
+        reserve_i = int(daily * fi) if daily > 0 else 0
+        reserve_n = int(daily * fn) if daily > 0 else 0
+        if fi > 0 and reserve_i == 0 and daily >= 2:
+            reserve_i = 1
+        cap = max(0, int(daily) - 1) if daily >= 2 else 0
+        if reserve_i + reserve_n > cap:
+            reserve_n = max(0, cap - reserve_i)
+            reserve_i = min(reserve_i, cap)
         return {
             "key": key, "tokens": tokens, "updated": updated, "day_start": start,
             "daily_used": used, "rpm": rpm, "daily_limit": daily,
@@ -260,6 +351,12 @@ class Store:
             "next_daily_reset": end,
             "available": minute_available and daily_remaining + 1e-9 >= cost and daily_remaining > 0,
             "cost": cost,
+            "reserve_interactive": reserve_i, "reserve_normal": reserve_n,
+            "remaining_for": {
+                "interactive": daily_remaining,
+                "normal": max(0.0, daily_remaining - reserve_i),
+                "background": max(0.0, daily_remaining - reserve_i - reserve_n),
+            },
         }
 
     def _cooldown(self, db, provider, now):
@@ -275,15 +372,61 @@ class Store:
             cool = max(self._cooldown(db, provider, now), self._cooldown(db, model_key(provider, mid), now))
         return {"available": not cool and all(b["available"] for b in bs), "cooling_until": cool or None}
 
-    def consume(self, provider, mid, neurons=0) -> bool:
+    def status_priority(self, provider, mid, priority="normal", neurons=0):
+        """Advisory availability for one priority (reserve-aware).
+
+        Only a hint for queue admission/ordering: the atomic proof is
+        consume_result() inside its BEGIN IMMEDIATE transaction.
+        """
+        if priority not in PRIORITIES:
+            priority = "normal"
+        now = self.clock()
+        with self.tx() as db:
+            bs = [self._bucket(db, provider, s, now)
+                  for s in self.bucket_specs(provider, mid, neurons)]
+            cool = max(self._cooldown(db, provider, now),
+                       self._cooldown(db, model_key(provider, mid), now))
+        available = not cool and all(
+            b["available"]
+            and b["daily_remaining"] - b["cost"] + 1e-9 >= _protected(b, priority)
+            for b in bs)
+        return {"available": available, "cooling_until": cool or None}
+
+    def consume(self, provider, mid, neurons=0, priority="normal") -> bool:
         """Atomically reserve one upstream attempt across provider and model buckets."""
+        return self.consume_result(provider, mid, neurons, priority)[0]
+
+    def consume_result(self, provider, mid, neurons=0, priority="normal"):
+        """Atomically reserve one attempt; lower priorities cannot eat the reserve.
+
+        Returns (ok, reason, retry_after): reason "ok" | "reserve" |
+        "unavailable". retry_after is set only for "reserve": seconds until
+        the earliest reset among the reserve-blocked buckets. The reserve
+        check and the quota debit share this one BEGIN IMMEDIATE
+        transaction, so concurrent Store instances cannot over-admit: a
+        background call is admitted only while every daily bucket still
+        holds its protected reserve after this call's cost. An unknown
+        priority fails closed to "normal" (the router 400s bad headers;
+        a forgetful internal caller cannot eat the interactive reserve).
+        """
+        if priority not in PRIORITIES:
+            priority = "normal"
         now = self.clock()
         with self.tx() as db:
             if self._cooldown(db, provider, now) or self._cooldown(db, model_key(provider, mid), now):
-                return False
+                return False, "unavailable", None
             bs = [self._bucket(db, provider, s, now) for s in self.bucket_specs(provider, mid, neurons)]
-            if not all(b["available"] for b in bs):
-                return False
+            reserve_after = None
+            for b in bs:
+                if b["rpm"] is not None and (b["minute_remaining"] or 0) < 1:
+                    return False, "unavailable", None
+                if b["daily_remaining"] <= 0 or b["daily_remaining"] - b["cost"] < -1e-9:
+                    return False, "unavailable", None
+                if b["daily_remaining"] - b["cost"] + 1e-9 < _protected(b, priority):
+                    wait = max(0.0, b["next_daily_reset"] - now)
+                    reserve_after = wait if reserve_after is None else min(reserve_after, wait)
+            if reserve_after is not None:
+                return False, "reserve", reserve_after
             db.execute("DELETE FROM minute_events WHERE ts<=?", (now - 60,))
             for b in bs:
                 minute = b["rpm"] is not None
@@ -295,7 +438,7 @@ class Store:
                      b["day_start"], b["daily_used"] + b["cost"]))
                 if minute:
                     db.execute("INSERT INTO minute_events(bucket,ts) VALUES(?,?)", (b["key"], now))
-            return True
+            return True, "ok", None
 
     def cool(self, target, retry_after=None, random_value=0.5, minimum=0):
         now = self.clock()
@@ -387,7 +530,7 @@ class Store:
                    + ", ".join(":" + c for c in LEDGER_COLUMNS) + ")", cur)
 
     def record(self, provider, mid, success, latency, error=None, usage=None,
-               task_id=None, role=None):
+               task_id=None, role=None, priority=None):
         key = model_key(provider, mid)
         now = self.clock()
         with self.tx() as db:
@@ -398,16 +541,50 @@ class Store:
             if usage is not None or task_id is not None:
                 try:
                     db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
-                        total_tokens,reasoning_tokens,cached_tokens,task_id,role)
-                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        total_tokens,reasoning_tokens,cached_tokens,task_id,role,priority)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                                (key, self.clock(), int(success),
                                 (usage or {}).get("prompt_tokens"), (usage or {}).get("completion_tokens"),
                                 (usage or {}).get("total_tokens"), (usage or {}).get("reasoning_tokens"),
-                                (usage or {}).get("cached_tokens"), task_id, role))
+                                (usage or {}).get("cached_tokens"), task_id, role,
+                                priority if priority in PRIORITIES else None))
                     # Keep the table bounded; aggregates cover the retained window.
                     db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
                 except Exception:  # noqa: BLE001 - usage is best-effort, never fails a completion
                     log.warning("usage row not recorded", exc_info=True)
+            if priority in PRIORITIES:
+                try:
+                    vals = {}
+                    for f in ("prompt_tokens", "completion_tokens", "total_tokens",
+                              "reasoning_tokens", "cached_tokens"):
+                        raw = (usage or {}).get(f) if success else None
+                        try:
+                            v = int(raw) if raw is not None else 0
+                        except (TypeError, ValueError, OverflowError):
+                            v = 0
+                        vals[f] = max(0, v)
+                    has_total = bool(success and isinstance(usage, dict)
+                                     and usage.get("total_tokens") is not None)
+                    db.execute("""INSERT INTO priority_usage(priority,requests,successful,
+                        prompt_tokens,completion_tokens,total_tokens,reasoning_tokens,
+                        cached_tokens,no_usage,measured_success)
+                        VALUES(?,1,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(priority) DO UPDATE SET
+                          requests=requests+1,
+                          successful=successful+excluded.successful,
+                          prompt_tokens=prompt_tokens+excluded.prompt_tokens,
+                          completion_tokens=completion_tokens+excluded.completion_tokens,
+                          total_tokens=total_tokens+excluded.total_tokens,
+                          reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,
+                          cached_tokens=cached_tokens+excluded.cached_tokens,
+                          no_usage=no_usage+excluded.no_usage,
+                          measured_success=measured_success+excluded.measured_success""",
+                               (priority, int(bool(success)), vals["prompt_tokens"],
+                                vals["completion_tokens"], vals["total_tokens"],
+                                vals["reasoning_tokens"], vals["cached_tokens"],
+                                0 if has_total else 1, 1 if has_total else 0))
+                except Exception:  # noqa: BLE001 - counters never fail a completion
+                    log.warning("priority usage counter not recorded", exc_info=True)
             if success:
                 # A concurrent success must not clear an active cooldown imposed by another request.
                 db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND until<=?",
@@ -663,7 +840,14 @@ class Store:
                             b = self._bucket(db, provider, spec, now)
                             buckets[spec[0]] = {k: b[k] for k in (
                                 "rpm", "minute_remaining", "daily_limit", "daily_used",
-                                "daily_remaining", "next_daily_reset")}
+                                "daily_remaining", "next_daily_reset",
+                                "reserve_interactive", "reserve_normal")}
+                            buckets[spec[0]]["remaining_interactive"] = \
+                                b["remaining_for"]["interactive"]
+                            buckets[spec[0]]["remaining_normal"] = \
+                                b["remaining_for"]["normal"]
+                            buckets[spec[0]]["remaining_background"] = \
+                                b["remaining_for"]["background"]
                 cooldowns = {}
                 for row in db.execute("SELECT * FROM cooldowns WHERE until>?", (now,)):
                     if row["provider"] == provider or any(
@@ -698,8 +882,16 @@ class Store:
             models = {}
             for r in db.execute(grouped).fetchall():
                 models[r["model"]] = self._usage_row(r, fields)
+            # Attempts by priority from the bounded counter table; this
+            # counts every recorded attempt, unlike the usage-row totals
+            # above. Legacy usage seeds "unknown" at migration.
+            priorities = {}
+            for r in db.execute("SELECT * FROM priority_usage ORDER BY priority"):
+                name = r["priority"] if r["priority"] in PRIORITIES else "unknown"
+                priorities[name] = self._usage_row(r, fields)
         out = self._usage_row(total, fields)
         out["by_model"] = models
+        out["by_priority"] = priorities
         return out
 
     @staticmethod
@@ -712,6 +904,87 @@ class Store:
         out["tokens_per_success"] = (round(out["total_tokens"] / measured, 1)
                                      if measured else None)
         return out
+
+    def record_rate_limit_headers(self, provider, mid, parsed):
+        """Persist one bounded provider rate-limit header view (issue #246).
+
+        Whole-row replace: fields absent from `parsed` become NULL, so a
+        partial update cannot resurrect a stale remaining count. Only
+        provider metadata is stored, never prompt/content.
+        """
+        if not parsed:
+            return
+        scope = provider if provider in SHARED_RATE_LIMIT_PROVIDERS \
+            else model_key(provider, mid)
+        now = self.clock()
+        with self.tx() as db:
+            db.execute("""INSERT INTO provider_quota_headers
+                (scope,provider,remaining_requests,limit_requests,
+                 remaining_tokens,limit_tokens,reset_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope) DO UPDATE SET
+                  provider=excluded.provider,
+                  remaining_requests=excluded.remaining_requests,
+                  limit_requests=excluded.limit_requests,
+                  remaining_tokens=excluded.remaining_tokens,
+                  limit_tokens=excluded.limit_tokens,
+                  reset_at=excluded.reset_at, updated_at=excluded.updated_at""",
+                       (scope, provider, parsed.get("remaining_requests"),
+                        parsed.get("limit_requests"), parsed.get("remaining_tokens"),
+                        parsed.get("limit_tokens"), parsed.get("reset_at"), now))
+            db.execute("DELETE FROM provider_quota_headers WHERE updated_at<?",
+                       (now - 8 * 86400,))
+
+    def low_quota_models(self, models):
+        """Model keys whose fresh provider headers say nearly exhausted.
+
+        Demote-only ordering input: headers never admit or refuse a
+        request; local quota/cooldowns remain the authority.
+        priority.low_quota_fraction = 0 disables this entirely.
+        """
+        pr = self.cfg.get("priority") or {}
+        frac = _fraction(pr.get("low_quota_fraction", 0.10), default=0.0)
+        if frac <= 0 or not models:
+            return set()
+        now = self.clock()
+        with self.tx() as db:
+            rows = {r["scope"]: r for r in
+                    db.execute("SELECT * FROM provider_quota_headers")}
+        low = set()
+        for provider, mid in models:
+            cands = [rows.get(model_key(provider, mid)), rows.get(provider)]
+            row = max((r for r in cands if r is not None),
+                      key=lambda r: r["updated_at"], default=None)
+            if row is None:
+                continue
+            if row["reset_at"] is not None:
+                if row["reset_at"] <= now:
+                    continue  # window already reset: the view is stale
+            elif now - row["updated_at"] > 3600:
+                continue
+            for rem, lim in ((row["remaining_requests"], row["limit_requests"]),
+                             (row["remaining_tokens"], row["limit_tokens"])):
+                if rem is None:
+                    continue
+                threshold = max(1, math.ceil(frac * lim)) if lim else 2
+                if rem <= threshold:
+                    low.add(model_key(provider, mid))
+                    break
+        return low
+
+    def rate_limit_header_summary(self):
+        """Persisted provider header views for stats/status, by scope."""
+        with self.tx() as db:
+            rows = db.execute(
+                "SELECT * FROM provider_quota_headers ORDER BY scope").fetchall()
+        return {r["scope"]: {
+            "provider": r["provider"],
+            "remaining_requests": r["remaining_requests"],
+            "limit_requests": r["limit_requests"],
+            "remaining_tokens": r["remaining_tokens"],
+            "limit_tokens": r["limit_tokens"],
+            "reset_at": r["reset_at"], "updated_at": r["updated_at"],
+        } for r in rows}
 
     def record_task(self, task_id, success, role=None):
         """Record a client-reported task outcome (POST /v1/megacook/task)."""

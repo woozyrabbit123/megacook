@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -191,6 +192,8 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
             if flags.get("compaction"):
                 self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+            if flags.get("priority"):
+                self.send_header("X-Megacook-Priority", str(flags["priority"]))
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, str(value))
             self.end_headers()
@@ -230,10 +233,28 @@ def make_server(router, port=None):
             payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
             extra = None
             retry_after = getattr(e, "retry_after", None)
-            if e.code == "free_lanes_exhausted_queued" and retry_after:
+            if retry_after:
+                # Any error carrying retry_after (queue exhaustion and
+                # priority_reserve alike) emits the header + body field.
                 payload["retry_after"] = retry_after
                 extra = {"Retry-After": retry_after}
             self.send_json(e.status, payload, extra_headers=extra)
+
+        def client_gone(self):
+            """Best-effort disconnect probe for a queued request (issue #246).
+
+            Only consulted while queued, before any response bytes. Any
+            probe error means "not gone": a buggy probe must never drop a
+            live client.
+            """
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(
+                    1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except (OSError, ValueError):
+                return False
 
         def do_GET(self):
             try:
@@ -531,7 +552,8 @@ def make_server(router, port=None):
                     headers=self.headers,
                     task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
                     role=self.task_header("X-Megacook-Task", ROLE_RE),
-                    session=self.task_header("X-Megacook-Session", TASK_ID_RE))
+                    session=self.task_header("X-Megacook-Session", TASK_ID_RE),
+                    client_gone=self.client_gone)
                 if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
@@ -547,6 +569,8 @@ def make_server(router, port=None):
                     self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
                 if flags.get("compaction"):
                     self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+                if flags.get("priority"):
+                    self.send_header("X-Megacook-Priority", str(flags["priority"]))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -33,6 +34,14 @@ _CGROUP_LIMIT_FILES = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memor
 # so the figure is reported unknown/ignored instead of sizing against it.
 _MAX_PHYSICAL_CORES = 1 << 20
 _MAX_VRAM_MB = 1 << 20  # 1 TiB of VRAM
+# Probe inputs are small by construction (/proc, /sys, the config template,
+# one line per GPU).  Anything past these caps is a planted file or a lying
+# probe binary, so the probe fails closed instead of reading it whole.
+# 4 MiB still covers /proc/cpuinfo on a many-hundred-thread host.
+MAX_PROBE_BYTES = 4 * 1024 * 1024
+MAX_PROBE_OUTPUT_CHARS = 64 * 1024
+MAX_GPU_DEVICES = 64
+_MAX_GPU_NAME_CHARS = 256
 
 
 def _figure(name, value, minimum=0) -> int:
@@ -65,11 +74,36 @@ def _memory_figure(name, value):
 
 
 def read_text(path):
-    """Text of ``path`` or None when it cannot be read (missing, permission)."""
+    """Text of ``path`` or None when it cannot be trusted/read.
+
+    Bounded and non-blocking: only a regular file of at most
+    ``MAX_PROBE_BYTES`` is read (cap + 1, refuse beyond it).  A planted
+    huge file, FIFO, device or directory at a probe path returns None
+    instead of being read whole into memory or blocking the installer.
+    """
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        remaining = MAX_PROBE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
     except OSError:
         return None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_PROBE_BYTES:
+        return None
+    return raw.decode("utf-8", errors="replace")
 
 
 def _exists(path):
@@ -142,6 +176,14 @@ def parse_cpuinfo(text: str) -> dict:
     return {"physical": physical, "model": model}
 
 
+def _probe_stdout(res):
+    """Captured probe stdout as bounded text, or None to fail closed."""
+    out = getattr(res, "stdout", None)
+    if not isinstance(out, str) or len(out) > MAX_PROBE_OUTPUT_CHARS:
+        return None
+    return out
+
+
 def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
     """NVIDIA GPUs and their dedicated VRAM (MiB), via nvidia-smi."""
     if not which("nvidia-smi"):
@@ -153,9 +195,17 @@ def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
         return []
     if getattr(res, "returncode", 1) != 0:
         return []
+    stdout = _probe_stdout(res)
+    if stdout is None:
+        return []
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) > MAX_GPU_DEVICES:
+        return []
     gpus = []
-    for line in (getattr(res, "stdout", "") or "").splitlines():
+    for line in lines:
         name, _, mem = line.partition(",")
+        if len(name.strip()) > _MAX_GPU_NAME_CHARS:
+            return []
         try:
             parsed = float(mem.strip())
         except ValueError:
@@ -179,7 +229,12 @@ def probe_apple(machine: str, run=subprocess.run) -> list:
         return []
     if getattr(res, "returncode", 1) != 0:
         return []
-    brand = (getattr(res, "stdout", "") or "").strip()
+    stdout = _probe_stdout(res)
+    if stdout is None:
+        return []
+    brand = stdout.strip()
+    if len(brand) > _MAX_GPU_NAME_CHARS:
+        return []
     if not brand.startswith("Apple"):
         return []
     return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
@@ -207,7 +262,11 @@ def detect_keys(env=None, env_file=None) -> dict:
         merged = config_mod.env_with_file(env, env_file)
     except OSError:
         merged = env
-    template = tomllib.loads(Path(config_mod.DEFAULT_TEMPLATE).read_text(encoding="utf-8"))
+    template_text = read_text(config_mod.DEFAULT_TEMPLATE)
+    if template_text is None:
+        raise OSError(f"config template {config_mod.DEFAULT_TEMPLATE} is "
+                      "unreadable or exceeds the probe size cap")
+    template = tomllib.loads(template_text)
     providers = template.get("providers", {})
     present, ready, waiting = [], [], []
     for name, prov in providers.items():

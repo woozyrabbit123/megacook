@@ -285,8 +285,11 @@ megacook --config ~/.config/megacook/config.toml router
 
 ## megacook usage
 
-`megacook usage` shows token usage per model. `--json` prints the usage report
-as JSON instead of a table.
+`megacook usage` shows token usage per model, plus usage by priority
+(interactive/normal/background) and remaining priority reserve when configured.
+`--json` prints the usage report as JSON instead of a table, including the
+`priority` block (fractions, reserve remaining per bucket, usage by priority,
+provider rate-limit header view).
 
 ```bash
 megacook usage --json

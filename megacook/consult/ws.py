@@ -32,22 +32,33 @@ MAX_FRAME_PAYLOAD = 64 * 1024 * 1024
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 MAX_HTTP_BODY_SIZE = 16 * 1024 * 1024
 _MAX_CONTROL_PAYLOAD = 125  # RFC 6455 §5.5
+# 1 day: far above the 10s/30s defaults here, far below the magnitudes where
+# socket.settimeout / deadline maths overflow (issue #306).
+MAX_TIMEOUT = 86400.0
 
 
 def _validate_timeout(timeout, *, allow_none: bool = False):
     """Refuse timeouts that would corrupt deadline maths or socket calls.
 
-    Finite, non-bool, >= 0 numbers only; ``None`` keeps its meaning (no
-    deadline / caller default) only where ``allow_none`` is set.
+    Finite, non-bool numbers in [0, MAX_TIMEOUT] only; ``None`` keeps its
+    meaning (no deadline / caller default) only where ``allow_none`` is set.
     """
     if timeout is None and allow_none:
         return timeout
+    # Compare ints without converting to float: math.isfinite(10**400)
+    # raises OverflowError, and int/float comparison is exact, so the
+    # magnitude cap below rejects huge ints cleanly as ValueError.
     if (isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout < 0):
+            or (isinstance(timeout, float) and not math.isfinite(timeout))
+            or timeout < 0
+            or timeout > MAX_TIMEOUT):
+        shown = repr(timeout)
+        if len(shown) > 40:
+            shown = shown[:37] + "..."
         raise ValueError(
-            f"timeout must be a finite number >= 0, got {timeout!r}")
+            f"timeout must be a finite number between 0 and "
+            f"{MAX_TIMEOUT:g} seconds, got {shown}")
     return timeout
 
 
@@ -167,7 +178,15 @@ class WebSocket:
         self.close()
         raise WebSocketError(message)
 
-    def _read_frame(self) -> tuple[bool, int, bytes]:
+    def _read_frame(self, max_data_payload: int | None = None
+                    ) -> tuple[bool, int, bytes]:
+        """Read one frame.
+
+        ``max_data_payload`` is the caller's remaining message budget: a
+        data/continuation frame advertising more than that is refused from
+        its header, before its payload is read (issue #306). Control frames
+        keep their 125-byte cap and never consume message budget.
+        """
         b0, b1 = self._read_exact(2)
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
@@ -192,6 +211,12 @@ class WebSocket:
             self._fail(
                 f"websocket frame too large: {length} bytes "
                 f"(max {MAX_FRAME_PAYLOAD})")
+        if (opcode < 0x8 and max_data_payload is not None
+                and length > max_data_payload):
+            self._fail(
+                f"websocket message too large: frame of {length} bytes "
+                f"exceeds remaining budget {max_data_payload} "
+                f"(max {MAX_MESSAGE_SIZE})")
         payload = self._read_exact(length)
         return fin, opcode, payload
 
@@ -207,7 +232,8 @@ class WebSocket:
                 if remaining <= 0:
                     raise TimeoutError("websocket recv timed out")
                 self._sock.settimeout(remaining)
-            fin, opcode, payload = self._read_frame()
+            fin, opcode, payload = self._read_frame(
+                max_data_payload=MAX_MESSAGE_SIZE - total)
             if opcode == 0x9:  # ping (may arrive mid-fragment)
                 self._send_frame(payload, 0xA)
                 continue

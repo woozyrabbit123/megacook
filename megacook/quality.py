@@ -22,15 +22,23 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 from .config import state_dir
 from .evalset import EvalSetError, grade_row, validate_oracle
-from .private_fs import atomic_write_text
+from .private_fs import atomic_write_text, open_private_lock
+
+try:  # pragma: no cover - fcntl exists on Linux
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 # Eval categories are task classes (see routing.TASK_CLASSES) plus the
 # distinct tool_calling class, so scores line up with `rank --task <class>`.
@@ -302,32 +310,76 @@ class QualityStore:
         self.path = Path(path)
         self.clock = clock
         self._data = None
+        self._sig = None
+        # Serialises this instance's threads; the flock in _locked()
+        # serialises instances and processes sharing the same file.
+        self._lock = threading.RLock()
 
     @classmethod
     def for_config(cls, cfg, clock=time.time):
         return cls(state_dir(cfg) / "quality.json", clock=clock)
 
-    def _load(self):
-        if self._data is None:
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw = {}
-            if not isinstance(raw, dict):
-                raw = {}
-            scores = raw.get("scores")
-            completed = raw.get("completed")
-            self._data = {
-                "version": 1,
-                "scores": scores if isinstance(scores, dict) else {},
-                "completed": completed if isinstance(completed, dict) else {},
-            }
+    def _signature(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _load(self, force=False):
+        # Change-aware cache: another instance/process may have replaced
+        # the file since we last read it (the server records live outcomes
+        # from a fresh store per request while `eval run` writes from its
+        # own process), and serving our first snapshot forever would both
+        # hide those records and, on save, overwrite them.  Stat before
+        # reading so a replace racing the read can only make the cached
+        # signature older than the data, never newer.
+        sig = self._signature()
+        if self._data is not None and not force and sig == self._sig:
+            return self._data
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        scores = raw.get("scores")
+        completed = raw.get("completed")
+        self._data = {
+            "version": 1,
+            "scores": scores if isinstance(scores, dict) else {},
+            "completed": completed if isinstance(completed, dict) else {},
+        }
+        self._sig = sig
         return self._data
 
+    @contextmanager
+    def _locked(self):
+        """Exclusive cross-process lock for one read-modify-write.
+
+        The lock file goes through ``open_private_lock``, so a planted
+        symlink/hardlink/FIFO at the lock path fails closed instead of
+        handing two writers flocks on different inodes.
+        """
+        with self._lock:
+            if fcntl is None:  # pragma: no cover - non-POSIX fallback
+                yield
+                return
+            lock_path = self.path.with_name(self.path.name + ".lock")
+            with open_private_lock(lock_path) as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
     def _save(self):
+        # Callers hold _locked(), so no compliant writer can replace the
+        # file between the write and recording its signature.
         atomic_write_text(self.path,
                           json.dumps(self._data, indent=2, sort_keys=True) + "\n",
                           mkdir=True)
+        self._sig = self._signature()
 
     def record(self, model, category, score, *, source="eval", case_id=None,
                catastrophic=False, ts=None):
@@ -337,17 +389,21 @@ class QualityStore:
         if isinstance(score, bool) or not isinstance(score, (int, float)) \
                 or not math.isfinite(score) or not 0.0 <= score <= 1.0:
             raise QualityError("score must be a number in [0, 1]")
-        data = self._load()
-        bucket = data["scores"].setdefault(model, {}).setdefault(category, [])
         event = {"ts": float(self.clock() if ts is None else ts),
                  "score": float(score), "source": str(source)}
         if case_id:
             event["case_id"] = str(case_id)
         if catastrophic:
             event["catastrophic"] = True
-        bucket.append(event)
-        del bucket[:-MAX_EVENTS_PER_BUCKET]
-        self._save()
+        with self._locked():
+            # Reload under the lock: merging with what is on disk now is
+            # what stops concurrent writers dropping each other's events
+            # and completion markers.
+            data = self._load(force=True)
+            bucket = data["scores"].setdefault(model, {}).setdefault(category, [])
+            bucket.append(event)
+            del bucket[:-MAX_EVENTS_PER_BUCKET]
+            self._save()
         return event
 
     def summary(self, model, category, *, now=None, half_life_seconds=604800.0,
@@ -364,7 +420,9 @@ class QualityStore:
         half = float(half_life_seconds) if half_life_seconds else 604800.0
         events = []
         if category:
-            events = (self._load()["scores"].get(model) or {}).get(category) or []
+            with self._lock:
+                found = (self._load()["scores"].get(model) or {}).get(category) or []
+                events = list(found) if isinstance(found, list) else found
         weight = weighted = 0.0
         catastrophic = 0
         last_at = None
@@ -396,15 +454,18 @@ class QualityStore:
         }
 
     def is_completed(self, key):
-        return key in self._load()["completed"]
+        with self._lock:
+            return key in self._load()["completed"]
 
     def mark_completed(self, key, status, *, model, case_id, category):
-        data = self._load()
-        data["completed"][key] = {
-            "status": status, "model": model, "case_id": case_id,
-            "category": normalize_category(category), "ts": float(self.clock()),
-        }
-        self._save()
+        with self._locked():
+            data = self._load(force=True)
+            data["completed"][key] = {
+                "status": status, "model": model, "case_id": case_id,
+                "category": normalize_category(category),
+                "ts": float(self.clock()),
+            }
+            self._save()
 
 
 def _ranking_cfg(cfg):

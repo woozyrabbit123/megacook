@@ -13,7 +13,8 @@ from megacook.consult.errors import TransportError
 from megacook.consult.ws import CDP, Tab, WebSocket, WebSocketError
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-BAD_TIMEOUTS = [math.nan, math.inf, -math.inf, True, False, -1, -0.5, "1", None]
+BAD_TIMEOUTS = [math.nan, math.inf, -math.inf, True, False, -1, -0.5, "1",
+                10**400, 1e308, 10**18, 86401, None]  # None last: [:-1] drops it
 
 
 def frame(payload: bytes, opcode: int = 1, fin: bool = True, rsv: int = 0) -> bytes:
@@ -94,6 +95,40 @@ def test_fragmented_message_over_total_cap_refused(monkeypatch):
         ws.recv_text(timeout=1)
     assert ws.closed is True
     assert fake.closed is True
+
+
+def test_fragment_header_over_remaining_budget_refused_without_payload(monkeypatch):
+    # Second frame is header only: advertised length (5) exceeds the
+    # remaining budget (10 - 6 = 4), so refusal must come from the header.
+    # If the payload were read first, the empty fake socket would instead
+    # raise "connection closed".
+    monkeypatch.setattr(ws_module, "MAX_MESSAGE_SIZE", 10)
+    header_only = bytes([0x80, 5])  # FIN continuation, length 5, no payload
+    ws, fake = connected(frame(b"123456", fin=False), header_only)
+    with pytest.raises(WebSocketError, match="too large"):
+        ws.recv_text(timeout=1)
+    assert ws.closed is True
+    assert fake.closed is True
+
+
+def test_data_frame_header_over_message_budget_refused_without_payload(monkeypatch):
+    monkeypatch.setattr(ws_module, "MAX_MESSAGE_SIZE", 4)
+    header_only = bytes([0x81, 5])  # FIN text, length 5, no payload
+    ws, fake = connected(header_only)
+    with pytest.raises(WebSocketError, match="too large"):
+        ws.recv_text(timeout=1)
+    assert ws.closed is True
+    assert fake.closed is True
+
+
+def test_ping_mid_fragment_does_not_consume_message_budget(monkeypatch):
+    monkeypatch.setattr(ws_module, "MAX_MESSAGE_SIZE", 5)
+    ws, fake = connected(frame(b"hel", fin=False),
+                         frame(b"pp", opcode=0x9),
+                         frame(b"lo", opcode=0, fin=True))
+    assert ws.recv_text(timeout=1) == "hello"  # exactly at cap; ping not counted
+    assert fake.sent  # pong was sent
+    ws.close()
 
 
 def test_single_frame_over_message_cap_refused(monkeypatch):
@@ -209,6 +244,14 @@ def test_zero_timeout_is_allowed():
     ws = WebSocket("ws://127.0.0.1:9222/x", timeout=0, _socket=fake)
     ws.close()
     assert CDP("http://127.0.0.1:9222", timeout=0).timeout == 0
+
+
+def test_max_timeout_is_allowed():
+    assert ws_module.MAX_TIMEOUT == 86400.0
+    fake = FakeSocket()
+    ws = WebSocket("ws://127.0.0.1:9222/x", timeout=86400, _socket=fake)
+    ws.close()
+    assert CDP("http://127.0.0.1:9222", timeout=86400.0).timeout == 86400.0
 
 
 # -- CDP HTTP body cap ------------------------------------------------------------

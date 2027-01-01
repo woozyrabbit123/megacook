@@ -38,7 +38,7 @@ from .structured import (
     validate_completion,
 )
 from .config import load as load_config, provider_allowed, state_dir
-from .store import model_key
+from .store import PRIORITIES, model_key
 from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
 from .store import day_window
@@ -66,11 +66,14 @@ class RequestError(Exception):
 
 
 class UpstreamError(Exception):
-    def __init__(self, status, retry_after=None, message=None, provider_code=None, provider_message=None):
+    def __init__(self, status, retry_after=None, message=None, provider_code=None,
+                 provider_message=None, rate_limit=None):
         self.status = status
         self.retry_after = retry_after
         self.provider_code = provider_code
         self.provider_message = provider_message
+        # Parsed provider rate-limit headers (issue #246), or None.
+        self.rate_limit = rate_limit
         super().__init__(message or (f"HTTP {status}" if status else "upstream connection error"))
 
 
@@ -121,13 +124,204 @@ def http_transport(provider, url, payload, headers, timeout):
         except (OSError, ValueError, TypeError):
             provider_code = None
             provider_message = None
+        rate_limit = parse_rate_limit_headers(provider, e.headers, time.time())
         e.close()
-        raise UpstreamError(e.code, retry, provider_code=provider_code, provider_message=provider_message) from None
+        raise UpstreamError(e.code, retry, provider_code=provider_code,
+                            provider_message=provider_message,
+                            rate_limit=rate_limit) from None
 
 
 def header(resp, name):
     h = getattr(resp, "headers", None) or {}
     return h.get(name)
+
+
+# Provider rate-limit header feedback (issue #246). Groq sends
+# x-ratelimit-{limit,remaining,reset}-{requests,tokens} (reset is a duration
+# like "2m59.56s"); OpenRouter sends x-ratelimit-{limit,remaining,reset}
+# (reset is epoch milliseconds); Gemini's OpenAI-compatible endpoint and
+# generic providers may send x-ratelimit-* or the IETF ratelimit-* names.
+# Absence is normal. Parsing is strict and bounded: malformed, negative or
+# non-finite values are ignored, never guessed, and the result is only an
+# ordering hint -- it never admits a request.
+_RL_ALIASES = {
+    "remaining_requests": ("x-ratelimit-remaining-requests",
+                           "x-ratelimit-remaining", "ratelimit-remaining"),
+    "limit_requests": ("x-ratelimit-limit-requests",
+                       "x-ratelimit-limit", "ratelimit-limit"),
+    "remaining_tokens": ("x-ratelimit-remaining-tokens",),
+    "limit_tokens": ("x-ratelimit-limit-tokens",),
+}
+_RL_RESET = ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens",
+             "x-ratelimit-reset", "ratelimit-reset")
+_RL_DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+
+
+def _bounded_count(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        n = float(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(n) or n < 0:
+        return None
+    return int(min(n, 10 ** 12))
+
+
+def _reset_at(value, now):
+    """Epoch seconds for a reset header, or None if unusable/out of window.
+
+    Accepts a duration ("2m59.56s", "7.66s"), plain delta seconds, epoch
+    seconds, or epoch milliseconds. The result must land in
+    [now - 60, now + 8 days]; anything else is ignored.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    reset = None
+    parts = _RL_DURATION.findall(text)
+    if parts and "".join(n + u for n, u in parts) == text.replace(" ", ""):
+        factors = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+        reset = now + sum(float(n) * factors[u] for n, u in parts)
+    else:
+        try:
+            n = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(n) or n < 0:
+            return None
+        if n >= 10 ** 11:  # epoch milliseconds (OpenRouter)
+            reset = n / 1000.0
+        elif n >= 10 ** 9:  # epoch seconds
+            reset = n
+        else:  # delta seconds (IETF ratelimit-reset)
+            reset = now + n
+    if reset is None or not math.isfinite(reset):
+        return None
+    if reset < now - 60 or reset > now + 8 * 86400:
+        return None
+    return reset
+
+
+def parse_rate_limit_headers(provider, headers, now=None):
+    """Bounded remaining/limit view from response headers, or None.
+
+    Only fields actually present and valid are returned. `provider` is
+    accepted for future per-provider quirks; the alias table above covers
+    Groq, OpenRouter, Gemini-style and generic names uniformly.
+    """
+    if not headers or not hasattr(headers, "items"):
+        return None
+    if now is None:
+        now = time.time()
+    lower = {}
+    for k, v in headers.items():
+        lower.setdefault(str(k).lower(), v)
+    out = {}
+    for field, names in _RL_ALIASES.items():
+        for name in names:
+            if name in lower:
+                n = _bounded_count(lower[name])
+                if n is not None:
+                    out[field] = n
+                break
+    for name in _RL_RESET:
+        if name in lower:
+            reset = _reset_at(lower[name], now)
+            if reset is not None:
+                out["reset_at"] = reset
+            break
+    return out or None
+
+
+class _PriorityGate:
+    """In-process queue admission by priority, with ageing (issue #246).
+
+    Waiters are admitted in effective-priority order (one level gained per
+    ageing interval waited, FIFO within a level, so background eventually
+    proceeds), but a waiter whose lane is not ready does not block later
+    waiters whose lanes are free (skip-not-ready: no head-of-line
+    blocking for a pinned model cooling while another lane is open).
+    No quota is reserved while waiting; the atomic consume_result() in
+    the post-admission pass is still the proof. One process serves the
+    queue; multi-process fairness is out of scope (remote-queue, #232).
+    """
+
+    def __init__(self, ageing_seconds=30.0, clock=time.monotonic):
+        self.ageing = self._sane_ageing(ageing_seconds)
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._waiters = []
+        self._seq = 0
+
+    @staticmethod
+    def _sane_ageing(value):
+        try:
+            ageing = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 30.0
+        if isinstance(value, bool) or not math.isfinite(ageing) or ageing <= 0:
+            return 30.0
+        return max(1.0, ageing)
+
+    def _effective(self, waiter, now):
+        steps = int(max(0.0, now - waiter["enqueued_at"]) // self.ageing)
+        return (max(0, waiter["rank"] - steps), waiter["seq"])
+
+    def wait_turn(self, priority, bound, lane_ready, client_gone, sleep,
+                  ageing_seconds=None):
+        """(admitted, waited_seconds); raises RequestError(499) if gone.
+
+        False means the bound expired. Always deregisters, so a
+        disconnected or timed-out waiter never blocks or reserves quota.
+        """
+        if ageing_seconds is not None:
+            self.ageing = self._sane_ageing(ageing_seconds)
+        rank = PRIORITIES.index(priority) if priority in PRIORITIES else 1
+        with self._lock:
+            self._seq += 1
+            me = {"seq": self._seq, "enqueued_at": self.clock(),
+                  "rank": rank, "lane_ready": lane_ready}
+            self._waiters.append(me)
+        waited = 0.0
+        try:
+            while True:
+                if client_gone is not None and client_gone():
+                    raise RequestError(499, "client disconnected while queued",
+                                       "client_disconnected")
+                now = self.clock()
+                with self._lock:
+                    snapshot = list(self._waiters)
+                # Only a ready waiter ahead of me blocks me (skip-not-ready);
+                # lower-priority ready waiters do not.
+                blocked = False
+                mine_ready = False
+                for waiter in sorted(snapshot,
+                                     key=lambda w: self._effective(w, now)):
+                    try:
+                        ready = bool(waiter["lane_ready"]())
+                    except Exception:  # a lane that cannot be checked is not ready
+                        ready = False
+                    if waiter is me:
+                        mine_ready = ready
+                        break
+                    if ready:
+                        blocked = True
+                        break
+                if mine_ready and not blocked:
+                    return True, waited
+                if waited >= bound:
+                    return False, waited
+                step = min(0.1, bound - waited)
+                sleep(step)
+                waited += step
+        finally:
+            with self._lock:
+                if me in self._waiters:
+                    self._waiters.remove(me)
 
 
 def sse_events(resp):
@@ -685,6 +879,8 @@ class Router:
         # context-length rejections; bounded by routing.context_learned_ttl_seconds.
         self._learned_context = {}
         self._learned_context_lock = threading.Lock()
+        self._priority_gate = _PriorityGate(
+            (cfg.get("priority") or {}).get("queue_ageing_seconds", 30.0))
         self._slots = self._build_slots(cfg)
 
     @staticmethod
@@ -848,12 +1044,17 @@ class Router:
             prefer = set((routing.get("prefer") or {}).get(task) or [])
         adaptive = (self.cfg.get("adaptive") or {}).get("enabled", True)
         health = self.store.provider_health([p for p, _ in candidates]) if adaptive else {}
+        try:
+            low = self.store.low_quota_models(candidates)
+        except Exception:  # ordering hint only
+            low = set()
 
         def tier(pair):
             provider, mid = pair
             demoted = 1 if (health.get(provider) or {}).get("demoted") else 0
             available = 0 if self.store.status(provider, mid)["available"] else 1
-            return (available, demoted)
+            nearly_out = 1 if model_key(provider, mid) in low else 0
+            return (available, demoted, nearly_out)
 
         first_pref = f"{candidates[0][0]}/{candidates[0][1]}" in prefer
         first_tier = tier(candidates[0])
@@ -1212,7 +1413,9 @@ class Router:
         rest = [c for c in candidates if c[0] not in local]
         return mine + rest if policy == "prefer" else rest + mine
 
-    def complete(self, body, headers=None, task_id=None, role=None, session=None):
+    def complete(self, body, headers=None, task_id=None, role=None, session=None,
+                 client_gone=None):
+        self.last_flags = {}
         if session is None:
             session = header_session(headers)
         if self.cfg_error:
@@ -1221,6 +1424,14 @@ class Router:
             raise RequestError(400, "request body must be a JSON object")
         if kill_switch_on(self.cfg):
             raise RequestError(503, "kill switch is active; refusing external model calls", "kill_switch")
+        # Priority is resolved after the kill switch (its precedence is
+        # unchanged) and is only a scheduling hint: it never bypasses
+        # quota, privacy, free-model or approval gates below, all of which
+        # also run before any cache replay. It is self-asserted, like the
+        # role header: cooperative scheduling among trusted local callers,
+        # not a security boundary.
+        priority = self._priority(headers, role)
+        self.last_flags = {"priority": priority}
         requested = body.get("model", "auto")
         pinned_cohere = isinstance(requested, str) and requested != "auto" and (
             requested.startswith("cohere/") or requested in {
@@ -1357,7 +1568,8 @@ class Router:
             trust = "private"
         if denylist_unreadable:
             trust = "private"
-        self.last_flags = {"trust": trust, "agent": agent, "task": task, "send_tools": []}
+        self.last_flags = {"trust": trust, "agent": agent, "task": task,
+                           "send_tools": [], "priority": priority}
         allowed_private = None
         if trust == "private":
             allowed_private = set(self.cfg.get("security", {}).get("private_providers") or [])
@@ -1480,7 +1692,9 @@ class Router:
                                                         pinned_cohere=pinned_cohere,
                                                         session=session, primary=primary,
                                                         queue_bound=self._queue_bound(headers),
-                                                        strict_active=strict_active)
+                                                        strict_active=strict_active,
+                                                        priority=priority,
+                                                        client_gone=client_gone)
             if streaming and not isinstance(result, dict):
                 recover = None
                 # A strict stream was buffered and validated upstream; a
@@ -1491,7 +1705,7 @@ class Router:
                         return self._recover_stream(
                             work, candidates, _selected, partial,
                             task_id=task_id, role=role, session=session,
-                            max_attempts=max_attempts)
+                            max_attempts=max_attempts, priority=priority)
                 if use_cache or recover is not None:
                     def on_complete(events, _selected=selected):
                         assembled = events_to_completion(events)
@@ -1525,7 +1739,8 @@ class Router:
             raise
 
     def _recover_stream(self, work, candidates, selected, partial,
-                        task_id=None, role=None, session=None, max_attempts=6):
+                        task_id=None, role=None, session=None, max_attempts=6,
+                        priority="normal"):
         """One continuation attempt on another eligible free model.
 
         Reserves quota and counts against the task attempt budget through the
@@ -1555,8 +1770,74 @@ class Router:
             self.store.record_task_request(task_id, task_hash(cont))
         _, stream = self._complete_upstream(
             cont, others, True, task_id=task_id, role=role,
-            max_attempts=max_attempts, session=session, primary=0)
+            max_attempts=max_attempts, session=session, primary=0,
+            priority=priority)
         return stream
+
+    def _priority(self, headers, role):
+        """X-Megacook-Priority, else roles.<role>.priority, else normal.
+
+        Unknown, empty or conflicting values are a 400, never silently
+        ignored (same fail-closed rule as the strict-output header).
+        Identical duplicates are fine.
+        """
+        seen = set()
+        if headers and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() != "x-megacook-priority":
+                    continue
+                if not isinstance(value, str) or \
+                        value.strip().lower() not in PRIORITIES:
+                    raise RequestError(
+                        400, "x-megacook-priority must be interactive, "
+                             "normal or background")
+                seen.add(value.strip().lower())
+        if len(seen) > 1:
+            raise RequestError(400, "conflicting x-megacook-priority headers")
+        if seen:
+            return seen.pop()
+        role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
+        if isinstance(role_cfg, dict) and role_cfg.get("priority") in PRIORITIES:
+            return role_cfg["priority"]
+        return "normal"
+
+    def _note_rate_limit_headers(self, provider, mid, headers, parsed=None):
+        """Persist provider header feedback; never fail a completion on it."""
+        try:
+            if parsed is None:
+                parsed = parse_rate_limit_headers(
+                    provider, headers, self.store.clock())
+            if parsed:
+                self.store.record_rate_limit_headers(provider, mid, parsed)
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail a call
+            log.warning("rate-limit headers not recorded", exc_info=True)
+
+    def _priority_block(self, snap=None, usage=None):
+        """Reserve + usage-by-priority + header view for stats/status."""
+        pr = self.cfg.get("priority") or {}
+        if snap is None:
+            snap = self.store.quota_snapshot()
+        if usage is None:
+            usage = self.store.usage_summary()
+        reserve = {}
+        for provider, info in snap.items():
+            reserve[provider] = {
+                key: {k: bucket.get(k) for k in (
+                    "daily_limit", "daily_remaining", "reserve_interactive",
+                    "reserve_normal", "remaining_interactive",
+                    "remaining_normal", "remaining_background",
+                    "next_daily_reset")}
+                for key, bucket in (info.get("buckets") or {}).items()}
+        return {
+            "interactive_reserve_fraction":
+                pr.get("interactive_reserve_fraction", 0.0),
+            "normal_reserve_fraction": pr.get("normal_reserve_fraction", 0.0),
+            "queue_ageing_seconds": pr.get("queue_ageing_seconds", 30.0),
+            "low_quota_fraction": pr.get("low_quota_fraction", 0.10),
+            "reserve": reserve,
+            "usage_by_priority": usage.get("by_priority") or {},
+            "rate_limit_headers": self.store.rate_limit_header_summary(),
+        }
 
     def _strict_requested(self, headers) -> bool:
         """Strict structured validation: config default, header overrides.
@@ -1669,7 +1950,8 @@ class Router:
 
     def _complete_upstream(self, work, candidates, streaming, task_id=None, role=None,
                            max_attempts=6, pinned_cohere=False, session=None, primary=0,
-                           queue_bound=0.0, strict_active=False):
+                           queue_bound=0.0, strict_active=False, priority="normal",
+                           client_gone=None):
         """One walk down the candidate chain per pass, retrying transient 429/503s.
 
         A call that only saw 429/503 (or found every candidate cooling) waits
@@ -1693,48 +1975,92 @@ class Router:
                 work, candidates, streaming, errors, task_id=task_id, role=role,
                 max_attempts=max_attempts, pinned_cohere=pinned_cohere,
                 session=session, primary=primary, retry_pass=tries > 0 or queued > 0,
-                strict_active=strict_active)
+                strict_active=strict_active, priority=priority)
             if out[0] is not None:
                 if queued > 0:
                     self.last_flags["queued_seconds"] = round(queued, 2)
                 return out
             retryable_only = out[1]
+            reserve_after = getattr(self._local, "reserve_after", None)
 
             # Queue rather than fail when every free lane is cooling and the
             # caller allowed it (queue_bound > 0): wait out the soonest
             # cooldown in slices, rechecking, then walk the chain again. A wait
             # longer than the bound is refused at once with Retry-After.
-            if queue_bound > 0 and not queue_tried and retryable_only:
+            if queue_bound > 0 and not queue_tried and (retryable_only or reserve_after is not None):
                 queue_tried = True
                 delay = self._next_retry_delay(candidates)
-                if delay is not None and delay > 0:
+                waits = [w for w in (delay, reserve_after) if w is not None and w > 0]
+                if waits:
+                    wait_needed = min(waits)
+                    reserve_bound = reserve_after is not None and reserve_after <= wait_needed
                     if task_id and self.store.task_attempts(task_id) >= max_attempts:
                         # The per-task attempt budget is spent: waiting for a
                         # lane could not buy an attempt, so refuse at once
                         # with the documented queue error, never a 429.
+                        if reserve_bound and delay is None:
+                            raise RequestError(
+                                503, "only the priority reserve remains on every "
+                                     "free lane and the task attempt budget is "
+                                     f"spent; earliest reset in {math.ceil(wait_needed)}s",
+                                "priority_reserve",
+                                retry_after=max(1, math.ceil(wait_needed)))
                         raise RequestError(
                             503, "every free lane is cooling and the task attempt "
-                                 f"budget is spent; earliest free lane in {math.ceil(delay)}s",
-                            "free_lanes_exhausted_queued", retry_after=math.ceil(delay))
-                    if delay > queue_bound:
+                                 f"budget is spent; earliest free lane in {math.ceil(wait_needed)}s",
+                            "free_lanes_exhausted_queued",
+                            retry_after=math.ceil(wait_needed))
+                    if wait_needed > queue_bound:
+                        if reserve_bound:
+                            raise RequestError(
+                                503, "only the priority reserve remains on every "
+                                     f"free lane; earliest reset in {math.ceil(wait_needed)}s",
+                                "priority_reserve",
+                                retry_after=max(1, math.ceil(wait_needed)))
                         raise RequestError(
                             503, "every free lane is cooling; earliest free lane in "
-                                 f"{math.ceil(delay)}s", "free_lanes_exhausted_queued",
-                            retry_after=math.ceil(delay))
-                    waited = 0.0
-                    while waited < queue_bound:
-                        step = min(0.1, queue_bound - waited)
-                        self.sleep(step)
-                        waited += step
-                        delay = self._next_retry_delay(candidates)
-                        if delay is None or delay <= 0:
-                            break
-                    if delay is None or delay <= 0:
+                                 f"{math.ceil(wait_needed)}s", "free_lanes_exhausted_queued",
+                            retry_after=math.ceil(wait_needed))
+
+                    def lane_ready(candidates=candidates, priority=priority):
+                        for provider, mid in candidates:
+                            try:
+                                if self.store.status_priority(
+                                        provider, mid, priority)["available"]:
+                                    return True
+                            except Exception:  # lane vanished on reload etc.
+                                continue
+                        return False
+
+                    # Priority-ordered admission with ageing; a waiter whose
+                    # lane is not ready does not block ready waiters, and a
+                    # disconnected waiter is removed without reserving quota.
+                    # Known gap, owned by the kill-switch lane (#204/#234),
+                    # not changed here: gates ran before queueing, so a kill
+                    # switch flipped while queued is not re-checked on
+                    # admission (pre-existing behaviour, preserved).
+                    admitted, waited = self._priority_gate.wait_turn(
+                        priority, queue_bound, lane_ready, client_gone,
+                        self.sleep,
+                        ageing_seconds=(self.cfg.get("priority") or {}).get(
+                            "queue_ageing_seconds", 30.0))
+                    if admitted:
                         log.warning("all free lanes were cooling; queued %.1fs then retrying", waited)
                         queued += waited
                         tries = 0
                         errors = []
                         continue
+                    delay = self._next_retry_delay(candidates)
+                    remaining_reserve = (max(0.0, reserve_after - waited)
+                                         if reserve_after is not None else None)
+                    if remaining_reserve and (delay is None or remaining_reserve <= delay):
+                        raise RequestError(
+                            503, "only the priority reserve remains on every "
+                                 f"free lane after queueing {waited:.1f}s; "
+                                 f"earliest reset in {math.ceil(remaining_reserve)}s",
+                            "priority_reserve",
+                            retry_after=max(1, math.ceil(remaining_reserve)))
+                    delay = delay or 0.0
                     raise RequestError(
                         503, "every free lane is still cooling after queueing "
                              f"{waited:.1f}s; earliest free lane in {math.ceil(delay)}s",
@@ -1760,6 +2086,14 @@ class Router:
                 502, "model output failed structured validation: "
                      + "; ".join(structured_errors[:5]),
                 "invalid_model_output")
+        reserve_after = getattr(self._local, "reserve_after", None)
+        if reserve_after is not None:
+            message = ("only the priority reserve remains on every free lane; "
+                       f"earliest reset in {math.ceil(reserve_after)}s")
+            if errors:
+                message += "; " + "; ".join(errors)
+            raise RequestError(503, message, "priority_reserve",
+                               retry_after=max(1, math.ceil(reserve_after)))
         status = 503
         message = "no free model is currently available (missing credentials, quota, cooldown, or upstream failure)"
         if errors:
@@ -1811,7 +2145,7 @@ class Router:
 
     def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,
                       max_attempts=6, pinned_cohere=False, session=None, primary=0,
-                      retry_pass=False, strict_active=False):
+                      retry_pass=False, strict_active=False, priority="normal"):
         """Walk the candidate chain once; returns (model, obj) or (None, retryable_only).
 
         ``primary`` is how many leading candidates come from an explicitly
@@ -1825,6 +2159,7 @@ class Router:
         retryable_only = True
         left_other_provider = False
         dropped = set()
+        self._local.reserve_after = None
         # Strict structured state: at most one repair attempt per request,
         # then failover down the remaining chain, all inside the attempt
         # budget. Every queued attempt still reserves quota via consume().
@@ -1900,12 +2235,25 @@ class Router:
             if strict_active:
                 structured_attempts += 1
                 self._local.structured_attempts = structured_attempts
-            if not self.store.consume(provider, mid, neurons):
+            admitted, reason, reserve_after = self.store.consume_result(
+                provider, mid, neurons, priority)
+            if not admitted:
                 if strict_active:
                     structured_attempts -= 1
                     self._local.structured_attempts = structured_attempts
                 if slot is not None:
                     slot.release()
+                if reason == "reserve":
+                    # Only the protected reserve remains here: try the next
+                    # eligible free lane; a pinned model stops instead of
+                    # drifting (same rule as pinned quota exhaustion).
+                    current = getattr(self._local, "reserve_after", None)
+                    self._local.reserve_after = (reserve_after if current is None
+                                                 else min(current, reserve_after))
+                    errors.append(f"{model_key(provider, mid)}: priority reserve only")
+                    if is_primary:
+                        break
+                    continue
                 if is_primary and not self._cooling(provider, mid):
                     # The requested model is out of local quota or budget, not
                     # cooling from a 429/503: report that instead of drifting.
@@ -1930,6 +2278,8 @@ class Router:
                 timeout = spec.get("timeout_seconds") or self.cfg["server"]["timeout_seconds"]
                 resp = self.transport(provider, base + chat_path, payload, req_headers,
                                       timeout)
+                self._note_rate_limit_headers(
+                    provider, mid, getattr(resp, "headers", None))
                 status = getattr(resp, "status", 200)
                 if status != 200:
                     raise UpstreamError(status, header(resp, "Retry-After"))
@@ -1938,19 +2288,21 @@ class Router:
 
                 def finish(success, error, provider=provider, mid=mid, started=started,
                            record_state=record_state, usage=None,
-                           task_id=task_id, role=role):
+                           task_id=task_id, role=role, priority=priority):
                     if record_state["done"]:
                         return
                     record_state["done"] = True
                     latency = time.monotonic() - started
                     if success:
                         self.store.record(provider, mid, True, latency, usage=usage,
-                                          task_id=task_id, role=role)
+                                          task_id=task_id, role=role, priority=priority)
                     else:
-                        self._failure(provider, mid, latency, error, task_id=task_id, role=role)
+                        self._failure(provider, mid, latency, error, task_id=task_id,
+                                      role=role, priority=priority)
 
                 def fail_invalid(verrors, provider=provider, mid=mid, started=started,
-                                 record_state=record_state, task_id=task_id, role=role):
+                                 record_state=record_state, task_id=task_id, role=role,
+                                 priority=priority):
                     # Invalid structured output is a failed attempt (quota
                     # already reserved, task budget charged) but never a
                     # cooldown: the same model gets its one repair attempt
@@ -1962,7 +2314,7 @@ class Router:
                     self.store.record(
                         provider, mid, False, time.monotonic() - started,
                         "invalid structured output: " + "; ".join(verrors[:3]),
-                        task_id=task_id, role=role)
+                        task_id=task_id, role=role, priority=priority)
 
                 if not streaming:
                     raw = resp.read(16 * 1024 * 1024 + 1)
@@ -2112,6 +2464,9 @@ class Router:
                     resp.close()
                 if slot is not None:
                     slot.release()
+                if isinstance(e, UpstreamError) and getattr(e, "rate_limit", None):
+                    self._note_rate_limit_headers(provider, mid, None,
+                                                  parsed=e.rate_limit)
                 latency = time.monotonic() - started
                 if isinstance(e, RoutedModelError):
                     # openrouter/free answered with a model that is not proven free:
@@ -2119,7 +2474,7 @@ class Router:
                     # caller, and an explicitly requested model is reported, not
                     # silently replaced.
                     errors.append(f"{model_key(provider, mid)}: "
-                                  f"{self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                                  f"{self._failure(provider, mid, latency, e, task_id=task_id, role=role, priority=priority)}")
                     # _failure leaves 400-class rejections uncooled (they are usually
                     # the caller's fault); this one is the upstream's, so cool just
                     # this model so the same route is not retried on every call.
@@ -2137,7 +2492,8 @@ class Router:
                     # semantics: its answer is reported, not routed around.
                     self._learn_context_limit(provider, mid, work, role=role)
                     errors.append(f"{model_key(provider, mid)}: context length exceeded")
-                    self._failure(provider, mid, latency, e, task_id=task_id, role=role)
+                    self._failure(provider, mid, latency, e, task_id=task_id, role=role,
+                                  priority=priority)
                     retryable_only = False
                     if is_primary or (pinned_cohere and provider == "cohere"):
                         break
@@ -2147,7 +2503,7 @@ class Router:
                         f"unavailable_model:{model_key(provider, mid)}",
                         MODEL_UNAVAILABLE_TTL_SECONDS,)
                     self.store.record(provider, mid, False, latency, "model not found",
-                                      task_id=task_id, role=role)
+                                      task_id=task_id, role=role, priority=priority)
                     log.warning("%s marked unavailable after model-not-found", model_key(provider, mid))
                     errors.append(f"{model_key(provider, mid)}: model not found")
                     retryable_only = False
@@ -2156,7 +2512,7 @@ class Router:
                         # real answer from it, not a transient failure to route around.
                         break
                     continue
-                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role)}")
+                errors.append(f"{model_key(provider, mid)}: {self._failure(provider, mid, latency, e, task_id=task_id, role=role, priority=priority)}")
                 transient = retryable_error(e)
                 if not transient:
                     retryable_only = False
@@ -2236,7 +2592,8 @@ class Router:
             return False
         return bool((self.store.provider_health([provider]).get(provider) or {}).get("demoted"))
 
-    def _failure(self, provider, mid, latency, error, task_id=None, role=None):
+    def _failure(self, provider, mid, latency, error, task_id=None, role=None,
+                 priority=None):
         if isinstance(error, UpstreamError):
             status = error.status
             message = str(error)
@@ -2247,14 +2604,17 @@ class Router:
                 message = "HTTP 429 (provider rate limit 1302)"
             elif code == "1113":
                 self.store.set_state(f"hard_disabled:{provider}", "1")
-                self.store.record(provider, mid, False, latency, "provider error 1113: no balance")
+                self.store.record(provider, mid, False, latency,
+                                  "provider error 1113: no balance",
+                                  task_id=task_id, role=role, priority=priority)
                 log.warning("%s hard-disabled after provider error 1113", provider)
                 return "provider error 1113: no balance"
         elif isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
             status, message, retry = 502, "invalid upstream response", None
         else:
             status, message, retry = 0, f"upstream connection error ({type(error).__name__})", None
-        self.store.record(provider, mid, False, latency, message, task_id=task_id, role=role)
+        self.store.record(provider, mid, False, latency, message, task_id=task_id,
+                          role=role, priority=priority)
         target = provider
         minimum = 0
         if status == 429:
@@ -2295,15 +2655,18 @@ class Router:
                      structured_valid=counts.get("valid", 0),
                      structured_invalid=counts.get("invalid", 0))
         auto = self.store.get_state("autoscaler")
+        snap = self.store.quota_snapshot()
+        usage = self.store.usage_summary()
         return {
             "free_only": True,
             "config": {"reloads": self.config_reloads, "error": self.cfg_error},
             "models": ranking,
-            "providers": self.store.quota_snapshot(),
+            "providers": snap,
+            "priority": self._priority_block(snap, usage),
             "provider_usage": self.store.provider_ledger(),
             "provider_health": self.store.provider_health(),
             "autoscaler": json.loads(auto) if auto else None,
-            "usage": self.store.usage_summary(),
+            "usage": usage,
             "tasks": self.store.task_summary(),
             "rate_limits": self.store.rate_limit_summary(),
             "prefix": self.store.prefix_summary(),
@@ -2413,6 +2776,7 @@ class Router:
             "queue_depth": workers["queue_depth"],
             "cooldowns": cooldowns,
             "rate_limits": rl,
+            "priority": self._priority_block(snap),
             "last_errors": self.store.last_errors(20),
             "dead_letter": dead_letter,
             "paid": paid,

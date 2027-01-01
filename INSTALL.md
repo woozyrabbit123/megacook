@@ -91,7 +91,7 @@ The same guide is shown once at the end of an interactive `bash install.sh`; it 
 
 ### systemd — Linux
 
-Installs the six unit templates into `~/.config/systemd/user` pointed at this layout's config, then `daemon-reload`, enables and starts `megacook-router.service` and `megacook-autoscaler.service`, starts `megacook-backup.timer`, and asks for `loginctl enable-linger` (if that fails it prints the `sudo loginctl enable-linger $USER` command to run). `megacook-heartbeat.service` is installed but left disabled until you configure it; `megacook-alert@.service` runs on failure.
+Installs the seven unit templates into `~/.config/systemd/user` pointed at this layout's config and at the launcher that was actually installed (the venv launcher, or `megacook-runner` in the no-venv fallback), then `daemon-reload`, enables and starts `megacook-router.service`, `megacook-autoscaler.service` and `megacook-selfbuild.service`, starts `megacook-backup.timer`, and asks for `loginctl enable-linger` (if that fails it prints the `sudo loginctl enable-linger $USER` command to run). `megacook-heartbeat.service` is installed but left disabled until you configure it; `megacook-alert@.service` runs on failure.
 
 ```bash
 systemctl --user status megacook-router megacook-autoscaler

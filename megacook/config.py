@@ -445,6 +445,34 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("structured.strict must be boolean")
         cfg["structured"] = st
 
+        # Priority admission (issue #246). Reserve fractions default to 0:
+        # with no [priority] section, admission is exactly as before.
+        # low_quota_fraction defaults to 0.10, so provider rate-limit
+        # header feedback (demote-only ordering) is ON by default; set it
+        # to 0 to disable. _num rejects bool/non-finite (TOML inf/nan).
+        pr = cfg.get("priority")
+        if pr is None:
+            pr = {}
+        if not isinstance(pr, dict):
+            raise ConfigError("priority must be a table")
+        pr.setdefault("interactive_reserve_fraction", 0.0)
+        pr.setdefault("normal_reserve_fraction", 0.0)
+        pr.setdefault("queue_ageing_seconds", 30.0)
+        pr.setdefault("low_quota_fraction", 0.10)
+        for key in ("interactive_reserve_fraction", "normal_reserve_fraction"):
+            _num(pr, key, 0)
+            if pr[key] >= 1:
+                raise ConfigError(f"priority.{key} must be < 1")
+        if pr["interactive_reserve_fraction"] + pr["normal_reserve_fraction"] >= 1:
+            raise ConfigError("priority reserve fractions must sum to < 1")
+        _num(pr, "low_quota_fraction", 0)
+        if pr["low_quota_fraction"] > 1:
+            raise ConfigError("priority.low_quota_fraction must be <= 1 (0 disables)")
+        _num(pr, "queue_ageing_seconds", 0, True)
+        if pr["queue_ageing_seconds"] > 300:
+            raise ConfigError("priority.queue_ageing_seconds must be <= 300")
+        cfg["priority"] = pr
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -462,6 +490,10 @@ def validate(cfg: dict) -> dict:
             if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+            if "priority" in rc and rc["priority"] not in (
+                    "interactive", "normal", "background"):
+                raise ConfigError(
+                    f"roles.{name}.priority must be interactive/normal/background")
         cfg["roles"] = roles
 
         # [local_models]: literal-loopback llama.cpp/Ollama lane. Each enabled

@@ -62,7 +62,7 @@ def test_loopback_only_refuses_remote_cdp():
     "date of birth: 01/02/1980",
     "her universal credit statement says",
     "path ~/.ssh/id_rsa is here",
-    "look in /home/x/.aws/credentials",
+    "look in /tmp/x/.aws/credentials",
 ])
 def test_guard_refuses_hard_limit_content(text):
     assert guard.scan(text), f"expected finding for {text!r}"
@@ -99,7 +99,7 @@ def test_guard_read_context_refuses_binary_and_private_path(tmp_path):
     with pytest.raises(PolicyRefusal):
         guard.read_context([str(binary)])
     with pytest.raises(PolicyRefusal):
-        guard.read_context(["/home/x/.ssh/id_rsa"])
+        guard.read_context(["/tmp/x/.ssh/id_rsa"])
     good = tmp_path / "a.py"
     good.write_text("print('hi')\n", encoding="utf-8")
     assert guard.read_context([str(good)])[0][1] == "print('hi')\n"
@@ -216,14 +216,18 @@ def test_ledger_append_record_outcome_and_hit_rates(tmp_path):
 
 
 def test_ledger_unverified_proposal_is_not_a_hit(tmp_path):
-    # validate_row refuses this combination outright; if a raw row carries it anyway,
-    # hit-rate counting must still refuse to call it a hit.
+    # validate_row refuses this combination outright; a raw on-disk row carrying
+    # it anyway is corrupt (#274): loading/reporting fail closed with UsageError
+    # instead of counting it either way.
     with pytest.raises(UsageError):
         ledger.validate_row(_row(id="c1", result="verified-proposal", verified=False))
     path = tmp_path / "ledger.jsonl"
     path.write_text(json.dumps(_row(id="c1", result="verified-proposal", verified=False)) + "\n",
                     encoding="utf-8")
-    assert ledger.hit_rates(ledger.load_rows(path))["grok"]["hits"] == 0
+    with pytest.raises(UsageError, match=r":1: .*requires verified=true"):
+        ledger.load_rows(path)
+    with pytest.raises(UsageError, match="requires verified=true"):
+        ledger.hit_rates([_row(id="c1", result="verified-proposal", verified=False)])
 
 
 def test_ledger_append_creates_a_0600_file(tmp_path):
@@ -975,7 +979,7 @@ def test_cli_usage_errors_return_exit_code(tmp_path, capsys):
     assert "exactly one of" in capsys.readouterr().err
     assert cli.main(["--home", str(tmp_path), "run", "--question", "q", "--seats",
                      "propose:perplexity,attack:grok", "--context",
-                     "/home/x/.ssh/id_rsa", "--dry-run"]) == 3
+                     "/tmp/x/.ssh/id_rsa", "--dry-run"]) == 3
     assert "refused" in capsys.readouterr().err.lower() or True
 
 

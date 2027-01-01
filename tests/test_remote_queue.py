@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from megacook.remote_queue import (
-    QueueClient, QueueClientError, QueueError, QueueHTTPServer, QueueStore,
-    RemoteQueueWorker, handle_store_request, main as rq_main,
+    LlmWallClockTimeout, QueueClient, QueueClientError, QueueError,
+    QueueHTTPServer, QueueStore, RemoteQueueWorker, handle_store_request,
+    main as rq_main,
 )
 
 
@@ -608,3 +609,125 @@ def test_bearer_auth_uses_hmac_compare_digest(tmp_path, monkeypatch):
         server.server_close()
     assert len(seen) >= 2
     assert any(b == b"correct-horse" for _, b in seen)
+
+
+# ------------------------------------------------- G2 wall-clock llm_timeout
+def trickle_llm_server(answer="trickled answer", chunks=20, gap=0.02,
+                       header_delay=0.0):
+    """Serve a valid LLM reply in small dribbles with short inter-chunk gaps.
+
+    Each gap is much shorter than the worker's llm_timeout, so urllib's
+    per-socket idle timeout never fires; only a monotonic wall-clock deadline
+    can stop a slow or trickling response.
+    """
+    raw = json.dumps({
+        "id": "chatcmpl-trickle", "object": "chat.completion",
+        "model": "openrouter/test/model-x",
+        "choices": [{"index": 0, "message": {"role": "assistant",
+                                            "content": answer}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+    }).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if header_delay:
+                time.sleep(header_delay)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            step = max(1, len(raw) // chunks)
+            try:
+                for start in range(0, len(raw), step):
+                    self.wfile.write(raw[start:start + step])
+                    self.wfile.flush()
+                    time.sleep(gap)
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def test_worker_llm_timeout_bounds_trickling_response(hub):
+    # 20 dribbles * 0.025s ~= 0.5s total, but no single socket read stalls
+    # more than 0.025s. A 0.12s wall-clock budget must abort mid-stream.
+    _url, client = hub
+    server, llm_url = trickle_llm_server(chunks=20, gap=0.025)
+    try:
+        queued = client.enqueue("trickle past the budget")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url, model="auto",
+                                   llm_timeout=0.12)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "LlmWallClockTimeout" in record["error"]
+        assert "wall-clock timeout" in record["error"]
+        assert elapsed < 0.40, "trickle ran past the wall-clock budget: %.2fs" % elapsed
+        status = client.status()
+        assert status["counts"]["pending"] == 1 and status["counts"]["failed"] == 0
+        full = client.job(queued["job"]["id"])["job"]
+        assert full["attempts"] == 1 and full["state"] == "pending"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_allows_trickle_completed_within_budget(hub):
+    # Positive control: the same dribbling response inside the budget still
+    # succeeds and returns the full answer.
+    _url, client = hub
+    server, llm_url = trickle_llm_server(answer="within budget",
+                                         chunks=5, gap=0.01)
+    try:
+        client.enqueue("trickle under the budget")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url, model="auto",
+                                   llm_timeout=0.5)
+        record = worker.run(once=True)[0]
+        assert record["outcome"] == "done"
+        assert record["answer"] == "within budget"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_llm_timeout_bounds_stalled_headers(hub):
+    # A server that sends nothing before the headers must also obey the same
+    # total budget (the deadline watchdog interrupts the blocked read).
+    _url, client = hub
+    server, llm_url = trickle_llm_server(header_delay=0.35, chunks=2, gap=0.01)
+    try:
+        client.enqueue("stalled headers")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url, model="auto",
+                                   llm_timeout=0.10)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "wall-clock timeout" in record["error"]
+        assert elapsed < 0.30, "header stall outlived the budget: %.2fs" % elapsed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_rejects_non_positive_llm_timeout():
+    client = QueueClient("http://127.0.0.1:1", "tok")
+    for bad in (0, -1.0, float("nan")):
+        with pytest.raises(ValueError, match="llm_timeout"):
+            RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                              llm_url="http://127.0.0.1:1/v1", llm_timeout=bad)
+    assert issubclass(LlmWallClockTimeout, QueueError)

@@ -38,6 +38,7 @@ from .dag import (
     validate_tasks,
     validate_waves,
 )
+from .build import VibeBuildError, build_plan, build_status, scope_violations
 from .intake import normalise_intake, run_intake, validate_intake
 from .plan import check_run_dir, plan_request
 from .spec import (
@@ -71,4 +72,8 @@ __all__ = [
     "parse_spec_md",
     "render_spec_md",
     "validate_spec",
+    "VibeBuildError",
+    "build_plan",
+    "build_status",
+    "scope_violations",
 ]

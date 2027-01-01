@@ -8,7 +8,9 @@ from rec import chk
 
 VERSION = 1
 DESCRIPTION = "New tab in existing BigZ Firefox, copy page text, close the tab (checked)"
-INPUTS = {"url": "https://example.com", "out": "/home/big-zenith/bigz-work/recipes/last_tab.txt"}
+OUT_DIR = os.path.expanduser("~/bigz-work/recipes")
+OUTPUT = os.path.join(OUT_DIR, "last_tab.txt")
+INPUTS = {"url": "https://example.com", "out": OUTPUT}
 
 
 def find_ff():
@@ -22,7 +24,7 @@ def tab_count_title(wid):
     return [q['title'] for q in xdo.list_windows() if q['id'] == wid]
 
 
-def run(url='https://example.com', out='/home/big-zenith/bigz-work/recipes/last_tab.txt'):
+def run(url='https://example.com', out=OUTPUT):
     xdo.switch_desktop(1)
     w = find_ff()
     chk(w is not None, 'BigZ Firefox window not found — run open_url_read first')

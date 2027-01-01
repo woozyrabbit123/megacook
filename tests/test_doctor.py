@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,35 @@ def test_missing_key_file_is_info_not_failure(tmp_path):
     assert row["status"] == "info"
     assert "not found" in row["detail"]
     assert report["ok"] is True
+
+
+def test_doctor_reports_user_unit_installation_and_activity(tmp_path, monkeypatch):
+    unit_dir = tmp_path / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    for unit in doctor.USER_SERVICE_UNITS:
+        (unit_dir / unit).write_text("[Service]\n", encoding="utf-8")
+
+    def systemctl(args, **kwargs):
+        state = "enabled" if args[2] == "is-enabled" else "active"
+        return SimpleNamespace(returncode=0, stdout=state, stderr="")
+
+    unit_status = doctor._user_unit_status
+    monkeypatch.setattr(
+        doctor, "_user_unit_status",
+        lambda env: unit_status(env, which=lambda name: "/usr/bin/systemctl", run=systemctl),
+    )
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"HOME": str(tmp_path)},
+        env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu,
+    )
+
+    assert report["services"] == [
+        {"unit": unit, "installed": True, "enabled": True, "active": True, "error": None}
+        for unit in doctor.USER_SERVICE_UNITS
+    ]
+    for unit in doctor.USER_SERVICE_UNITS:
+        assert _rows(report, f"service.{unit}")[0]["status"] == "ok"
+        assert f"service.{unit}" in doctor.render(report)
 
 
 def test_invalid_config_fails_but_still_reports_parsed_providers(tmp_path):

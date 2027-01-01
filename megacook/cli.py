@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, config_path, load, state_dir
+from .logfmt import SafeLogFormatter
 from .private_fs import open_private_lock
 from .store import QuotaStateError
 
@@ -46,6 +47,22 @@ def _seconds(*, allow_zero):
                 f"got {value!r}")
         return seconds
     return parse
+
+
+def _configure_logging() -> None:
+    """Install the one central log handler.
+
+    All services enter through ``main`` below, so this covers every
+    ``megacook`` logger.  ``SafeLogFormatter`` keeps the historical line
+    shape but escapes control characters and bounds each record, so
+    untrusted logged values (tool names, session scope, job ids, exception
+    text) cannot forge log lines, inject terminal escapes or flood the
+    journal.  As before, ``basicConfig`` is a no-op if the embedding
+    process already configured root handlers.
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeLogFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
 
 
 def live_or_local(cfg, router):
@@ -677,7 +694,7 @@ def main(argv=None):
             args_in.insert(0, value)
             break
     args = parser.parse_args(args_in)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    _configure_logging()
     try:
         if args.command == "secgate":
             # Advisory gate: needs no router config, only the free gpt-oss route.

@@ -672,7 +672,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml if a system layout exists, then XDG/home discovery, then packaged config)")
+    parser.add_argument("--config", help="configuration file (default: XDG discovery, then packaged config)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
@@ -893,6 +893,24 @@ def build_parser():
                              "in the source tree)")
     rcheck.add_argument("--json", action="store_true",
                         help="print the drift report as JSON")
+    ask = sub.add_parser(
+        "ask", help="ask one question through the loopback router and print the answer",
+        description="Ask one question through the loopback router (kill switch, "
+                    "£0/free-model wall, privacy and approval checks apply) and "
+                    "print the answer. With no prompt words, or a lone '-', the "
+                    "prompt is read from stdin. Exit codes: 0 answer printed, "
+                    "1 router refused/unreachable (including the kill switch), "
+                    "2 usage error.")
+    ask.add_argument("prompt", nargs="*",
+                     help="the question (words are joined); omit or use '-' to read stdin")
+    ask.add_argument("--model", default="auto",
+                     help="model to request (default: auto, free models only)")
+    ask.add_argument("--json", action="store_true",
+                     help="print {answer, model, finish_reason, usage} as JSON")
+    ask.add_argument("--router-url",
+                     help="loopback router URL (default: config port on 127.0.0.1)")
+    ask.add_argument("--timeout", type=_seconds(allow_zero=False),
+                     help="seconds to wait for the router (default: config timeout)")
     return parser
 
 
@@ -959,6 +977,13 @@ def main(argv=None):
                 return consult_main(args.consult_args)
             except SystemExit as e:  # argparse --help / usage errors
                 return e.code if isinstance(e.code, int) else 2
+        if args.command == "ask":
+            # Like batch: no provider keys of its own, loopback router only.
+            # Config is best-effort (router port, kill-switch path, timeout).
+            from .ask import run_ask
+            return run_ask(args.prompt, model=args.model, as_json=args.json,
+                           router_url=args.router_url, timeout=args.timeout,
+                           cfg=_node_config(args) or {})
         if args.command == "batch":
             from .batch import BatchError
             try:

@@ -75,7 +75,7 @@ def test_real_docs_drift_is_exactly_the_known_gap():
     report = cli.check_cli_reference(ROOT / "docs" / "cli-reference.md")
     assert report["unknown"] == []
     assert report["missing"] == [
-        "cli-reference check", "cli-reference list",
+        "ask", "cli-reference check", "cli-reference list",
         "freekeys", "node join", "node leave"]
 
 

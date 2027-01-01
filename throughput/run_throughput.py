@@ -22,6 +22,12 @@ Method
   count sees the same workload mix.
 * One untimed warm-up completion (when ``--warmup 1``) runs before each
   setting so the first setting is not penalised for a cold connection.
+* The amount of work is bounded before anything is dispatched: worker
+  counts/settings, reps, warm-up, total planned dispatches (warm-up
+  included, hard-capped at runtime in window mode), duration, timeout,
+  backoff and max-tokens all have finite caps (see MAX_* below), and
+  non-finite values are refused with exit 2 -- a typo cannot spawn
+  unbounded threads or burn free-tier quota.
 * The runner refuses to start (exit 2) unless the router's ``/stats`` reports
   ``free_only: true``; ``--allow-non-free`` overrides that explicitly. Cost is
   reported as 0.0 USD only on a verified free-only router; otherwise it is
@@ -67,6 +73,23 @@ DEFAULT_MAX_TOKENS = 512
 DEFAULT_TIMEOUT = 150.0
 SUITE_VERSION = "1.0.0"
 
+# Dispatch bounds. The free_only gate decides *whether* this runner may
+# spend quota; these caps decide *how much*. They are deliberately far
+# above every documented sweep (8/12/16 workers, 2 reps or a 60s window,
+# 1 warm-up) and far below anything that could spawn unbounded threads,
+# materialise an unbounded work list, hang forever, or burn a free-tier
+# quota on a typo. Refusal is fail-closed (RunnerError / CLI exit 2)
+# before any dispatch, warm-up included.
+MAX_WORKERS = 64                 # worker slots in one setting
+MAX_WORKER_SETTINGS = 16         # settings in one sweep
+MAX_REPS = 100                   # closed-loop suite repetitions per setting
+MAX_WARMUP = 16                  # uncounted warm-up completions per setting
+MAX_TOTAL_DISPATCHES = 10_000    # planned dispatches per sweep, warm-up incl.
+MAX_DURATION_SECONDS = 3600.0    # fixed window per setting
+MAX_TIMEOUT_SECONDS = 600.0      # per-request timeout
+MAX_BACKOFF_SECONDS = 60.0       # error backoff inside a window
+MAX_MAX_TOKENS = 8192            # per-completion token ceiling
+
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
@@ -76,6 +99,48 @@ class SuiteError(ValueError):
 
 class RunnerError(ValueError):
     """Invalid runner configuration."""
+
+
+def _check_int(name: str, value, lo: int, hi: int) -> int:
+    """Return value if it is a real int in [lo, hi], else refuse.
+
+    bool is rejected explicitly (it is an int subclass, and ``workers=True``
+    is a typo, not a sweep), as are floats that would otherwise reach
+    ThreadPoolExecutor/range and fail -- or silently truncate -- later.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RunnerError(f"{name} must be an integer, got {value!r}")
+    if not lo <= value <= hi:
+        raise RunnerError(f"{name} must be between {lo} and {hi}, got {value}")
+    return value
+
+
+def _check_finite(name: str, value, lo: float, hi: float,
+                  lo_exclusive: bool = False) -> float:
+    """Return value as float if finite and in range, else refuse.
+
+    NaN/inf are the dangerous cases: ``nan > 0`` is False (so a NaN
+    duration silently selected closed-loop mode) and ``inf <= 0`` is
+    False (so an infinite window hung forever dispatching).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RunnerError(f"{name} must be a number, got {value!r}")
+    try:
+        value = float(value)
+    except OverflowError:
+        raise RunnerError(f"{name} must be finite and in range") from None
+    if not math.isfinite(value):
+        raise RunnerError(f"{name} must be finite, got {value}")
+    if value < lo or (lo_exclusive and value == lo) or value > hi:
+        bound = f"({lo}, {hi}]" if lo_exclusive else f"[{lo}, {hi}]"
+        raise RunnerError(f"{name} must be in {bound}, got {value}")
+    return value
+
+
+def _check_tasks(tasks) -> list:
+    if not isinstance(tasks, list) or not tasks:
+        raise RunnerError("tasks must be a non-empty list")
+    return tasks
 
 
 def utc_now() -> str:
@@ -170,10 +235,14 @@ class RouterClient:
 
     def __init__(self, base_url: str = DEFAULT_BASE_URL, model: str = DEFAULT_MODEL,
                  max_tokens: int = DEFAULT_MAX_TOKENS, timeout: float = DEFAULT_TIMEOUT):
+        # Refuse before any request can be built: a NaN/negative timeout
+        # reaching urlopen, or an unbounded max_tokens, is quota burn
+        # the free_only gate was never asked about.
+        self.max_tokens = _check_int("max_tokens", max_tokens, 1, MAX_MAX_TOKENS)
+        self.timeout = _check_finite("timeout", timeout, 0.0,
+                                     MAX_TIMEOUT_SECONDS, lo_exclusive=True)
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.max_tokens = max_tokens
-        self.timeout = timeout
 
     def complete(self, prompt: str) -> dict:
         payload = {
@@ -220,6 +289,11 @@ class RouterClient:
 
 def router_free_only(base_url: str, timeout: float = 10.0):
     """Read the router's own free_only flag from /stats; None when unreachable."""
+    try:
+        timeout = _check_finite("timeout", timeout, 0.0,
+                                MAX_TIMEOUT_SECONDS, lo_exclusive=True)
+    except RunnerError:
+        return None  # unusable probe timeout: fail closed, as unreachable
     root = re.sub(r"/v1/?$", "", base_url.rstrip("/"))
     try:
         with urllib.request.urlopen(root + "/stats", timeout=timeout) as resp:
@@ -330,7 +404,9 @@ def attempt(client, task: dict, rep: int = 0) -> dict:
 
 
 def _warmup(client, tasks, warmup: int) -> None:
-    for i in range(max(0, int(warmup))):
+    # Callers validate warmup against MAX_WARMUP before this runs; the
+    # range() here is therefore bounded and never silently clamped.
+    for i in range(warmup):
         try:
             client.complete(tasks[i % len(tasks)]["prompt"])
         except Exception:  # a failed warm-up is not counted; it only warms the path
@@ -344,10 +420,15 @@ def run_setting(client, tasks: list[dict], workers: int, reps: int, seed: int = 
     At most `workers` tasks are submitted at a time, so an interrupt cannot
     leave a large queue of pending tasks waiting behind the running ones.
     """
-    if workers < 1:
-        raise RunnerError("workers must be >= 1")
-    if reps < 1:
-        raise RunnerError("reps must be >= 1")
+    _check_tasks(tasks)
+    workers = _check_int("workers", workers, 1, MAX_WORKERS)
+    reps = _check_int("reps", reps, 1, MAX_REPS)
+    warmup = _check_int("warmup", warmup, 0, MAX_WARMUP)
+    planned = reps * len(tasks) + warmup
+    if planned > MAX_TOTAL_DISPATCHES:
+        raise RunnerError(
+            f"planned dispatches {planned} (reps x tasks + warmup) exceed "
+            f"the cap of {MAX_TOTAL_DISPATCHES}")
     _warmup(client, tasks, warmup)
     work: list[tuple[int, dict]] = [(rep, t) for rep in range(reps) for t in tasks]
     random.Random(seed + workers).shuffle(work)
@@ -399,35 +480,64 @@ def run_setting(client, tasks: list[dict], workers: int, reps: int, seed: int = 
 
 def run_setting_window(client, tasks: list[dict], workers: int, duration: float,
                        seed: int = 1, warmup: int = 1, backoff_on_error: float = 2.0,
-                       progress=None, free_only: bool = False) -> dict:
+                       progress=None, free_only: bool = False,
+                       max_dispatches: int | None = None) -> dict:
     """Fixed-window setting: `workers` slots pull tasks for `duration` seconds.
 
     A failed attempt (router 503, timeout, ...) makes that slot sleep
     `backoff_on_error` seconds before it pulls the next task, so a quota-exhausted
     lane cannot spin thousands of instant failures per minute. The window is the
     same wall clock for every worker count, so tasks/hour compares like with like.
+
+    A finite window alone does not bound quota burn (an instantly-answering
+    or instantly-failing lane can dispatch arbitrarily often inside it), so
+    total dispatches -- warm-up included -- are hard-capped at
+    ``max_dispatches`` (default MAX_TOTAL_DISPATCHES; the CLI passes the
+    sweep's remaining budget). Hitting the cap stops new dispatches, ends
+    the setting early, and is reported as ``dispatch_cap_reached``.
     """
-    if workers < 1:
-        raise RunnerError("workers must be >= 1")
-    if duration <= 0:
-        raise RunnerError("duration must be > 0")
+    _check_tasks(tasks)
+    workers = _check_int("workers", workers, 1, MAX_WORKERS)
+    duration = _check_finite("duration", duration, 0.0,
+                             MAX_DURATION_SECONDS, lo_exclusive=True)
+    warmup = _check_int("warmup", warmup, 0, MAX_WARMUP)
+    backoff_on_error = _check_finite("backoff_on_error", backoff_on_error,
+                                     0.0, MAX_BACKOFF_SECONDS)
+    if max_dispatches is None:
+        max_dispatches = MAX_TOTAL_DISPATCHES
+    max_dispatches = _check_int("max_dispatches", max_dispatches, 1,
+                                MAX_TOTAL_DISPATCHES)
+    if warmup >= max_dispatches:
+        raise RunnerError(
+            f"warmup {warmup} leaves no dispatch budget under the cap "
+            f"of {max_dispatches}")
     _warmup(client, tasks, warmup)
     order = list(range(len(tasks)))
     random.Random(seed + workers).shuffle(order)
     results: list[dict] = []
     inflight = {"now": 0, "max": 0}
     lock = threading.Lock()
-    counter = {"n": 0}
+    counter = {"n": 0, "cap_reached": False}
+    budget = max_dispatches - warmup  # measured dispatches left under the cap
 
     def take_task():
+        """Next (index, task), or None when the window or the cap is done."""
         with lock:
+            if time.monotonic() >= deadline:
+                return None
+            if counter["n"] >= budget:
+                counter["cap_reached"] = True
+                return None
             i = counter["n"]
             counter["n"] += 1
         return i, tasks[order[i % len(order)]]
 
     def slot():
         while time.monotonic() < deadline:
-            i, task = take_task()
+            taken = take_task()
+            if taken is None:
+                break
+            i, task = taken
             if time.monotonic() >= deadline:
                 break
             with lock:
@@ -457,25 +567,26 @@ def run_setting_window(client, tasks: list[dict], workers: int, duration: float,
                         free_only=free_only)
     summary["mode"] = "fixed-window"
     summary["window_seconds"] = round(duration, 3)
+    summary["dispatch_cap_reached"] = counter["cap_reached"]
     summary["items"] = results
     return summary
 
 
 def parse_workers(text: str) -> list[int]:
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if not parts:
+        raise RunnerError("no worker counts given")
+    if len(parts) > MAX_WORKER_SETTINGS:
+        raise RunnerError(
+            f"at most {MAX_WORKER_SETTINGS} worker settings per sweep, "
+            f"got {len(parts)}")
     out = []
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
+    for part in parts:
         try:
             value = int(part)
         except ValueError as e:
             raise RunnerError(f"invalid worker count {part!r}") from e
-        if value < 1:
-            raise RunnerError(f"worker count must be >= 1, got {value}")
-        out.append(value)
-    if not out:
-        raise RunnerError("no worker counts given")
+        out.append(_check_int("worker count", value, 1, MAX_WORKERS))
     return out
 
 
@@ -488,6 +599,45 @@ def print_table(settings: list[dict]) -> None:
               f"{s['tasks_per_hour']:>9} {s['wall_seconds']:>8.1f} "
               f"{s['p50_latency_seconds'] or 0:>6.2f} {s['p95_latency_seconds'] or 0:>6.2f} "
               f"{s['tokens_per_verified'] or 0:>12} {s['observed_max_in_flight']:>7}")
+
+
+def _validate_cli_args(args, worker_counts: list[int], n_tasks: int) -> None:
+    """Refuse an unbounded sweep before the /stats probe or any dispatch.
+
+    Every knob is validated even when the selected mode would ignore it
+    (e.g. --reps under --duration): a huge ignored value is a typo that
+    would burn quota the moment the mode flag is dropped. The free_only
+    probe ordering is unchanged -- it still gates every dispatch -- this
+    only fails faster, before even that one GET.
+    """
+    _check_int("reps", args.reps, 1, MAX_REPS)
+    _check_int("warmup", args.warmup, 0, MAX_WARMUP)
+    _check_int("max_tokens", args.max_tokens, 1, MAX_MAX_TOKENS)
+    _check_finite("timeout", args.timeout, 0.0, MAX_TIMEOUT_SECONDS,
+                  lo_exclusive=True)
+    _check_finite("backoff_on_error", args.backoff_on_error, 0.0,
+                  MAX_BACKOFF_SECONDS)
+    _check_finite("min_verified_rate", args.min_verified_rate, 0.0, 1.0)
+    # duration == 0 is the closed-loop sentinel; anything else must be a
+    # finite, bounded window. Negative/NaN used to fall through to
+    # closed-loop silently, inf hung forever.
+    duration = _check_finite("duration", args.duration, 0.0,
+                             MAX_DURATION_SECONDS)
+    if duration > 0:
+        # Window dispatches are capped at runtime (cumulatively across
+        # settings); warm-up alone must leave budget for measured work.
+        if len(worker_counts) * args.warmup >= MAX_TOTAL_DISPATCHES:
+            raise RunnerError(
+                f"warmup alone ({len(worker_counts)} settings x "
+                f"{args.warmup}) reaches the dispatch cap of "
+                f"{MAX_TOTAL_DISPATCHES}")
+    else:
+        planned = len(worker_counts) * (args.reps * n_tasks + args.warmup)
+        if planned > MAX_TOTAL_DISPATCHES:
+            raise RunnerError(
+                f"planned dispatches {planned} ({len(worker_counts)} "
+                f"settings x (reps x tasks + warmup)) exceed the cap of "
+                f"{MAX_TOTAL_DISPATCHES}")
 
 
 def main(argv=None) -> int:
@@ -518,6 +668,7 @@ def main(argv=None) -> int:
     try:
         tasks = load_suite(args.tasks)
         worker_counts = parse_workers(args.workers)
+        _validate_cli_args(args, worker_counts, len(tasks))
     except (SuiteError, RunnerError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -529,23 +680,44 @@ def main(argv=None) -> int:
               f"free-model lane. Pass --allow-non-free to override.", file=sys.stderr)
         return 2
 
-    client = RouterClient(args.base_url, model=args.model, max_tokens=args.max_tokens,
-                          timeout=args.timeout)
+    try:
+        client = RouterClient(args.base_url, model=args.model,
+                              max_tokens=args.max_tokens, timeout=args.timeout)
+    except RunnerError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     started = utc_now()
     settings = []
+    spent = 0  # dispatches so far, warm-up included (window-mode budget)
+    dispatch_cap_reached = False
     for workers in worker_counts:
         if not args.quiet:
             kind = f"{args.duration:.0f}s window" if args.duration > 0 else f"{args.reps} reps"
             print(f"[throughput] workers={workers} tasks={len(tasks)} {kind} ...",
                   file=sys.stderr)
-        if args.duration > 0:
-            summary = run_setting_window(client, tasks, workers, args.duration,
-                                         warmup=args.warmup,
-                                         backoff_on_error=args.backoff_on_error,
-                                         free_only=free_only is True)
-        else:
-            summary = run_setting(client, tasks, workers, args.reps, warmup=args.warmup,
-                                  free_only=free_only is True)
+        try:
+            if args.duration > 0:
+                remaining = MAX_TOTAL_DISPATCHES - spent
+                if remaining <= args.warmup:
+                    # Sweep budget exhausted by earlier settings: stop
+                    # starting new ones, keep the results already paid for.
+                    dispatch_cap_reached = True
+                    break
+                summary = run_setting_window(
+                    client, tasks, workers, args.duration,
+                    warmup=args.warmup,
+                    backoff_on_error=args.backoff_on_error,
+                    free_only=free_only is True, max_dispatches=remaining)
+                dispatch_cap_reached = bool(
+                    summary.get("dispatch_cap_reached"))
+            else:
+                summary = run_setting(client, tasks, workers, args.reps,
+                                      warmup=args.warmup,
+                                      free_only=free_only is True)
+        except RunnerError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        spent += int(summary.get("dispatches") or 0) + args.warmup
         settings.append(summary)
 
     doc = {
@@ -561,6 +733,7 @@ def main(argv=None) -> int:
         "model": args.model,
         "max_tokens": args.max_tokens,
         "router_free_only": free_only,
+        "dispatch_cap_reached": dispatch_cap_reached,
         "started_utc": started,
         "finished_utc": utc_now(),
         "settings": settings,

@@ -27,6 +27,9 @@ def make_db(path, value=1):
     conn = sqlite3.connect(path)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS t (x INTEGER)")
+        # A stand-in quota DB must carry the core tables backup validates.
+        for _t in ("buckets", "minute_events", "cooldowns", "events", "state"):
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {_t} (x INTEGER)")
         conn.execute("DELETE FROM t")
         conn.execute("INSERT INTO t VALUES (?)", (value,))
         conn.commit()
@@ -154,7 +157,7 @@ def test_sqlite_backup_failure_leaves_dest_byte_identical(tmp_path, monkeypatch)
         return real_connect(path, *a, **k)
 
     monkeypatch.setattr(backup_mod.sqlite3, "connect", fake_connect)
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises(BackupError):
         sqlite_backup(src, dest)
     assert dest.read_bytes() == b"previous-destination-bytes"
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
@@ -212,7 +215,7 @@ def test_restore_db_failure_leaves_destination_byte_identical(cfg, tmp_path, mon
         return real_connect(path, *a, **k)
 
     monkeypatch.setattr(backup_mod.sqlite3, "connect", fake_connect)
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises(BackupError):
         backup_mod._restore_files(cfg, snap, config_dest=dest_config, state_dest=dest_state)
     assert (dest_state / "megacook.sqlite3").read_bytes() == before_db
     assert dest_config.read_bytes() == before_cfg

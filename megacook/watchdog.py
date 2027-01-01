@@ -135,20 +135,34 @@ def _effective_period(interval, env):
 
 
 def start_watchdog(check, interval=None, env=None, stop=None):
-    """Ping systemd only while the local health check succeeds."""
+    """Ping systemd only while the local health check succeeds.
+
+    READY=1 is health-gated: callers start the watchdog before
+    serve()/run(), so announcing readiness before the first successful
+    check would tell systemd a possibly-never-healthy service is ready
+    (and did so even when ``stop`` was already set). READY=1 is sent
+    once, on the first healthy cycle; a failed READY datagram is
+    retried on the next healthy cycle, and WATCHDOG=1 never precedes
+    a successful READY=1. Without a notify socket notify() returns
+    False, so readiness is simply re-attempted each healthy cycle and
+    nothing is ever sent -- the same observable behaviour as before.
+    """
     env = os.environ if env is None else env
     stop = stop or threading.Event()
     period = _effective_period(interval, env)
 
     def loop():
-        notify("READY=1", env=env)
+        ready_sent = False
         while not stop.is_set():
             try:
                 healthy = bool(check())
             except Exception:
                 healthy = False
             if healthy:
-                notify("WATCHDOG=1", env=env)
+                if not ready_sent:
+                    ready_sent = bool(notify("READY=1", env=env))
+                if ready_sent:
+                    notify("WATCHDOG=1", env=env)
             else:
                 log.warning("watchdog health check failed; withholding WATCHDOG=1")
             stop.wait(period)

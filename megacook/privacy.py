@@ -8,7 +8,10 @@ from pathlib import Path
 
 from .sendguard import kill_switch_active
 
-PRIVATE_VALUES = {"private", "1", "true", "yes"}
+# MEGACOOK_KILL_SWITCH fails closed: only these explicit OFF spellings
+# (after strip/lowercase; "" covers empty/unset/whitespace-only) read OFF.
+# Every other value -- on, enabled, 2, stop, a typo -- reads ON.
+KILL_SWITCH_OFF_VALUES = {"", "0", "false", "no", "off"}
 # System-wide kill switch: honoured whatever security.kill_switch_path says, so an
 # administrator can stop a user-layout router (kill switch at ~/.config/megacook).
 SYSTEM_KILL_SWITCH = "/etc/megacook/kill-switch"
@@ -1123,7 +1126,7 @@ def redact_value(value, terms, patterns=None):
 def kill_switch_on(cfg) -> bool:
     path = (cfg.get("security") or {}).get("kill_switch_path")
     env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()
-    if env_flag in PRIVATE_VALUES:
+    if env_flag not in KILL_SWITCH_OFF_VALUES:
         return True
     if kill_switch_active(path):
         return True

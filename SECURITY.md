@@ -70,8 +70,12 @@ enforced by the router.
   text is not written to logs or state; the prefix guard stores only fingerprints
   (hashes and tool names). Do not put real personal data in the repository.
 - **Kill switch.** Default path `/etc/megacook/kill-switch`. If that file exists, the
-  configured `security.kill_switch_path` file exists, or `MEGACOOK_KILL_SWITCH` is set,
-  the router refuses every external model call. `/etc/megacook/kill-switch` is always
+  configured `security.kill_switch_path` file exists, or `MEGACOOK_KILL_SWITCH` is set
+  to anything other than an explicit OFF spelling (`0`, `false`, `no`, `off`, or
+  empty/unset, ignoring case and surrounding whitespace), the router refuses every
+  external model call. The env flag fails closed: `on`, `enabled`, `2`, `stop`, and
+  any unknown or mistyped value all count as ON, and an OFF spelling never shadows
+  a kill-switch file. `/etc/megacook/kill-switch` is always
   honoured, so an administrator can stop a router whose kill switch lives at the
   user-layout path (`~/.config/megacook/kill-switch`).
   `megacook.sendguard` uses the same `privacy.kill_switch_on` check, including the

@@ -144,3 +144,47 @@ def test_shipped_eval_set_still_validates():
     shipped = Path(__file__).resolve().parent.parent / "eval" / "sets" / "nightly-v1.jsonl"
     tasks = load_set(shipped)
     assert tasks
+
+
+@pytest.mark.parametrize("literal", ["1e999", "-1e999", "2e999"])
+def test_overflow_float_in_set_rejected(tmp_path, literal):
+    # Milk review #365: parse_constant only sees literal Infinity; 1e999
+    # overflowed to inf and a distinct 2e999 candidate compared equal.
+    task = {**TASK, "oracle": {"type": "file_json", "path": "a.json",
+                               "expected": 0}}
+    line = json.dumps(task).replace('"expected": 0', f'"expected": {literal}')
+    with pytest.raises(EvalSetError):
+        load_set(_write(tmp_path / "s.jsonl", line + "\n"))
+
+
+@pytest.mark.parametrize("literal", ["1e999", "-1e999"])
+def test_overflow_float_in_candidate_fails_row(literal):
+    task = {**TASK, "oracle": {"type": "file_json", "path": "a.json",
+                               "expected": {"a": 1}}}
+    ok, _ = grade_row(task, {"id": "abc-task",
+                             "files": {"a.json": '{"a": %s}' % literal}})
+    assert not ok
+
+
+def test_lone_surrogate_in_set_rejected_paired_ok(tmp_path):
+    line = ('{"id":"abc-task","prompt":"\\ud800","category":"shell",'
+            '"difficulty":"easy","oracle":{"type":"equals","expected":"x"}}')
+    with pytest.raises(EvalSetError):
+        load_set(_write(tmp_path / "s.jsonl", line + "\n"))
+    paired = line.replace("\\ud800", "\\ud83d\\ude00")
+    assert load_set(_write(tmp_path / "s2.jsonl", paired + "\n"))
+
+
+def test_lone_surrogate_results_path_and_content_fail_cleanly(tmp_path):
+    with pytest.raises(EvalSetError):
+        load_results(_write(tmp_path / "r.jsonl",
+                            '{"id":"abc-task","files":{"\\ud800.py":"x"}}\n'))
+    # Python-API path (no file load): grade_row must fail the row, not raise.
+    task = {**TASK, "oracle": {"type": "command",
+                               "argv": ["python3", "-c", "pass"]}}
+    ok, _ = grade_row(task, {"id": "abc-task",
+                             "files": {"\ud800.py": "x"}})
+    assert not ok
+    ok, _ = grade_row(task, {"id": "abc-task",
+                             "files": {"a.py": "\ud800"}})
+    assert not ok

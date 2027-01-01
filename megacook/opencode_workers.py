@@ -2394,3 +2394,122 @@ class OpenCodeWorkerAdapter:
             self.desired_file,
             json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
         )
+
+
+# ------------------------------------------------------------------ offline status list
+MAX_STATE_BYTES = 4 * 1024 * 1024
+
+def _safe_num(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if num != num or num in (float("inf"), float("-inf")):
+        return default
+    return int(num) if num == int(num) else num
+
+def worker_status(state_dir, *, now=None, stale_seconds=180.0) -> dict:
+    """Read-only pool status from the state snapshot; starts nothing.
+
+    Constructing WorkerPool creates directories; this does not. Missing
+    snapshot = never ran; corrupt/symlinked snapshot is reported as
+    invalid, never as an idle pool. Only known fields are returned, lists
+    capped, so planted fields cannot leak into the report.
+    """
+    import stat as _stat
+    now = time.time() if now is None else float(now)
+    path = Path(state_dir).expanduser() / STATE_FILE
+    base = {"present": False, "valid": False, "stale": True,
+            "age_seconds": None, "running": 0, "in_flight": [],
+            "queue_depth": 0, "desired": 0, "models": [], "jobs": {},
+            "tokens": {}, "by_model": {}, "backoff_until": 0,
+            "rate_limit_streak": 0, "error": None}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return base
+    except OSError as exc:
+        return {**base, "present": True, "error": type(exc).__name__}
+    try:
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
+            return {**base, "present": True, "error": "not a bounded regular file"}
+        raw = os.read(fd, MAX_STATE_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {**base, "present": True, "error": "corrupt JSON"}
+    if not isinstance(state, dict):
+        return {**base, "present": True, "error": "state is not an object"}
+    updated = _safe_num(state.get("updated"), 0)
+    # A future timestamp (beyond small clock skew) is untrustworthy: it
+    # would otherwise report a dead pool as fresh forever. Fail closed.
+    age = (max(0.0, now - updated)
+           if updated and updated <= now + 5.0 else None)
+    def _clean(text, cap):
+        # State strings are echoed to operator terminals; strip control
+        # chars / surrogates so a planted snapshot cannot inject escapes.
+        return "".join(c for c in str(text)[:cap]
+                       if 0x20 <= ord(c) != 0x7F
+                       and not 0xD800 <= ord(c) <= 0xDFFF)
+    def _str_list(value, cap=64):
+        if not isinstance(value, list):
+            return []
+        return [_clean(v, 128) for v in value[:cap] if isinstance(v, str)]
+    def _num_map(value):
+        if not isinstance(value, dict):
+            return {}
+        return {_clean(k, 64): _safe_num(v)
+                for k, v in list(value.items())[:32]}
+    by_model = {}
+    if isinstance(state.get("by_model"), dict):
+        for name, stats in list(state["by_model"].items())[:32]:
+            by_model[_clean(name, 128)] = _num_map(stats)
+    return {
+        "present": True, "valid": True,
+        "stale": age is None or age > stale_seconds,
+        "age_seconds": age,
+        "running": max(0, _safe_num(state.get("running"))),
+        "in_flight": _str_list(state.get("in_flight")),
+        "queue_depth": max(0, _safe_num(state.get("queue_depth"))),
+        "desired": max(0, _safe_num(state.get("desired"))),
+        "models": _str_list(state.get("models")),
+        "jobs": _num_map(state.get("jobs")),
+        "tokens": _num_map(state.get("tokens")),
+        "by_model": by_model,
+        "backoff_until": _safe_num(state.get("backoff_until")),
+        "rate_limit_streak": max(0, _safe_num(state.get("rate_limit_streak"))),
+        "error": None,
+    }
+
+def main(argv=None) -> int:
+    """python3 -m megacook.opencode_workers status --state-dir DIR [--json]"""
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook opencode-workers",
+        description="Offline worker-pool status (starts nothing)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    st = sub.add_parser("status", help="list pool status from the state snapshot")
+    st.add_argument("--state-dir", required=True)
+    st.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    result = worker_status(args.state_dir)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("present=%s valid=%s stale=%s running=%s queue_depth=%s "
+              "desired=%s models=%s error=%s" % (
+                  result["present"], result["valid"], result["stale"],
+                  result["running"], result["queue_depth"], result["desired"],
+                  ",".join(result["models"]) or "-", result["error"]))
+        for job_id in result["in_flight"]:
+            print("  in_flight %s" % job_id)
+    return 0 if result["valid"] or not result["present"] else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())

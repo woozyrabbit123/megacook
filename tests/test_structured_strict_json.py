@@ -230,3 +230,36 @@ def test_brackets_inside_strings_do_not_count_toward_depth():
     errors, _ = validate_completion(
         content_completion(content), JSON_OBJECT_BODY)
     assert errors == []
+
+
+# --- Milk review #313: overflow floats + bounded work -------------------
+
+def test_tool_arguments_overflow_float_rejected_without_schema():
+    for args in ('{"x": 1e999}', '{"x": -1e999}'):
+        errors, _ = validate_completion(
+            tool_completion(args), TOOL_BODY_NO_SCHEMA)
+        assert errors, args
+
+
+def test_json_object_content_overflow_float_rejected():
+    for content in ('{"a": 1e999}', '{"a": -1e999}',
+                    '```json\n{"a": 1e999}\n```'):
+        errors, _ = validate_completion(
+            content_completion(content), JSON_OBJECT_BODY)
+        assert errors, content
+
+
+def test_anyof_binary_schema_work_is_bounded():
+    import time
+    schema = {"type": "string"}
+    for _ in range(25):
+        schema = {"anyOf": [schema, schema]}
+    started = time.monotonic()
+    errors = validate_schema(123, schema)
+    assert time.monotonic() - started < 5
+    assert errors  # fails closed, never hangs / silently passes
+
+
+def test_huge_int_value_does_not_crash_number_check():
+    errors = validate_schema(10 ** 400, {"type": "number", "minimum": 0})
+    assert isinstance(errors, list)

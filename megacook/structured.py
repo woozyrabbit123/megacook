@@ -33,6 +33,9 @@ _FENCE_RE = re.compile(r"```([A-Za-z0-9_-]*)\n(.*)\n```", re.S)
 # keeping validation recursion far from the interpreter limit, so a deeply
 # nested schema+value fails closed with an error instead of RecursionError.
 MAX_SCHEMA_DEPTH = 100
+# Total validate_schema node visits: depth alone does not bound work
+# (a binary anyOf re-validates exponentially in its depth).
+MAX_SCHEMA_NODES = 100_000
 # Bracket nesting cap for model JSON text: far beyond real answers, far
 # below anything that stresses downstream recursive consumers.
 MAX_JSON_DEPTH = 200
@@ -49,6 +52,14 @@ def _strict_object(pairs):
 
 def _reject_constant(name):
     raise ValueError(f"non-JSON constant {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        # 1e999 overflows to inf without parse_constant ever firing.
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
 
 
 def _check_json_depth(text):
@@ -81,7 +92,8 @@ def _strict_json_loads(text):
     _check_json_depth(text)
     try:
         return json.loads(text, object_pairs_hook=_strict_object,
-                          parse_constant=_reject_constant)
+                          parse_constant=_reject_constant,
+                          parse_float=_finite_float)
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
 
@@ -189,19 +201,28 @@ def _type_ok(value, name) -> bool:
         return isinstance(value, int) or (
             isinstance(value, float) and math.isfinite(value) and value.is_integer())
     if name == "number":
-        return (not isinstance(value, bool) and isinstance(value, (int, float))
-                and math.isfinite(value))
+        return _is_number(value)
     return True  # unknown type name: outside the subset, do not fail on it
 
 
 def _is_number(value) -> bool:
-    return (not isinstance(value, bool) and isinstance(value, (int, float))
-            and math.isfinite(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # huge int: finite, but not float-convertible
+        return True
 
 
-def validate_schema(value, schema, path="$", _depth=0) -> list:
+def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
     """Validate ``value`` against the documented subset; return error strings."""
     errors = []
+    if _budget is None:
+        _budget = [MAX_SCHEMA_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return [f"{path}: schema validation work exceeds "
+                f"{MAX_SCHEMA_NODES} nodes"]
     if _depth > MAX_SCHEMA_DEPTH:
         return [f"{path}: schema/value nesting exceeds "
                 f"{MAX_SCHEMA_DEPTH} levels"]
@@ -215,7 +236,7 @@ def validate_schema(value, schema, path="$", _depth=0) -> list:
 
     any_of = schema.get("anyOf")
     if isinstance(any_of, list) and any_of:
-        if not any(not validate_schema(value, sub, path, _depth + 1)
+        if not any(not validate_schema(value, sub, path, _depth + 1, _budget)
                    for sub in any_of
                    if isinstance(sub, dict)):
             errors.append(f"{path}: does not match any of the anyOf schemas")
@@ -251,19 +272,19 @@ def validate_schema(value, schema, path="$", _depth=0) -> list:
         for name, item in value.items():
             if name in properties:
                 errors.extend(validate_schema(
-                    item, properties[name], f"{path}.{name}", _depth + 1))
+                    item, properties[name], f"{path}.{name}", _depth + 1, _budget))
             elif additional is False:
                 errors.append(f"{path}.{name}: additional property is not allowed")
             elif isinstance(additional, dict):
                 errors.extend(validate_schema(
-                    item, additional, f"{path}.{name}", _depth + 1))
+                    item, additional, f"{path}.{name}", _depth + 1, _budget))
 
     if isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
             for i, item in enumerate(value):
                 errors.extend(validate_schema(
-                    item, items, f"{path}[{i}]", _depth + 1))
+                    item, items, f"{path}[{i}]", _depth + 1, _budget))
     return errors
 
 

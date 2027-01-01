@@ -154,16 +154,18 @@ def test_command_oracle_handles_missing_binary_and_timeout(monkeypatch):
     def missing(*args, **kwargs):
         raise FileNotFoundError("python3")
 
-    monkeypatch.setattr(evalset.subprocess, "run", missing)
+    monkeypatch.setattr(evalset.subprocess, "Popen", missing)
     ok, reason = grade_row(task, {"id": "t-command", "files": {}})
     assert ok is False and reason.startswith("command not found:")
 
-    def slow(*args, **kwargs):
-        raise evalset.subprocess.TimeoutExpired(["python3", "verify.py"], 5)
-
-    monkeypatch.setattr(evalset.subprocess, "run", slow)
-    ok, reason = grade_row(task, {"id": "t-command", "files": {}})
-    assert ok is False and reason == "command timed out after 5s"
+    monkeypatch.undo()
+    slow_task = {"id": "t-command", "prompt": "p", "category": "code_fix",
+                 "difficulty": "easy",
+                 "oracle": {"type": "command", "argv": ["python3", "verify.py"],
+                            "timeout_s": 1,
+                            "files": {"verify.py": "import time\ntime.sleep(30)\n"}}}
+    ok, reason = grade_row(slow_task, {"id": "t-command", "files": {}})
+    assert ok is False and reason == "command timed out after 1s"
 
 
 def test_grade_results_rejects_duplicate_result_ids(tmp_path):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -34,16 +35,102 @@ except ImportError:  # pragma: no cover
 HOUR = 3600.0
 DAY = 86400.0
 
+# Human-pace ceilings for limits.json overrides.  The shipped defaults are
+# 4-6 sends/hour, 16-24/day and a 30-45s gap; an override may loosen them
+# somewhat (or set a count to 0 to disable a surface) but may never turn
+# this guard off: 60/hour is one send a minute, 240/day ten an hour around
+# the clock, and a gap longer than a day only pins a surface forever.
+MAX_PER_HOUR_CAP = 60
+MAX_PER_DAY_CAP = 240
+MAX_MIN_GAP_SECONDS = DAY
+# A usage stamp slightly ahead of the clock (NTP step, VM resume) stays
+# counted, conservatively; further ahead it would pin the surface, so the
+# file fails closed instead.
+MAX_FUTURE_SKEW_SECONDS = 300.0
+# Both state files are tiny by construction (a handful of surfaces, at
+# most MAX_PER_DAY_CAP stamps each inside the day window).  Anything
+# larger is corrupt or planted, not something to buffer into memory.
+MAX_STATE_BYTES = 1_048_576
+MAX_STAMPS_PER_SURFACE = 10_000
+
+
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            # Last-wins would let a planted duplicate key silently reset
+            # the usage counters (or widen a limit) past the real value.
+            raise ValueError("duplicate JSON object key")
+        obj[key] = value
+    return obj
+
+
+def _strict_float(text):
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999 overflows to inf
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _strict_constant(text):
+    raise ValueError(f"non-finite JSON constant {text}")
+
 
 def _read_json(path: Path, default):
-    if not path.exists():
-        return default
+    # No-follow, non-blocking open of a regular single-link file only:
+    # following a planted symlink/hardlink would read (and later replace)
+    # a file that is not the state file, and opening a FIFO would hang.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        raw = path.read_text(encoding="utf-8")
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return default
+    except OSError as exc:
+        raise UsageError(
+            f"cannot parse {path}: {exc}. Fail closed: fix or delete the file before "
+            "sending again.") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UsageError(
+                f"cannot parse {path}: not a regular single-link file. Fail closed: "
+                "fix or delete the file before sending again.")
+        if info.st_size > MAX_STATE_BYTES:
+            raise UsageError(
+                f"cannot parse {path}: file exceeds {MAX_STATE_BYTES} bytes. "
+                "Fail closed: fix or delete the file before sending again.")
+        chunks = []
+        remaining = MAX_STATE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+    except UsageError:
+        raise
+    except OSError as exc:
+        raise UsageError(
+            f"cannot parse {path}: {exc}. Fail closed: fix or delete the file before "
+            "sending again.") from None
+    finally:
+        os.close(fd)
+    if len(raw_bytes) > MAX_STATE_BYTES:
+        raise UsageError(
+            f"cannot parse {path}: file exceeds {MAX_STATE_BYTES} bytes. "
+            "Fail closed: fix or delete the file before sending again.")
+    try:
+        raw = raw_bytes.decode("utf-8")
         if not raw.strip():
             return default
-        return json.loads(raw)
-    except (OSError, ValueError) as exc:
+        return json.loads(raw, object_pairs_hook=_strict_object,
+                          parse_float=_strict_float,
+                          parse_constant=_strict_constant)
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers JSON syntax, duplicate keys, non-finite
+        # numbers, oversized integer literals and non-UTF-8 bytes;
+        # RecursionError covers pathologically nested JSON.
         raise UsageError(
             f"cannot parse {path}: {exc}. Fail closed: fix or delete the file before "
             "sending again.") from None
@@ -93,22 +180,42 @@ class RateLimiter:
         }
         override = self._overrides().get(surface, {})
         if isinstance(override, dict):
+            caps = {"max_per_hour": MAX_PER_HOUR_CAP,
+                    "max_per_day": MAX_PER_DAY_CAP}
             for key in ("min_gap_seconds", "max_per_hour", "max_per_day"):
-                if key in override:
-                    try:
-                        value = float(override[key])
-                    except (TypeError, ValueError):
+                if key not in override:
+                    continue
+                raw = override[key]
+                # Only a real JSON number: a string like "5" (or a bool)
+                # is a config error, not a limit to silently coerce.
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a number")
+                try:
+                    value = float(raw)
+                except OverflowError:  # huge integer literal
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a finite, "
+                        "non-negative number") from None
+                # NaN comparisons are all False, so a NaN limit silently
+                # disabled every check; inf/negative are never a sane
+                # human-pace limit either.  Fail closed like a corrupt file.
+                if not math.isfinite(value) or value < 0:
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a finite, "
+                        "non-negative number")
+                if key in caps:
+                    # Counts are whole sends (0 disables the surface) and
+                    # capped so an override cannot switch the guard off.
+                    if value != int(value) or value > caps[key]:
                         raise UsageError(
-                            f"limits.json: {surface}.{key} must be a number") from None
-                    # NaN comparisons are all False, so a NaN limit silently
-                    # disabled every check; inf/negative are never a sane
-                    # human-pace limit either.  Fail closed like a corrupt file.
-                    if isinstance(override[key], bool) or not math.isfinite(value) \
-                            or value < 0:
-                        raise UsageError(
-                            f"limits.json: {surface}.{key} must be a finite, "
-                            "non-negative number")
-                    base[key] = value
+                            f"limits.json: {surface}.{key} must be a whole "
+                            f"number between 0 and {caps[key]}")
+                elif value > MAX_MIN_GAP_SECONDS:
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be between 0 and "
+                        f"{MAX_MIN_GAP_SECONDS:.0f} seconds")
+                base[key] = value
         return base
 
     def _overrides(self) -> dict:
@@ -134,22 +241,37 @@ class RateLimiter:
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
-    def _load_usage(self) -> dict[str, list[float]]:
+    def _load_usage(self, now: float | None = None) -> dict[str, list[float]]:
+        now = self._finite_now(now)
         data = _read_json(self.usage_path, {})
         if not isinstance(data, dict):
             raise UsageError(f"{self.usage_path}: expected a JSON object")
         out: dict[str, list[float]] = {}
         for surface, stamps in data.items():
-            if not isinstance(stamps, list):
-                raise UsageError(f"{self.usage_path}: usage for {surface} is not a list")
+            if not isinstance(stamps, list) \
+                    or len(stamps) > MAX_STAMPS_PER_SURFACE:
+                raise UsageError(
+                    f"{self.usage_path}: usage for {ascii(surface)} is not a list")
             cleaned: list[float] = []
             for ts in stamps:
-                if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
-                        or not math.isfinite(ts):
-                    # An inf stamp never ages out of the day window and its
-                    # min-gap wait is inf: the surface would refuse forever.
-                    raise UsageError(f"{self.usage_path}: bad timestamp for {surface}")
-                cleaned.append(float(ts))
+                if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                    raise UsageError(
+                        f"{self.usage_path}: bad timestamp for {ascii(surface)}")
+                try:
+                    value = float(ts)
+                except OverflowError:  # huge integer literal
+                    raise UsageError(
+                        f"{self.usage_path}: bad timestamp for "
+                        f"{ascii(surface)}") from None
+                if not math.isfinite(value) or value < 0 \
+                        or value > now + MAX_FUTURE_SKEW_SECONDS:
+                    # An inf/far-future stamp never ages out of the day
+                    # window and its min-gap wait pins the surface for
+                    # years; a negative stamp is never a real send.
+                    # Fail closed rather than guess which stamps to trust.
+                    raise UsageError(
+                        f"{self.usage_path}: bad timestamp for {ascii(surface)}")
+                cleaned.append(value)
             out[str(surface)] = cleaned
         return out
 
@@ -158,7 +280,7 @@ class RateLimiter:
         return sorted(ts for ts in stamps if now - ts < DAY)
 
     def _window(self, surface: str, now: float) -> list[float]:
-        return self._prune(self._load_usage().get(surface, []), now)
+        return self._prune(self._load_usage(now).get(surface, []), now)
 
     # -- public API ------------------------------------------------------------------
     @staticmethod
@@ -171,13 +293,22 @@ class RateLimiter:
         if day and now - day[-1] < lim["min_gap_seconds"]:
             gap_left = lim["min_gap_seconds"] - (now - day[-1])
             waits.append((gap_left, f"min gap {lim['min_gap_seconds']:.0f}s on {surface}"))
-        if len(hour) >= lim["max_per_hour"]:
+        if lim["max_per_hour"] <= 0:
+            # Zero is the documented way to disable a surface: refuse
+            # cleanly with a bounded retry_after, even with no usage yet
+            # (min() of the empty window used to crash here).
+            waits.append((HOUR, f"0/0 in the last hour on {surface} "
+                                "(surface disabled)"))
+        elif len(hour) >= lim["max_per_hour"]:
             # The earliest send in the hour window drops out at ts + HOUR.
             oldest = min(hour)
             waits.append((oldest + HOUR - now,
                           f"{len(hour):.0f}/{lim['max_per_hour']:.0f} in the last hour on "
                           f"{surface}"))
-        if len(day) >= lim["max_per_day"]:
+        if lim["max_per_day"] <= 0:
+            waits.append((DAY, f"0/0 in the last day on {surface} "
+                               "(surface disabled)"))
+        elif len(day) >= lim["max_per_day"]:
             oldest = min(day)
             waits.append((oldest + DAY - now,
                           f"{len(day):.0f}/{lim['max_per_day']:.0f} in the last day on "
@@ -237,7 +368,7 @@ class RateLimiter:
             raise ValueError(f"min_allowed must be between 1 and {len(resolved)}")
         with self._locked():
             lims = {surface: self.limits_for(surface) for surface in resolved}
-            usage = self._load_usage()
+            usage = self._load_usage(now)
             decisions: dict[str, tuple[bool, str, float, float | None]] = {}
             stamps_by: dict[str, list[float]] = {}
             allowed_surfaces: list[str] = []
@@ -271,7 +402,7 @@ class RateLimiter:
         now = self._finite_now(now)
         surface = resolve_surface(surface)
         with self._locked():
-            usage = self._load_usage()
+            usage = self._load_usage(now)
             usage[surface] = self._prune(usage.get(surface, []), now) + [now]
             _atomic_write(self.usage_path, usage)
         return now

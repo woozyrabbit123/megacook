@@ -99,3 +99,23 @@ def test_large_but_valid_timestamp_still_dedupes(cfg, monkeypatch):
     assert raise_alert(cfg, KEY, "dup", clock=lambda: 2.0) is False
     assert calls == []
     assert read_alerts(cfg)[KEY]["at"] == 4102444800
+
+
+@pytest.mark.parametrize("extra", ["1e999", "-1e999", "[1e999]", '{"x": 1e999}'])
+def test_overflow_float_extra_field_fails_closed(cfg, monkeypatch, extra):
+    # 1e999 parses to inf without touching parse_constant; preserved in an
+    # extra record field it used to crash the next rewrite (raise for a
+    # different incident, or clear of the open record) with a raw
+    # ValueError from json.dumps(allow_nan=False).
+    calls = _hook(cfg, monkeypatch)
+    payload = ('{"k": {"open": true, "at": 1.0, "message": "m", '
+               f'"future": {extra}}}}}')
+    path = _state(cfg) / "alerts.json"
+    path.write_text(payload)
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
+    assert raise_alert(cfg, KEY, "boom", clock=lambda: 123.0) is False
+    assert calls == [], "hook ran despite untrustworthy dedupe state"
+    assert path.read_text() == payload, "state was not byte-identical"
+    clear_alert(cfg, "k")  # open record carrying the extra: must not crash
+    assert path.read_text() == payload

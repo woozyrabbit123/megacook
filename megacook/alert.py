@@ -25,6 +25,9 @@ that silently re-fires the hook for an incident that may already be open.
   ``OverflowError``) and deeply nested JSON (``RecursionError``) follow the
   same contract instead of escaping as raw crashes; a timeout above the
   hook cap is invalid config up front, before any sendguard reservation.
+  Overflow floats (``1e999`` -> ``inf``, bypassing ``parse_constant``) are
+  rejected at parse time wherever they appear, including preserved extra
+  record fields, so a later rewrite cannot crash on ``allow_nan=False``.
 """
 from __future__ import annotations
 
@@ -90,6 +93,14 @@ def _no_duplicates(pairs):
 
 def _reject_constant(name):
     raise AlertStateError(f"alerts.json contains non-finite constant {name}")
+
+
+def _parse_finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise AlertStateError(
+            f"alerts.json contains non-finite float {text}")
+    return value
 
 
 def _is_finite_number(value) -> bool:
@@ -160,7 +171,8 @@ def read_alerts(cfg) -> dict:
     try:
         data = json.loads(raw.decode("utf-8"),
                           object_pairs_hook=_no_duplicates,
-                          parse_constant=_reject_constant)
+                          parse_constant=_reject_constant,
+                          parse_float=_parse_finite_float)
     except AlertStateError:
         raise
     except (UnicodeDecodeError, ValueError, RecursionError) as e:

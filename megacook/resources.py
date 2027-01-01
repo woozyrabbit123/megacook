@@ -3,7 +3,8 @@
 Used by ``install.sh`` (via :mod:`megacook.provision`) and runnable on its own::
 
     python3 -m megacook.resources            # human summary
-    python3 -m megacook.resources --json     # the same facts + plan as JSON
+    python3 -m megacook.resources --json     # facts + plan + sizing report as JSON
+    python3 -m megacook.resources --sizing-plan  # why that many workers, and +1's cost
 
 Read-only: nothing is written or called except the local probes listed below.
 Probe results are injected as arguments so every branch is testable without
@@ -491,6 +492,23 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
             "vram_mb": vram, "source": source, "note": note}
 
 
+def _worker_mb(ram: int) -> int:
+    return 256 if 0 < ram < 4096 else 512
+
+
+def _reserve_mb(ram: int) -> int:
+    # Reserve is 12.5% of RAM rounded to 128 MiB (half-to-even), computed in
+    # integers so a huge-but-finite RAM figure cannot overflow float.
+    blocks, rem = divmod(ram, 1024)
+    if rem > 512 or (rem == 512 and blocks % 2):
+        blocks += 1
+    return min(4096, max(384, blocks * 128))
+
+
+def _ram_cap(ram: int) -> int:
+    return max(0, (ram - _reserve_mb(ram)) // _worker_mb(ram)) if ram else 0
+
+
 def plan(facts: dict) -> dict:
     """Autoscaler numbers for these facts.  Deterministic and documented in INSTALL.md."""
     mem = facts["memory"]
@@ -504,15 +522,10 @@ def plan(facts: dict) -> dict:
         cgroup_mb = _figure("cgroup_limit_mb", cgroup_mb)
 
     # One worker per two logical CPUs, and one worker_mb of RAM each after reserve.
-    worker_mb = 256 if 0 < ram < 4096 else 512
-    # Reserve is 12.5% of RAM rounded to 128 MiB (half-to-even), computed in
-    # integers so a huge-but-finite RAM figure cannot overflow float.
-    blocks, rem = divmod(ram, 1024)
-    if rem > 512 or (rem == 512 and blocks % 2):
-        blocks += 1
-    reserve_mb = min(4096, max(384, blocks * 128))
+    worker_mb = _worker_mb(ram)
+    reserve_mb = _reserve_mb(ram)
     cpu_cap = max(1, logical // 2)
-    ram_cap = max(0, (ram - reserve_mb) // worker_mb) if ram else 0
+    ram_cap = _ram_cap(ram)
     max_workers = max(1, min(cpu_cap, ram_cap or 1, MAX_WORKERS_LIMIT))
 
     notes = []
@@ -537,6 +550,105 @@ def plan(facts: dict) -> dict:
         "has_ready_provider": bool(ready),
         "notes": notes,
     }
+
+
+def sizing_plan_report(facts: dict, pl: dict = None) -> dict:
+    """Why the plan sizes to ``max_workers``, and what one more worker needs.
+
+    ``plan()`` gives the numbers; this explains them: the binding
+    constraint (cpu, ram, both, or the hard worker limit), committed vs
+    headroom RAM (negative when the one-worker floor over-commits a tiny
+    machine -- shown, not clamped away), unused CPU threads, and the
+    exact extra RAM / logical CPUs the next worker would need.  The RAM
+    figure is searched through the real sizing rules, so crossing the
+    4096 MB worker-size threshold cannot quote extra RAM that buys
+    nothing.  A supplied ``pl`` must match ``plan(facts)`` exactly, so a
+    stale or doctored plan cannot be dressed up as this machine's report.
+    Read-only; provider key values are never included.
+    """
+    expected = plan(facts)
+    if pl is not None and pl != expected:
+        raise ValueError("supplied plan does not match plan(facts)")
+    pl = expected
+    mem = facts["memory"]
+    figures = {key: _figure(key, mem[key]) for key in ("effective_total_mb", "total_mb")
+               if mem.get(key) is not None}
+    ram = figures.get("effective_total_mb") or figures.get("total_mb") or 0
+    logical_raw = facts["cpu"].get("logical")
+    logical = 1 if logical_raw is None else max(1, _figure("logical", logical_raw))
+    cpu_cap, ram_cap = pl["caps"]["cpu"], pl["caps"]["ram"]
+    max_workers = pl["max_workers"]
+    if ram_cap == 0:
+        binding = "ram"
+    elif max_workers == MAX_WORKERS_LIMIT and cpu_cap >= MAX_WORKERS_LIMIT \
+            and ram_cap >= MAX_WORKERS_LIMIT:
+        binding = "worker_limit"
+    elif cpu_cap < ram_cap:
+        binding = "cpu"
+    elif ram_cap < cpu_cap:
+        binding = "ram"
+    else:
+        binding = "cpu+ram"
+    committed = pl["reserve_mb"] + max_workers * pl["worker_mb"]
+    target = max_workers + 1
+    # Minimal extra RAM whose own plan really reaches the target ram cap.
+    # Bounded: reserve caps at 4096 and target <= MAX_WORKERS_LIMIT + 1, so
+    # the search ends within ~21k single-MB steps even from zero RAM.
+    grown = ram
+    while _ram_cap(grown) < target:
+        grown += 1
+    additional_ram = grown - ram
+    additional_cpus = max(0, 2 * target - logical)
+    blocked = []
+    if target > MAX_WORKERS_LIMIT:
+        blocked.append("worker_limit")
+    if additional_cpus:
+        blocked.append("cpu")
+    if additional_ram:
+        blocked.append("ram")
+    return {
+        "max_workers": max_workers,
+        "binding_constraint": binding,
+        "caps": {"cpu": cpu_cap, "ram": ram_cap, "worker_limit": MAX_WORKERS_LIMIT},
+        "ram_mb": ram,
+        "worker_mb": pl["worker_mb"],
+        "reserve_mb": pl["reserve_mb"],
+        "committed_mb": committed,
+        "headroom_mb": ram - committed,
+        # Integer percent: a huge-but-finite RAM figure cannot overflow float.
+        "ram_committed_pct": committed * 100 // ram if ram else None,
+        "logical_cpus": logical,
+        "cpu_threads_unused": max(0, logical - 2 * max_workers),
+        "next_worker": {"target_workers": target, "blocked_by": blocked,
+                        "additional_ram_mb": additional_ram,
+                        "additional_logical_cpus": additional_cpus},
+        "providers_ready": list(pl["providers_ready"]),
+        "summary": (f"{max_workers} workers, bound by {binding} "
+                    f"(cpu cap {cpu_cap}, ram cap {ram_cap}, limit {MAX_WORKERS_LIMIT}); "
+                    f"{ram - committed} MB headroom after reserve + workers"),
+    }
+
+
+def format_sizing_plan(sizing: dict) -> str:
+    """Human-readable sizing-plan report (see :func:`sizing_plan_report`)."""
+    nxt = sizing["next_worker"]
+    blocked = ", ".join(nxt["blocked_by"]) or "nothing"
+    pct = sizing["ram_committed_pct"]
+    return (
+        f"sizing:  max_workers={sizing['max_workers']} "
+        f"(cpu cap {sizing['caps']['cpu']}, ram cap {sizing['caps']['ram']}, "
+        f"limit {sizing['caps']['worker_limit']})\n"
+        f"binding: {sizing['binding_constraint']}\n"
+        f"memory:  {sizing['committed_mb']} MB committed of {sizing['ram_mb']} MB"
+        + (f" ({pct}%)" if pct is not None else "")
+        + f", headroom {sizing['headroom_mb']} MB "
+        f"(reserve {sizing['reserve_mb']} MB, worker {sizing['worker_mb']} MB)\n"
+        f"cpu:     {sizing['logical_cpus']} logical, "
+        f"{sizing['cpu_threads_unused']} threads unused by the sizing rule\n"
+        f"next worker ({nxt['target_workers']}): blocked by {blocked}; needs "
+        f"+{nxt['additional_ram_mb']} MB RAM, "
+        f"+{nxt['additional_logical_cpus']} logical CPUs\n"
+    )
 
 
 def _edit_section(template_text: str, section: str, settings: dict) -> str:
@@ -622,7 +734,9 @@ def report(facts: dict, pl: dict) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m megacook.resources",
                                      description="Detect CPU/RAM/GPU/keys and print the sizing plan")
-    parser.add_argument("--json", action="store_true", help="print the facts and plan as JSON")
+    parser.add_argument("--json", action="store_true", help="print the facts, plan and sizing report as JSON")
+    parser.add_argument("--sizing-plan", action="store_true",
+                        help="print why the plan sizes as it does and what one more worker needs")
     parser.add_argument("--env-file", help="provider key file (default: MEGACOOK_ENV_FILE or ~/.config/megacook/env)")
     parser.add_argument("--env", action="store_true",
                         help="report key names from the environment only (skip the key file)")
@@ -634,7 +748,10 @@ def main(argv=None) -> int:
     facts = detect(env_file=env_file)
     pl = plan(facts)
     if args.json:
-        print(json.dumps({"facts": facts, "plan": pl}, indent=2, sort_keys=True))
+        print(json.dumps({"facts": facts, "plan": pl,
+                          "sizing": sizing_plan_report(facts, pl)}, indent=2, sort_keys=True))
+    elif args.sizing_plan:
+        print(format_sizing_plan(sizing_plan_report(facts, pl)), end="")
     else:
         print(report(facts, pl), end="")
     return 0

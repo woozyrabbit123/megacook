@@ -1,0 +1,29 @@
+{
+  "id": "f04-range-report",
+  "kind": "feature",
+  "title": "Date-range report",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Feature: add a date-range report to the habit library (`src/habits.js`). Export `report(state, fromDate, toDate)` returning one object per habit `{habitId, name, completed, total, rate}` where the range includes both dates, `completed` counts unique ticks inside the range, `total` is the number of days in the range, and `rate = completed / total`. Include habits with no ticks. Sort the result by rate descending, then by name ascending. Reject invalid dates and `fromDate > toDate` with RangeError. Do not change existing exports and keep the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "f04-report-basic", "desc": "report computes completed, total and rate over an inclusive range", "tests": ["f04: report computes completed, total and rate over an inclusive range"] },
+    { "id": "f04-report-outside-and-empty", "desc": "ticks outside the range are ignored and zero-tick habits are included", "tests": ["f04: report ignores ticks outside the range and includes habits with zero ticks"] },
+    { "id": "f04-report-sort", "desc": "result sorted by rate descending then name ascending", "tests": ["f04: report sorts by rate descending then name ascending"] },
+    { "id": "f04-range-validation", "desc": "invalid dates and inverted ranges are rejected", "tests": ["f04: report rejects fromDate after toDate and invalid dates"] },
+    { "id": "f04-year-boundary", "desc": "report spans a year boundary", "tests": ["f04: report spans a year boundary"] }
+  ],
+  "regression": { "id": "f04-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "inverted-range-accepted",
+        "file": "src/habits.js",
+        "replace": [
+          ["if (fromDate > toDate) {", "if (false) { /* mutant: inverted range accepted */"]
+        ],
+        "expect_fail": ["f04-range-validation"]
+      }
+    ]
+  }
+}

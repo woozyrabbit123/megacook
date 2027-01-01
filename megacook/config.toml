@@ -1,6 +1,41 @@
 # megacook: free providers only. One existing account/key per provider.
 # API keys belong ONLY in ~/.config/megacook/env (chmod 600), never in this file.
+# The router hot-reloads this file when it changes (a valid change needs no
+# restart; an invalid change refuses requests until fixed).
+# Restart the autoscaler after editing: systemctl --user restart megacook-autoscaler
 # Restart both services after editing: systemctl --user restart megacook-router megacook-autoscaler
+#
+# To add another free OpenAI-compatible provider without code changes, declare its
+# https base URL in an optional [extra_providers] table, then configure it under
+# [providers.<name>] with the same base_url and an api_key_env. Extra providers cannot
+# reuse a built-in name, and every model still requires free = true.
+# A keyless (no-auth) lane may set anonymous = true instead of api_key_env; the
+# router lists and routes it without a key and sends no Authorization header.
+# chat_path overrides the default /chat/completions suffix (e.g. Pollinations
+# publishes its OpenAI-compatible chat endpoint directly at /openai).
+# Example:
+#   [extra_providers]
+#   ovh = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+#   pollinations = "https://text.pollinations.ai"
+#   [providers.ovh]
+#   enabled = true
+#   anonymous = true
+#   base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+#   [[providers.ovh.models]]
+#   id = "Mistral-Small-3.2-24B-Instruct-2506"
+#   free = true
+#   rpm = 2
+#   daily = 200
+#   [providers.pollinations]
+#   enabled = true
+#   anonymous = true
+#   base_url = "https://text.pollinations.ai"
+#   chat_path = "/openai"
+#   [[providers.pollinations.models]]
+#   id = "openai"
+#   free = true
+#   rpm = 1
+#   daily = 30
 
 [server]
 host = "127.0.0.1"
@@ -15,6 +50,119 @@ backoff_max_seconds = 300.0
 half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
+# Quality-aware routing (opt-in): `megacook eval run` measures which free
+# models are actually good at each task class with deterministic checks, and
+# `auto` then combines those scores with health/latency for the current task
+# class. Scores only reorder models that already passed every policy gate;
+# explicit-model requests are unchanged. Models with fewer than
+# quality_min_samples (decayed) samples keep their existing order. Older
+# scores decay with quality_half_life_seconds. quality_live_outcomes also
+# lets POST /v1/megacook/task outcomes update scores (model + task_class
+# fields; no prompt/response text is stored). Explain with
+# `megacook rank --task <class>`.
+quality_aware = false
+quality_min_samples = 3
+quality_half_life_seconds = 604800.0
+quality_weight = 0.5
+quality_live_outcomes = false
+
+# Adaptive provider ordering (auto model only; free allowlist unchanged).
+# The per-provider ledger decays recent outcomes with half_life_seconds and moves
+# a provider behind healthy ones once it records rate_limit_streak consecutive
+# 429s (held for two half-lives), its decayed recent 429 share passes
+# rate_limit_threshold (six-attempt prior, 0 disables), or its decayed mean
+# latency passes slow_seconds (0 disables). Demotion is an ordering hint; a
+# demoted provider still serves when no healthy provider can.
+[adaptive]
+enabled = true
+half_life_seconds = 60.0
+rate_limit_threshold = 0.20
+rate_limit_streak = 2
+slow_seconds = 10.0
+
+# Per-task circuit breaker (task id comes from the X-Megacook-Task-Id header).
+[limits]
+max_attempts_per_task = 6
+max_identical_requests_per_task = 3
+
+# Per worker call: a model call that gets HTTP 429 or 503 retries after a short
+# backoff and fails over to the next free model in the normal order instead of
+# failing the call. The backoff is the cooldown the failed target already got
+# (backoff_base_seconds in [server], or the upstream Retry-After) and is only
+# waited when it is at most max_wait_seconds; a longer cooldown fails the call
+# as before. An explicitly requested model is tried first and fails over on
+# 429/503 only — any other error from it is reported unchanged. Cohere is never
+# a failover target (its trial terms forbid rotating through the provider); a
+# pinned cohere model may still be retried after its cooldown expires, with
+# Retry-After honoured.
+[retry]
+enabled = true
+max_retries = 2
+max_wait_seconds = 8.0
+# £0 mode: when every free lane is cooling, wait for the soonest one to free up
+# instead of failing the call. 0 = off (fail fast, as before); max 300.
+queue_when_exhausted = false
+queue_max_wait_seconds = 0
+
+# One-time tool-result normalisation (deterministic, idempotent; default off).
+# NOTE: the rewritten content is compacted JSON plus a trailing marker line, so it is
+# no longer strict JSON — a client that JSON-parses tool results must tolerate the
+# trailer before enabling this.
+[tool_results]
+enabled = false
+compact_over_chars = 4000
+keep_fields = []
+
+# Report-only stable-prefix watcher (scope: X-Megacook-Session, else task id;
+# unscoped requests are skipped so they do not share one "default" bucket).
+[prefix_guard]
+enabled = true
+
+# Strict structured-output validation (opt-in, default off; per-request
+# override with the x-megacook-strict-output: true|false header). When strict,
+# answers to json_object / json_schema / tool requests are validated (schema
+# subset: type, properties, required, additionalProperties, items, enum,
+# anyOf, minimum/maximum, min/maxLength; tool-call names and arguments too).
+# A single surrounding Markdown fence is stripped deterministically; otherwise
+# the router makes at most one repair attempt on the same model, then fails
+# over to another eligible free model (never cohere), within
+# limits.max_attempts_per_task, every attempt reserving quota. Still invalid
+# answers return 502 invalid_model_output and are never cached. Strict
+# streams are buffered and validated before anything is emitted; non-strict
+# streams stay unbuffered. A refused send tool is never repaired or retried.
+# Models may declare capabilities (tools, json_object, json_schema) so auto
+# requests skip models explicitly marked as lacking one; undeclared models
+# keep current behaviour. Example, inside a [[providers.<name>.models]] entry:
+#   capabilities = ["tools", "json_object"]            # json_schema lacking
+#   capabilities = { tools = true, json_schema = false }
+[structured]
+strict = false
+
+# Priority admission: reserve part of each daily quota for interactive
+# requests so background work cannot exhaust every free lane. The reserve
+# fractions are 0 = off (today's admission) until you opt in. Callers send
+# X-Megacook-Priority: interactive|normal|background (default normal;
+# roles.<role>.priority below sets a per-role default; unknown values are
+# a 400). A background/normal request that would dip into the reserve
+# tries another eligible free lane, else gets 503 priority_reserve with
+# Retry-After to the next reset. Priority is a scheduling hint among
+# trusted local callers only: it never bypasses quota, privacy, the free
+# allowlist or approval checks, and any local caller can claim interactive.
+# low_quota_fraction is ON by default: when a provider's rate-limit
+# headers say a model is nearly out, auto ordering moves it later (never
+# refuses it) before a 429. Set it to 0 to disable header feedback.
+[priority]
+interactive_reserve_fraction = 0.0   # e.g. 0.20 reserves 20% for interactive
+normal_reserve_fraction = 0.0        # additional share background cannot use
+queue_ageing_seconds = 30            # queued waiters gain a priority level this often
+low_quota_fraction = 0.10            # header remaining share = nearly exhausted
+
+# Optional per-role caps (role = X-Megacook-Task header value).
+# [roles.research]
+# max_output_tokens = 4096
+# reasoning_effort = "low"
+# model = "provider/model-id"   # tried first when the caller sends model=auto
+# priority = "background"       # default priority when no X-Megacook-Priority
 
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
@@ -32,21 +180,8 @@ free = true
 rpm = 20
 daily = 50
 
-# Nous limits below are conservative assumptions, not published provider limits.
-[providers.nous]
-enabled = true
-base_url = "https://inference-api.nousresearch.com/v1"
-api_key_env = "NOUS_API_KEY"
-rpm = 5
-daily = 30
-reset_timezone = "UTC"
-reset_time = "00:00"
-
-[[providers.nous.models]]
-id = "upstage/solar-mini-4-5:free"
-free = true
-rpm = 5
-daily = 30
+# Nous is refused by the hard free allowlist in config.py: its ":free" model ids
+# bill the account's paid balance. A disabled [providers.nous] stanza is tolerated.
 
 # Groq limits are per model. Omit provider rpm/daily to sum the model limits.
 [providers.groq]
@@ -69,6 +204,48 @@ free = true
 rpm = 10
 daily = 100
 max_request_bytes = 24000
+
+# NVIDIA build.nvidia.com free tier: rate-limited only (no per-token billing),
+# documented at up to 40 RPM and 10,000 requests/day (limits vary per model).
+# Base https://integrate.api.nvidia.com/v1 is OpenAI-compatible. Only the three
+# ids probed live on 2026-12-30 are allowlisted in FREE_IDS (config.py); the old
+# openai/gpt-oss-120b / -20b ids return HTTP 410 (end of life) and are refused.
+# All three are reasoning models: a tiny max_tokens returns null content, so
+# min_output_tokens = 512. Account bucket: one 40 RPM / 10,000 RPD shared limit.
+# Ships disabled: set enabled = true (and put NVIDIA_API_KEY in
+# ~/.config/megacook/env) to use it.
+[providers.nvidia]
+enabled = false
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+rpm = 40
+daily = 10000
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.nvidia.models]]
+id = "nvidia/nemotron-3-ultra-550b-a55b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
+
+[[providers.nvidia.models]]
+id = "nvidia/nemotron-3.5-lightning-30b-a3b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
+
+[[providers.nvidia.models]]
+id = "qwen/qwen4-35b-a3b"
+free = true
+rpm = 40
+daily = 10000
+min_output_tokens = 512
+max_output_tokens = 2048
 
 # Cloudflare free tier: 10,000 Neurons/day. Local approximation: shared request
 # budget PLUS a conservative estimated Neuron budget. Keep the account on Workers Free.
@@ -110,6 +287,208 @@ free = true
 rpm = 5
 daily = 20
 
+# Cohere trial adapter. Disabled until the owner independently confirms limits and terms.
+# Trial keys: 20 RPM published; megacook enforces a stricter 10 RPM and 500 calls per
+# UTC calendar month in the shared quota store. TPM and the provider reset instant
+# are unpublished. Trial terms forbid production/commercial use and using automation
+# to circumvent limits: one key only; do not rotate keys or retry past Retry-After.
+# Advisory second-opinion/review only. Never on the private-data allowlist.
+[providers.cohere]
+enabled = false
+base_url = "https://api.cohere.ai/compatibility/v1"
+api_key_env = "COHERE_API_KEY"
+rpm = 10
+daily = 500
+monthly = 500
+allowed_classes = ["code", "review", "second_opinion"]
+no_personal_context = true
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+# Ordered fallback on the OpenAI-compatible endpoint: command-a-03-2025 for
+# second opinions, then command-r7b-12-2024 as a light fallback.
+# north-mini-code-1.0 is optional, for evaluation, and not enabled by default.
+[[providers.cohere.models]]
+id = "command-a-03-2025"
+free = true
+rpm = 10
+daily = 500
+
+[[providers.cohere.models]]
+id = "command-r7b-12-2024"
+free = true
+rpm = 10
+daily = 500
+
+# Z.ai GLM Flash adapter. Disabled until the owner independently confirms limits.
+# Free model ids only: glm-4.7-flash and glm-4.6v-flash. Paid Flash/FlashX ids are refused.
+# Numeric RPM/RPD are unpublished; 5 RPM, 200/day and max_concurrency 1 are assumed.
+# Use a Standard API key, not a Coding Plan key. ToS bans decision-making activities.
+# Never on the private-data allowlist.
+[providers.zai]
+enabled = false
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZAI_API_KEY"
+rpm = 5
+daily = 200
+max_concurrency = 1
+allowed_classes = ["drafting", "summarising", "extraction"]
+no_personal_context = true
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.zai.models]]
+id = "glm-4.7-flash"
+free = true
+rpm = 5
+daily = 200
+
+[[providers.zai.models]]
+id = "glm-4.6v-flash"
+free = true
+rpm = 5
+daily = 200
+
+# OpenCode Go Plus (flat subscription; OPENCODE_GO_API_KEY in ~/.config/megacook/env).
+# Verified base endpoint https://opencode.ai/zen/go/v1. The router sends its own
+# User-Agent: megacook/<ver> (+opencode-go) and a stable x-opencode-session header
+# Only the two verified non-training Go Plus model ids are accepted; a paid
+# Zen-only id and training-enabled contributor ids are refused by the allowlist.
+# The provider stays no_personal_context = true. Keep max_concurrency <= 3 to
+# stay inside the Go allowance; back off at 80% usage and ring at 90%.
+# Ships disabled: set enabled = true (and add OPENCODE_GO_API_KEY to ~/.config/megacook/env) to use it.
+[providers.opencode-go]
+enabled = false
+base_url = "https://opencode.ai/zen/go/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+rpm = 12
+daily = 300
+max_concurrency = 3
+no_personal_context = true
+reset_timezone = "UTC"
+reset_time = "00:00"
+
+[[providers.opencode-go.models]]
+id = "hy4-flash"
+free = true
+rpm = 4
+daily = 100
+
+[[providers.opencode-go.models]]
+id = "deepseek-v4.1-flash"
+free = true
+rpm = 4
+daily = 100
+
+[routing]
+enabled = true
+long_context_chars = 12000
+# Context-aware routing: declare a model's window with context_tokens in its
+# [[providers.<name>.models]] table and `auto` skips models that cannot hold
+# the estimated request plus reserved output. compact_context (opt-in) drops
+# the oldest conversation turns when no eligible model can hold the request.
+compact_context = false
+# How long an upstream context-length rejection is remembered for that model.
+context_learned_ttl_seconds = 3600
+
+[routing.prefer]
+code = ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]
+long_context = ["gemini/gemini-3.5-flash-lite", "nous/upstage/solar-mini-4-5:free"]
+reasoning = ["groq/openai/gpt-oss-120b", "openrouter/recursive/flint-v1.1:free"]
+chat = []
+drafting = ["zai/glm-4.7-flash"]
+summarising = ["zai/glm-4.7-flash"]
+extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
+second_opinion = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
+review = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
+
+# Built-in local model lane (opt-in, off by default): a literal-loopback
+# llama.cpp/Ollama OpenAI-compatible server, no key needed. Hostnames (even
+# localhost), non-loopback addresses and cloud-backed model ids (Ollama
+# "-cloud" models) are refused. policy = "fallback" uses local after the
+# cloud free lanes; "prefer" uses it first. A request may ask for local-only
+# routing with model "local" or header x-megacook-local-only: 1; it then
+# fails without contacting a cloud provider. Private requests use this lane
+# only if "local" is also listed in security.private_providers below.
+# `megacook local discover` probes configured/standard loopback ports and
+# prints a proposed snippet; it never rewrites this file or downloads models.
+# [local_models]
+# enabled = true
+# policy = "fallback"
+# endpoints = ["http://127.0.0.1:11434/v1"]
+# models = ["llama3.1:8b"]
+# max_concurrency = 1
+# queue_timeout_seconds = 5
+# recheck_seconds = 30
+
+# Adapter commands in this file run via /bin/sh -c. The config file and its
+# directory must be owned by the operator and not group- or world-writable.
+# Keep this file out of agent-writable paths.
+[cache]
+enabled = true
+ttl_seconds = 300
+max_entries = 256
+max_bytes = 8388608
+# Opt-in: persist completed responses (streaming and non-streaming share
+# entries) under dir (default: <state_dir>/response-cache, separate from quota
+# data; 0700 directory, 0600 files). Manage with `megacook cache stats|clear`.
+persistent = false
+dir = ""
+# Opt-in: if a text stream ends prematurely, continue it once on another
+# eligible free model and emit only the new suffix.
+recover_streams = false
+
+[security]
+# Create this file to refuse all external model calls (and, when integrated, sends).
+# Place it where agents cannot remove it. Existence of the file activates the switch.
+# /etc/megacook/kill-switch is always honoured too (system-wide override for the
+# user layout, where kill_switch_path points at ~/.config/megacook/kill-switch).
+kill_switch_path = "/etc/megacook/kill-switch"
+# off disables inspection. enforce (default) checks model-proposed send tools
+# against the owner allowlist and replaces a refused call with an assistant message.
+# flag and block are accepted aliases of enforce.
+send_tool_policy = "enforce"
+send_tool_strict = false
+send_tool_patterns = [
+  "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+  "gmail_send", "gmail_reply", "*send_email*", "*share*",
+  "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+  "send_message", "post_message", "send_sms", "publish_post",
+]
+send_tool_names = [
+  "GMAIL_SEND_EMAIL", "GMAIL_REPLY*", "GMAIL_CREATE_DRAFT",
+  "gmail_send", "gmail_reply", "*send_email*", "*share*",
+  "send_email", "send_mail", "email_send", "smtp_send", "mail_send",
+  "send_message", "post_message", "send_sms", "publish_post",
+]
+
+# Private requests (header, metadata, denylist or private_markers) use only these
+# providers. Empty means private requests are refused. Never falls back outside the list.
+private_providers = []
+# Optional outbound redaction. Do not put real personal data in this repository.
+redact_denylist = []
+redact_denylist_file = ""
+private_markers = []
+# Generic patterns only. A match marks an untagged request private.
+private_patterns = [
+  '\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b',
+  '\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b',
+  '(?<![\w+])(?:\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d(?:[\s.-]?\d){6,13}|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|\(0[1-9]\d{0,2}\)[\s.-]?(?:\d[\s.-]?){6,7}\d|0[1-9](?:[\s.-]?\d){9}|\(?0[2-478]\)?[\s.-]?(?:\d[\s.-]?){7}\d)(?!\w)',
+  '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
+  '''\b(?:medical\s*record|universal\s*credit|personal\s*independence\s*payment|housing\s*benefit)\b|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)(?:\s+(?:[a-z'-]{1,20}\s+){0,2}|\s*)(?:diagnosis|prescription)\b|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the\s*patient)\b''',
+]
+
+[security.send_recipient_paths]
+"*" = ["to", "cc", "bcc", "reply_to", "replyTo", "recipient_email", "email", "recipient", "recipients", "to_email", "share_with"]
+
+# Standalone send guard settings for a sending process. The router does not send mail.
+[sendguard]
+# Placeholder only. Set the real owner address in the environment, never commit it.
+owner_email = ""
+owner_email_env = "MEGACOOK_OWNER_EMAIL"
+# exact: owner+tag@domain is refused. strip: +tag is removed before comparison.
+plus_addressing = "exact"
+
 [autoscaler]
 interval_seconds = 60
 dry_run = true
@@ -126,6 +505,12 @@ pacing_minutes = 360
 scale_up_cycles = 2
 scale_down_cycles = 3
 adapter_timeout_seconds = 15
+# Optional back-off brakes (uncomment to enable). Each cut is immediate and
+# at most halves the pool, never below one worker:
+# ram_brake_fraction = 0.85       # scale down when RAM used >= 85%
+# max_load = 10.0                 # scale down when 1-min load average > 10
+# rate_limit_brake = 5            # scale down on >= 5 provider 429s within...
+# rate_limit_window_seconds = 600 # ...this many seconds
 
 [autoscaler.adapter]
 # command | http | plugin
@@ -171,3 +556,80 @@ method = "POST"
 json_path = ""
 body_field = "workers"
 token_env = ""
+
+# Two-machine heartbeat. Leave enabled = false on a single machine.
+# Peer address comes from this file; use placeholders such as sentinel.local
+# and bigz.local. Put the shared secret only in ~/.config/megacook/env.
+# On missed heartbeats this node marks the peer down and raises one local alert.
+# Keep on_peer_down and takeover_command empty. A node never kills or restarts the peer.
+[heartbeat]
+enabled = false
+node_id = "sentinel"
+peer_id = "bigz"
+transport = "file"
+shared_dir = "~/.local/state/megacook/heartbeat"
+bind = "127.0.0.1"
+port = 8788
+peer_url = "http://bigz.local:8788"
+interval_seconds = 15
+miss_threshold = 3
+down_threshold = 6
+max_skew_seconds = 60
+secret_env = "MEGACOOK_HEARTBEAT_SECRET"
+on_peer_down = ""
+takeover_command = ""
+# Only primary may run takeover_command. Keep secondary unless this node is the sole primary.
+takeover_priority = "secondary"
+hook_timeout_seconds = 15
+
+[backup]
+dir = "~/.local/state/megacook/backups"
+keep = 14
+
+[health]
+router_timeout_seconds = 2
+autoscaler_stale_seconds = 180
+watchdog_interval_seconds = 10
+
+[alert]
+hook = ""
+timeout_seconds = 15
+
+# Worker-node join (additive scaling). A joining node must present join_token.
+# Leave join_token empty to disable remote node registration (local router only).
+# A node is stale when its last heartbeat is older than stale_after_seconds.
+[nodes]
+join_token = ""
+stale_after_seconds = 90
+
+[opencode_workers]
+# Zen free models (`opencode/*`) run as `opencode run` CLI worker processes —
+# the raw Zen API refuses them with 403 FreeTierError, the CLI is the free route.
+# Only opencode/<id> ids are accepted here; metered opencode-go ids are refused.
+bin = "opencode"
+models = []
+queue_file = ""
+# Per-job checkpoints for mid-task crash resume ("" = <state_dir>/opencode-checkpoints).
+checkpoint_dir = ""
+# Event journal is rotated to <name>.1 when it exceeds this size (0600 files).
+events_max_bytes = 8388608
+# Measured on this rig 30 Dec: 8 concurrent short jobs on 8 different free
+# models, 8/8 OK in 8.2s wall, no 429. The free tier is a per-IP limit shared
+# by every worker on the rig, so the pool cools as one bucket on the first 429.
+max_concurrency = 8
+job_timeout_seconds = 900
+max_attempts = 2
+backoff_base_seconds = 30
+backoff_max_seconds = 600
+poll_seconds = 2
+# Refresh the opencode_workers.json snapshot this often while jobs are in
+# flight; without it the adapter sees a snapshot older than 180 s as 0 workers.
+state_refresh_seconds = 5
+retry_delay_seconds = 1
+# Dead-letter policy: a job whose run fails is re-queued up to max_retries times
+# (waiting retry_backoff_seconds, doubling each retry, capped at
+# backoff_max_seconds), then parked with its failure reason in dead_letter_file
+# (default <state_dir>/opencode_dead_letter.jsonl) and listed on GET /v1/status.
+max_retries = 3
+retry_backoff_seconds = 30
+dead_letter_file = ""

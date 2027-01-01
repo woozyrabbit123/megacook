@@ -1,0 +1,21 @@
+{
+  "id": "a02-expense-splitter",
+  "kind": "app",
+  "title": "Expense splitter",
+  "fixture": null,
+  "prompt": "Build an expense splitter as a single static web page: write `index.html` (inline CSS/JS is fine; no build step, no external network resources, no CDN, no frameworks). It must let the user add people by name (`person-input` + `person-add`; reject blank or duplicate names), add expenses with a description, an amount greater than zero, and a payer chosen from the people (`expense-desc`, `expense-amount`, `expense-payer` select whose options are the people's names, `expense-add`; reject an empty description, a non-positive amount, or an expense when no person exists), split every expense equally among all current people, list expenses (`expense-row`), show net balances in `balances` as one `balance-row` per person with a non-zero balance whose text is `<name> is owed <amount>` or `<name> owes <amount>` with two decimals (zero balances hidden), and export a CSV into the element `csv-output` when `export-csv` is clicked with header `description,amount,payer` followed by one line per expense in insertion order. Persist people and expenses in localStorage so they survive reload. Must render cleanly at 1280x800 and 390px wide with zero console errors.",
+  "grader": { "type": "node-run", "script": "grade/run.mjs" },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "split-wrong",
+        "file": "index.html",
+        "replace": [
+          ["var share = e.amountCents / n;\n      state.people.forEach(function (p) { net[p] -= share; });", "/* mutant: no shares deducted */"]
+        ],
+        "expect_fail": ["a02-expense-splitter-first-expense-splits-equally"]
+      }
+    ]
+  }
+}

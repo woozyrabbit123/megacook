@@ -1,0 +1,27 @@
+[Unit]
+Description=megacook peer heartbeat
+Wants=network-online.target
+After=network-online.target megacook-router.service
+# Stop crash loops: at most 5 starts per 5 minutes (defaults never trip with RestartSec=5).
+StartLimitIntervalSec=300
+StartLimitBurst=5
+OnFailure=megacook-alert@%n.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/megacook/env
+ExecStart=%h/.local/share/megacook/venv/bin/megacook --config /etc/megacook/config.toml heartbeat
+ExecStartPost=%h/.local/share/megacook/venv/bin/megacook --config /etc/megacook/config.toml alert --clear --unit %n
+ExecStopPost=%h/.local/share/megacook/venv/bin/megacook --config /etc/megacook/config.toml record-crash --unit %n
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5
+NotifyAccess=main
+WatchdogSec=60
+MemoryMax=64M
+NoNewPrivileges=true
+UMask=0077
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

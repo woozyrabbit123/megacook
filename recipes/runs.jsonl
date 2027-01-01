@@ -1,0 +1,21 @@
+{"ts": "2026-12-30T01:58:23Z", "name": "open_url_read", "ok": true, "seconds": 6.577, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:58:43Z", "name": "open_url_read", "ok": false, "seconds": 19.829, "version": 1, "error": "rec.CheckFailed: page title never changed after navigation (still ['AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox'])"}
+{"ts": "2026-12-30T01:59:08Z", "name": "open_url_read", "ok": true, "seconds": 4.904, "version": 2, "error": ""}
+{"ts": "2026-12-30T01:59:12Z", "name": "open_url_read", "ok": true, "seconds": 4.911, "version": 2, "error": ""}
+{"ts": "2026-12-30T01:59:17Z", "name": "tab_read", "ok": true, "seconds": 4.26, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:59:21Z", "name": "tab_read", "ok": true, "seconds": 4.26, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:59:30Z", "name": "app_launch", "ok": true, "seconds": 3.569, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:59:33Z", "name": "app_launch", "ok": true, "seconds": 3.568, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:59:35Z", "name": "win_grid", "ok": false, "seconds": 1.359, "version": 1, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 3840x2016 @ 0,128 want 1920x1046"}
+{"ts": "2026-12-30T01:59:36Z", "name": "win_grid", "ok": false, "seconds": 1.358, "version": 1, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 3840x2016 @ 0,128 want 1920x1046"}
+{"ts": "2026-12-30T01:59:40Z", "name": "screen_record", "ok": true, "seconds": 4.261, "version": 1, "error": ""}
+{"ts": "2026-12-30T01:59:44Z", "name": "screen_record", "ok": true, "seconds": 4.192, "version": 1, "error": ""}
+{"ts": "2026-12-30T02:00:03Z", "name": "win_grid", "ok": false, "seconds": 1.814, "version": 2, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 2560x1872 @ 659,191 want 1920x1046"}
+{"ts": "2026-12-30T02:00:04Z", "name": "win_grid", "ok": false, "seconds": 1.814, "version": 2, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 2560x1872 @ 659,191 want 1920x1046"}
+{"ts": "2026-12-30T02:00:11Z", "name": "win_grid", "ok": false, "seconds": 1.814, "version": 2, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 2560x1872 @ 659,191 want 1920x1046"}
+{"ts": "2026-12-30T02:00:36Z", "name": "win_grid", "ok": false, "seconds": 1.014, "version": 3, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 1920x2016 @ 20,144 want 1920x2126"}
+{"ts": "2026-12-30T02:00:37Z", "name": "win_grid", "ok": false, "seconds": 1.01, "version": 3, "error": "rec.CheckFailed: geometry mismatch for AI News & Artificial Intelligence | TechCrunch \u2014 Mozilla Firefox: 1920x2016 @ 20,144 want 1920x2126"}
+{"ts": "2026-12-30T02:01:26Z", "name": "typed_roundtrip", "ok": true, "seconds": 2.215, "version": 1, "error": ""}
+{"ts": "2026-12-30T02:01:29Z", "name": "typed_roundtrip", "ok": true, "seconds": 2.205, "version": 1, "error": ""}
+{"ts": "2026-12-30T02:12:51Z", "name": "win_grid", "ok": true, "seconds": 4.222, "version": 4, "error": ""}
+{"ts": "2026-12-30T02:12:55Z", "name": "win_grid", "ok": true, "seconds": 4.202, "version": 4, "error": ""}

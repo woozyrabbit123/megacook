@@ -1,22 +1,32 @@
 [build-system]
-requires = ["setuptools==80.9.0"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "megacook"
 version = "0.2.0"
 description = "Free-only local LLM router and worker autoscaler"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+# SEE stage (megacook.vibe.see): headless screenshots + flow click-through.
+# After installing: python -m playwright install chromium
+see = ["playwright>=1.60"]
+dev = ["pytest>=8"]
+
 [project.scripts]
 megacook = "megacook.cli:main"
+zc = "megacook.zc:main"
+jarvis-consult = "megacook.consult.cli:main"
 
 [tool.setuptools]
-packages = ["megacook"]
+packages = ["megacook", "megacook.consult", "megacook.selfbuild", "megacook.vibe"]
 
 [tool.setuptools.package-data]
-megacook = ["config.toml"]
+megacook = ["config.toml", "dashboard.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

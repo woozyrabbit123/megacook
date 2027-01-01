@@ -1,0 +1,10 @@
+{
+  "name": "habit-lib",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tiny dependency-free habit-tracking library used as the fixed eval fixture.",
+  "scripts": {
+    "test": "node --test --test-reporter=tap tests/habits.test.mjs"
+  }
+}

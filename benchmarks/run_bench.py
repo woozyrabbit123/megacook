@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Fixed megacook benchmark runner.
+
+Runs the fixed suite in ``benchmarks/tasks.json`` (3 demo apps from eval/ plus
+5 standard string/JSON/CSV/file/log tasks) in a fresh workdir per task, grades
+each with declared pass/fail checks, and records wall-clock time per task, pass
+rate, and token usage split free vs paid.
+
+Default run: the built-in deterministic offline engine. No network, no provider
+sign-in, no model calls, 0 tokens. Pluggable model runner: ``--runner mod:fn``
+(or ``path/to/file.py:fn``) receives the task dict and a workdir, writes the
+candidate artifacts, and returns a usage record:
+
+    {"usage": {"free_tokens": 1200, "paid_tokens": 0, "model": "...", "provider": "..."}}
+
+``--usage usage.json`` injects recorded usage records by task id (mapping
+task_id -> {"free_tokens": n, "paid_tokens": m, ...}); it overrides runner
+usage and rejects negative numbers or unknown task ids.
+
+``--keep`` leaves the per-task workdirs (one ``megacook-bench-*`` root under the
+system temp dir) on disk and prints each path to stderr; by default the whole
+tree is removed on exit. Per-task ``wall_ms`` covers both the runner and the
+grading checks. Non-offline runners do not receive the demo golden
+``reference`` path.
+
+Exit codes: 0 pass rate >= --min-pass-rate (default 1.0), 1 below threshold,
+2 harness/config/usage error. Usage: ``python3 benchmarks/run_bench.py --help``.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import importlib.util
+import json
+import platform
+import re
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
+
+try:
+    from . import offline_engine
+except ImportError:  # pragma: no cover - direct script execution
+    if str(BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BENCH_DIR))
+    import offline_engine
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+DEFAULT_TASKS = BENCH_DIR / "tasks.json"
+CHECK_TYPES = (
+    "html_page",
+    "testids_present",
+    "no_external_resources",
+    "json_equals",
+    "text_equals",
+    "file_equals",
+    "file_exists",
+)
+EXTERNAL_ATTR_RE = re.compile(r"\b(?:src|href)\s*=\s*[\"'](https?://|//)[^\"']*[\"']", re.I)
+EXTERNAL_URL_RE = re.compile(r"url\(\s*[\"']?https?://[^)]*\)", re.I)
+
+
+class BenchmarkError(ValueError):
+    """Invalid suite, runner or usage record — fail loud, never guess."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------- suite
+def load_suite(tasks_path: str | Path = DEFAULT_TASKS, repo_root: Path = REPO_ROOT):
+    path = Path(tasks_path)
+    if not path.is_file():
+        raise BenchmarkError(f"tasks file not found: {path}")
+    raw = path.read_bytes()
+    try:
+        suite = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise BenchmarkError(f"invalid tasks JSON {path}: {exc}") from exc
+    if not isinstance(suite, dict) or not isinstance(suite.get("tasks"), list) or not suite["tasks"]:
+        raise BenchmarkError(f"{path}: expected an object with a non-empty 'tasks' list")
+    tasks = resolve_tasks(suite, path, repo_root)
+    validate_tasks(tasks)
+    suite_sha = hashlib.sha256(raw).hexdigest()
+    return suite, tasks, suite_sha
+
+
+def resolve_tasks(suite: dict, tasks_path: Path, repo_root: Path):
+    root = Path(repo_root).resolve()
+    resolved = []
+    for entry in suite["tasks"]:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            raise BenchmarkError(f"{tasks_path}: every task needs an 'id'")
+        task = dict(entry)
+        kind = task.get("kind")
+        if kind == "demo":
+            spec_ref = task.get("spec_ref")
+            if not spec_ref:
+                raise BenchmarkError(f"task {task['id']}: demo task needs 'spec_ref'")
+            spec_dir = (root / spec_ref).resolve()
+            spec_file = spec_dir / "task.json"
+            if not spec_file.is_file():
+                raise BenchmarkError(f"task {task['id']}: missing spec {spec_file}")
+            spec = json.loads(spec_file.read_text(encoding="utf-8"))
+            task.setdefault("prompt", spec.get("prompt", ""))
+            task["title"] = task.get("title") or spec.get("title") or task["id"]
+            golden = spec.get("golden", "golden")
+            reference = spec_dir / golden / "index.html"
+            if not reference.is_file():
+                raise BenchmarkError(f"task {task['id']}: reference artifact missing: {reference}")
+            task["reference"] = str(reference)
+        elif kind == "standard":
+            if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+                raise BenchmarkError(f"task {task['id']}: standard task needs a 'prompt'")
+            if "input" not in task:
+                raise BenchmarkError(f"task {task['id']}: standard task needs 'input'")
+        resolved.append(task)
+    return resolved
+
+
+def validate_tasks(tasks: list[dict]) -> None:
+    seen_ids = set()
+    for task in tasks:
+        tid = task["id"]
+        if tid in seen_ids:
+            raise BenchmarkError(f"duplicate task id: {tid}")
+        seen_ids.add(tid)
+        if task.get("kind") not in ("demo", "standard"):
+            raise BenchmarkError(f"task {tid}: kind must be 'demo' or 'standard'")
+        checks = task.get("checks")
+        if not isinstance(checks, list) or not checks:
+            raise BenchmarkError(f"task {tid}: needs at least one check")
+        seen_names = set()
+        for index, check in enumerate(checks):
+            if not isinstance(check, dict) or check.get("type") not in CHECK_TYPES:
+                raise BenchmarkError(f"task {tid}: check {index} has unknown type {check!r}")
+            name = check.get("name") or check["type"]
+            if name in seen_names:
+                name = f"{name}-{index}"
+            seen_names.add(name)
+            check["_name"] = name
+
+
+# --------------------------------------------------------------------------- checks
+def _html_page(work: Path, spec: dict):
+    rel = spec.get("path", "index.html")
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    text = path.read_text(encoding="utf-8", errors="replace")
+    ok = (
+        len(text.strip()) >= 100
+        and re.search(r"<html[\s>]", text, re.I) is not None
+        and re.search(r"<body[\s>]", text, re.I) is not None
+    )
+    return ok, f"{len(text)} bytes" if ok else "page too small or missing <html>/<body>"
+
+
+def _testids_present(work: Path, spec: dict):
+    rel = spec.get("path", "index.html")
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    text = path.read_text(encoding="utf-8", errors="replace")
+    ids = spec.get("ids") or []
+    missing = [
+        tid
+        for tid in ids
+        if re.search(
+            r"data-testid[\"']?\s*(?:=|,)\s*[\"']" + re.escape(tid) + r"[\"']", text
+        )
+        is None
+    ]
+    if missing:
+        return False, "missing hooks: " + ", ".join(missing)
+    return True, f"all {len(ids)} hooks present"
+
+
+def _no_external_resources(work: Path, spec: dict):
+    found = []
+    for path in sorted(work.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".html", ".htm", ".css"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(work)
+        for regex in (EXTERNAL_ATTR_RE, EXTERNAL_URL_RE):
+            for match in regex.finditer(text):
+                found.append(f"{rel}: {match.group(0)[:80]}")
+    if found:
+        return False, "; ".join(found)[:300]
+    return True, "no external resources"
+
+
+def _json_equals(work: Path, spec: dict):
+    rel = spec.get("path")
+    if not rel:
+        return False, "json_equals check missing 'path'"
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    try:
+        actual = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"{rel} is not valid JSON: {exc}"
+    if actual == spec.get("expected"):
+        return True, "matches expected JSON"
+    return False, f"got {json.dumps(actual, ensure_ascii=False)[:240]}"
+
+
+def _text_equals(work: Path, spec: dict):
+    rel = spec.get("path")
+    if not rel:
+        return False, "text_equals check missing 'path'"
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    actual = path.read_text(encoding="utf-8", errors="replace").strip()
+    expected = str(spec.get("expected", "")).strip()
+    if actual == expected:
+        return True, "matches expected text"
+    return False, f"got {actual[:240]!r}"
+
+
+def _file_equals(work: Path, spec: dict):
+    rel = spec.get("path")
+    if not rel:
+        return False, "file_equals check missing 'path'"
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    actual = path.read_text(encoding="utf-8", errors="replace")
+    expected = str(spec.get("content", ""))
+    if actual == expected:
+        return True, "matches expected content"
+    return False, f"got {actual[:200]!r}"
+
+
+def _file_exists(work: Path, spec: dict):
+    rel = spec.get("path")
+    if not rel:
+        return False, "file_exists check missing 'path'"
+    path = work / rel
+    if not path.is_file():
+        return False, f"{rel} is missing"
+    size = path.stat().st_size
+    if size == 0 and spec.get("nonempty", True):
+        return False, f"{rel} is empty"
+    return True, f"{size} bytes"
+
+
+CHECK_FUNCS = {
+    "html_page": _html_page,
+    "testids_present": _testids_present,
+    "no_external_resources": _no_external_resources,
+    "json_equals": _json_equals,
+    "text_equals": _text_equals,
+    "file_equals": _file_equals,
+    "file_exists": _file_exists,
+}
+
+
+def run_checks(task: dict, workdir: Path) -> list[dict]:
+    results = []
+    for check in task.get("checks") or []:
+        ctype = check["type"]
+        cid = f"{task['id']}-{check.get('_name') or ctype}"
+        try:
+            ok, detail = CHECK_FUNCS[ctype](workdir, check)
+        except Exception as exc:  # a broken check is a failed check, loudly
+            ok, detail = False, f"check error: {type(exc).__name__}: {exc}"
+        results.append({"id": cid, "ok": bool(ok), "detail": str(detail)[:300]})
+    return results
+
+
+# --------------------------------------------------------------------------- runner
+def load_runner(spec):
+    if callable(spec):
+        label = f"callable:{getattr(spec, '__name__', 'runner')}"
+        return spec, label
+    if spec == "offline":
+        return offline_engine.solve, "offline"
+    if not isinstance(spec, str) or ":" not in spec:
+        raise BenchmarkError(
+            f"runner must be 'offline' or module:function (or file.py:function), got {spec!r}"
+        )
+    target, func_name = spec.rsplit(":", 1)
+    if target.endswith(".py"):
+        path = Path(target).expanduser().resolve()
+        if not path.is_file():
+            raise BenchmarkError(f"runner file not found: {path}")
+        mod_name = "bench_runner_" + hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:10]
+        mspec = importlib.util.spec_from_file_location(mod_name, path)
+        if mspec is None or mspec.loader is None:
+            raise BenchmarkError(f"cannot load runner file: {path}")
+        mod = importlib.util.module_from_spec(mspec)
+        sys.modules[mod_name] = mod
+        mspec.loader.exec_module(mod)
+    else:
+        mod = importlib.import_module(target)
+    fn = getattr(mod, func_name, None)
+    if not callable(fn):
+        raise BenchmarkError(f"runner {spec!r}: {func_name} is not callable")
+    return fn, spec
+
+
+# --------------------------------------------------------------------------- usage
+def normalize_usage(record, where: str) -> dict:
+    if not isinstance(record, dict):
+        raise BenchmarkError(f"{where}: usage record must be an object")
+    inner = record.get("usage") if isinstance(record.get("usage"), dict) else record
+    meta = {k: v for k, v in record.items() if k != "usage"}
+    meta.update(inner)
+    free = meta.get("free_tokens")
+    paid = meta.get("paid_tokens")
+    for key, value in (("free_tokens", free), ("paid_tokens", paid)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise BenchmarkError(
+                f"{where}: {key} must be a non-negative integer, got {value!r}"
+            )
+    total = free + paid
+    if "total_tokens" in meta:
+        declared = meta["total_tokens"]
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared != total:
+            raise BenchmarkError(
+                f"{where}: total_tokens {declared!r} != free_tokens + paid_tokens ({total})"
+            )
+    out = {"free_tokens": free, "paid_tokens": paid, "total_tokens": total}
+    for key in ("model", "provider", "source", "note"):
+        if isinstance(meta.get(key), str) and meta[key]:
+            out[key] = meta[key]
+    return out
+
+
+def load_usage_file(path: str | Path, task_ids: set[str]) -> dict[str, dict]:
+    p = Path(path)
+    if not p.is_file():
+        raise BenchmarkError(f"usage file not found: {p}")
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BenchmarkError(f"invalid usage JSON {p}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise BenchmarkError(f"{p}: usage file must map task_id -> usage record")
+    out = {}
+    for task_id, record in raw.items():
+        if task_id not in task_ids:
+            raise BenchmarkError(f"{p}: unknown task id {task_id!r}")
+        out[task_id] = normalize_usage(record, f"{p}: task {task_id}")
+        out[task_id].setdefault("source", "usage-file")
+    return out
+
+
+# --------------------------------------------------------------------------- run
+def run_benchmark(
+    tasks_path: str | Path = DEFAULT_TASKS,
+    runner="offline",
+    usage_path: str | Path | None = None,
+    min_pass_rate: float = 1.0,
+    repo_root: Path = REPO_ROOT,
+    keep: bool = False,
+) -> dict:
+    suite, tasks, suite_sha = load_suite(tasks_path, repo_root)
+    runner_fn, runner_label = load_runner(runner)
+    task_ids = {t["id"] for t in tasks}
+    usage_records = load_usage_file(usage_path, task_ids) if usage_path else {}
+
+    started_at = utc_now()
+    results = []
+    loop_start = time.perf_counter()
+    tmp = tempfile.mkdtemp(prefix="megacook-bench-")
+    try:
+        for task in tasks:
+            workdir = Path(tmp) / task["id"]
+            workdir.mkdir(parents=True, exist_ok=True)
+            error = None
+            runner_usage = None
+            task_start = time.perf_counter()
+            try:
+                public_task = {k: v for k, v in task.items() if k not in ("checks", "reference")}
+                if runner_label == "offline" and "reference" in task:
+                    public_task["reference"] = task["reference"]
+                returned = runner_fn(public_task, str(workdir))
+                if returned is not None:
+                    if not isinstance(returned, dict):
+                        raise BenchmarkError("runner must return a dict or None")
+                    if any(k in returned for k in ("usage", "free_tokens", "paid_tokens")):
+                        runner_usage = normalize_usage(returned, f"runner task {task['id']}")
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            checks = run_checks(task, workdir) if error is None else []
+            wall_ms = (time.perf_counter() - task_start) * 1000.0
+            passed = error is None and bool(checks) and all(c["ok"] for c in checks)
+
+            usage = {
+                "free_tokens": 0,
+                "paid_tokens": 0,
+                "total_tokens": 0,
+                "source": "dry-run" if runner_label == "offline" else "none",
+            }
+            if runner_usage is not None:
+                usage.update(runner_usage)
+                usage["source"] = runner_usage.get(
+                    "source", "dry-run" if runner_label == "offline" else "runner"
+                )
+            if task["id"] in usage_records:
+                injected = usage_records[task["id"]]
+                usage.update(injected)
+                usage["source"] = injected.get("source", "usage-file")
+
+            record = {
+                "id": task["id"],
+                "kind": task["kind"],
+                "title": task.get("title", task["id"]),
+                "passed": passed,
+                "wall_ms": round(wall_ms, 3),
+                "checks": checks,
+                "usage": usage,
+            }
+            if error is not None:
+                record["error"] = error
+            results.append(record)
+            if keep:
+                print(f"kept workdir: {workdir}", file=sys.stderr)
+    finally:
+        if not keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+    total_wall_ms = (time.perf_counter() - loop_start) * 1000.0
+
+    passed_count = sum(1 for r in results if r["passed"])
+    total_count = len(results)
+    pass_rate = passed_count / total_count if total_count else 0.0
+    free_tokens = sum(r["usage"]["free_tokens"] for r in results)
+    paid_tokens = sum(r["usage"]["paid_tokens"] for r in results)
+    ok = (pass_rate + 1e-12) >= float(min_pass_rate)
+    summary = {
+        "tasks": total_count,
+        "passed": passed_count,
+        "failed": total_count - passed_count,
+        "pass_rate": round(pass_rate, 6),
+        "min_pass_rate": float(min_pass_rate),
+        "ok": ok,
+        "wall_ms": round(total_wall_ms, 3),
+        "free_tokens": free_tokens,
+        "paid_tokens": paid_tokens,
+        "total_tokens": free_tokens + paid_tokens,
+    }
+    return {
+        "benchmark": "megacook-fixed",
+        "suite": suite.get("name", "megacook-fixed"),
+        "suite_version": suite.get("version", "0"),
+        "suite_sha256": suite_sha,
+        "started_at": started_at,
+        "finished_at": utc_now(),
+        "host": platform.node(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "runner": runner_label,
+        "tasks": results,
+        "summary": summary,
+    }
+
+
+# --------------------------------------------------------------------------- cli
+def format_table(result: dict) -> str:
+    lines = [
+        f"{'task':<26} {'kind':<9} {'status':<6} {'ms':>9} {'checks':>8} {'free':>7} {'paid':>7}",
+        "-" * 78,
+    ]
+    for row in result["tasks"]:
+        checks = row["checks"]
+        passed_checks = sum(1 for c in checks if c["ok"])
+        usage = row["usage"]
+        lines.append(
+            f"{row['id']:<26} {row['kind']:<9} {'PASS' if row['passed'] else 'FAIL':<6} "
+            f"{row['wall_ms']:>9.3f} {passed_checks}/{len(checks):<6} "
+            f"{usage['free_tokens']:>7} {usage['paid_tokens']:>7}"
+        )
+    s = result["summary"]
+    lines.append("")
+    lines.append(
+        f"SUMMARY {s['passed']}/{s['tasks']} passed ({s['pass_rate'] * 100:.1f}%) "
+        f"in {s['wall_ms']:.3f} ms | tokens free={s['free_tokens']} paid={s['paid_tokens']} "
+        f"total={s['total_tokens']} | runner={result['runner']} | ok={s['ok']}"
+    )
+    failed = [row for row in result["tasks"] if not row["passed"]]
+    for row in failed:
+        if row.get("error"):
+            lines.append(f"FAIL {row['id']}: {row['error']}")
+        for check in row["checks"]:
+            if not check["ok"]:
+                lines.append(f"FAIL {check['id']}: {check['detail']}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Run the fixed megacook benchmark.")
+    parser.add_argument("--tasks", default=str(DEFAULT_TASKS), help="path to tasks.json")
+    parser.add_argument(
+        "--runner",
+        default="offline",
+        help="'offline' (default dry run) or module:function / file.py:function",
+    )
+    parser.add_argument("--usage", default=None, help="JSON file mapping task_id -> usage record")
+    parser.add_argument("--out", default=None, help="write full JSON result to this path")
+    parser.add_argument("--min-pass-rate", type=float, default=1.0, help="threshold (default 1.0)")
+    parser.add_argument("--json", action="store_true", help="print full JSON result to stdout")
+    parser.add_argument("--keep", action="store_true", help="keep task workdirs")
+    args = parser.parse_args(argv)
+
+    try:
+        result = run_benchmark(
+            tasks_path=args.tasks,
+            runner=args.runner,
+            usage_path=args.usage,
+            min_pass_rate=args.min_pass_rate,
+            keep=args.keep,
+        )
+    except Exception as exc:
+        print(f"run_bench: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_table(result))
+    return 0 if result["summary"]["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

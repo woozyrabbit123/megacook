@@ -1,0 +1,10 @@
+[Unit]
+Description=periodic megacook quota and config backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

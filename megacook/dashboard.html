@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>megacook · status deck</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #070b11;
+    --panel: #0d141d;
+    --panel-2: #111a25;
+    --line: #1e2b3a;
+    --text: #dbe7f3;
+    --muted: #7d93a8;
+    --green: #38d98b;
+    --amber: #f3b33d;
+    --red: #ff5d5d;
+    --blue: #58a6ff;
+    --violet: #b388ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; }
+  body { padding: 18px 22px 40px; min-width: 1100px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 16px; }
+  .brand { font-size: 26px; font-weight: 700; letter-spacing: 0.08em; }
+  .brand .dim { color: var(--muted); font-weight: 400; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+    padding: 5px 12px; font-size: 14px; white-space: nowrap; }
+  .chip.muted { color: var(--muted); }
+  .chip.ok { border-color: var(--green); color: var(--green); }
+  .chip.warn { border-color: var(--amber); color: var(--amber); }
+  .chip.bad { border-color: var(--red); color: var(--red); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--muted); margin-right: 8px; vertical-align: middle; }
+  .dot.ok { background: var(--green); }
+  .dot.warn { background: var(--amber); }
+  .dot.bad { background: var(--red); }
+
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; min-height: 108px; }
+  .kpi .label { color: var(--muted); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; }
+  .kpi .value { font-size: 30px; font-weight: 700; margin: 6px 0 4px; line-height: 1.05; }
+  .kpi .value small { font-size: 16px; color: var(--muted); font-weight: 400; }
+  .kpi .sub { color: var(--muted); font-size: 12px; line-height: 1.35; }
+  .kpi.ok .value { color: var(--green); }
+  .kpi.warn .value { color: var(--amber); }
+  .kpi.bad .value { color: var(--red); }
+
+  .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
+  .grid > .panel { min-width: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px 14px; overflow: hidden; }
+  .panel h2 { font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted);
+    margin: 0 0 10px; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
+  .panel h2 .age { letter-spacing: 0; text-transform: none; font-weight: 400; color: var(--muted); }
+  .span-4 { grid-column: span 4; } .span-5 { grid-column: span 5; }
+  .span-6 { grid-column: span 6; } .span-7 { grid-column: span 7; }
+  .span-8 { grid-column: span 8; } .span-12 { grid-column: span 12; }
+
+  .bar { height: 26px; border-radius: 6px; overflow: hidden; display: flex; background: var(--panel-2);
+    border: 1px solid var(--line); }
+  .bar .free { background: linear-gradient(90deg, #1f8f5d, var(--green)); }
+  .bar .paid { background: linear-gradient(90deg, var(--amber), var(--red)); }
+  .bar .empty { background: repeating-linear-gradient(45deg, #16212e, #16212e 8px, #1b2938 8px, #1b2938 16px); }
+  .legend { display: flex; gap: 18px; margin-top: 10px; flex-wrap: wrap; font-size: 14px; }
+  .legend .sw { width: 12px; height: 12px; display: inline-block; border-radius: 3px; margin-right: 6px; }
+  .legend .green { background: var(--green); } .legend .red { background: var(--red); }
+  .legend .muted { color: var(--muted); }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.45; }
+  .note.warn { color: var(--amber); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+  td.num, th.num { text-align: right; }
+  tr:last-child td { border-bottom: none; }
+  .scroll { max-height: 330px; overflow-y: auto; }
+  .ellipsis { max-width: 250px; overflow: hidden; text-overflow: ellipsis; }
+  #rl-note table .ellipsis { max-width: 150px; }
+  .ok-text { color: var(--green); } .warn-text { color: var(--amber); } .bad-text { color: var(--red); }
+  .muted { color: var(--muted); }
+  .defs { display: grid; grid-template-columns: 1fr auto; gap: 5px 14px; font-size: 14px; }
+  .defs .k { color: var(--muted); }
+  .defs .v { text-align: right; font-weight: 600; }
+  .errlist { list-style: none; margin: 0; padding: 0 6px 0 0; font-size: 13px;
+    max-height: 330px; overflow-y: auto; }
+  .errlist li { display: grid; grid-template-columns: 88px 1fr; gap: 8px; padding: 5px 0;
+    border-bottom: 1px solid var(--line); }
+  .errlist li:last-child { border-bottom: none; }
+  .errlist .when { color: var(--muted); }
+  .errlist .what { color: var(--text); overflow-wrap: anywhere; white-space: normal; }
+  .errlist .model { color: var(--blue); }
+  .errlist .msg { color: var(--red); }
+  .empty-row { color: var(--muted); font-style: italic; padding: 6px 0; font-size: 13px; }
+  #offline-banner { display: none; background: #3a1414; border: 1px solid var(--red); color: #ffd7d7;
+    border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 14px; }
+  body.offline .panel, body.offline .kpi { opacity: 0.72; }
+  body.offline #offline-banner { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">MEGACOOK <span class="dim">// STATUS DECK</span></div>
+  <div class="chips">
+    <span class="chip" id="mode-chip">FREE ONLY</span>
+    <span class="chip" id="feed-chip"><span class="dot" id="feed-dot"></span><span id="feed-text">CONNECTING</span></span>
+    <span class="chip muted" id="age-chip">data age —</span>
+  </div>
+</header>
+
+<div id="offline-banner">FEED OFFLINE — showing the last good snapshot; the status endpoint did not answer.</div>
+
+<main>
+  <section class="kpis" aria-label="key numbers">
+    <div class="kpi" id="kpi-workers"><div class="label">Workers</div><div class="value" id="k-workers">–</div><div class="sub" id="k-workers-sub">–</div></div>
+    <div class="kpi" id="kpi-queue"><div class="label">Queue depth</div><div class="value" id="k-queue">–</div><div class="sub">ready + running tasks</div></div>
+    <div class="kpi" id="kpi-tokens"><div class="label">Tokens</div><div class="value" id="k-tokens">–</div><div class="sub" id="k-tokens-sub">–</div></div>
+    <div class="kpi" id="kpi-free"><div class="label">Free share</div><div class="value" id="k-free">–</div><div class="sub" id="k-free-sub">–</div></div>
+    <div class="kpi" id="kpi-paid"><div class="label">Paid</div><div class="value" id="k-paid">–</div><div class="sub" id="k-paid-sub">–</div></div>
+    <div class="kpi" id="kpi-fail"><div class="label">Failures</div><div class="value" id="k-fail">–</div><div class="sub" id="k-fail-sub">–</div></div>
+  </section>
+
+  <section class="grid">
+    <article class="panel span-6">
+      <h2>Free vs paid <span class="age" id="age-split"></span></h2>
+      <div class="bar" id="split-bar"><div class="empty" style="flex:1"></div></div>
+      <div class="legend" id="split-legend"></div>
+      <div class="note" id="split-note"></div>
+    </article>
+
+    <article class="panel span-6">
+      <h2>Workers &amp; queue <span class="age" id="age-workers"></span></h2>
+      <div class="defs" id="workers-defs"></div>
+      <div class="note" id="workers-note"></div>
+    </article>
+
+    <article class="panel span-4">
+      <h2>Tokens <span class="age" id="age-tokens"></span></h2>
+      <div class="defs" id="tokens-defs"></div>
+      <div class="note" id="tokens-note"></div>
+    </article>
+
+    <article class="panel span-4">
+      <h2>Failures <span class="age" id="age-errors"></span></h2>
+      <ul class="errlist" id="errors-list"></ul>
+      <div class="note" id="errors-note"></div>
+    </article>
+
+    <article class="panel span-4">
+      <h2>Rate limits <span class="age" id="age-rl"></span></h2>
+      <div class="defs" id="rl-defs"></div>
+      <div class="note" id="rl-note"></div>
+    </article>
+
+    <article class="panel span-7">
+      <h2>Providers <span class="age" id="age-providers"></span></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Provider</th><th>State</th><th class="num">Models</th><th class="num">Daily used / limit</th><th class="num">Remaining</th><th class="num">429s today</th></tr></thead>
+        <tbody id="providers-body"></tbody>
+      </table></div>
+    </article>
+
+    <article class="panel span-5">
+      <h2>Models <span class="age" id="age-models"></span></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Model</th><th class="num">Req</th><th class="num">OK %</th><th class="num">p50 s</th><th>State</th></tr></thead>
+        <tbody id="models-body"></tbody>
+      </table></div>
+      <div class="note">req = recorded attempts (events) · OK % and p50 are all-time for that model</div>
+    </article>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var STATUS_URL = "/v1/status";
+  var POLL_MS = 5000;
+  var STALE_S = 15;
+  var OFFLINE_S = 20;
+
+  var lastGood = null;   // last status payload drawn
+  var lastGoodAt = null; // Date.now() when it arrived
+  var offline = false;
+
+  function $(id) { return document.getElementById(id); }
+  function setText(id, text) { var n = $(id); if (n) n.textContent = text; }
+  function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString("en-US") : "–"; }
+  function fmtCompact(v) {
+    if (!isNum(v)) return "–";
+    var a = Math.abs(v);
+    if (a >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+    return fmtInt(v);
+  }
+  function fmtUsd(v) {
+    if (!isNum(v)) return "–";
+    if (v > 0 && v < 0.01) return "$" + v.toFixed(5);
+    return "$" + v.toFixed(2);
+  }
+  function fmtAgo(seconds) {
+    if (!isNum(seconds)) return "unknown age";
+    var s = Math.max(0, Math.round(seconds));
+    if (s < 60) return s + "s ago";
+    if (s < 3600) return Math.round(s / 60) + "m ago";
+    if (s < 86400) return Math.round(s / 3600) + "h ago";
+    return Math.round(s / 86400) + "d ago";
+  }
+  function fmtClock(epoch) {
+    if (!isNum(epoch)) return "–";
+    var d = new Date(epoch * 1000);
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function dataAge(d) {
+    if (!d || !isNum(d.time)) return null;
+    return Date.now() / 1000 - d.time;
+  }
+  function setChip(chipId, dotId, textId, state, text) {
+    var chip = $(chipId), dot = $(dotId);
+    if (chip) { chip.classList.remove("ok", "warn", "bad"); if (state) chip.classList.add(state); }
+    if (dot) { dot.classList.remove("ok", "warn", "bad"); if (state) dot.classList.add(state); }
+    if (textId && $(textId)) $(textId).textContent = text;
+  }
+  function render(d) {
+    var t = d.tokens || {};
+    var w = d.workers || {};
+    var paidBlock = d.paid || null;
+    // paid spend is always reported (explicit 0 in £0 mode); only a named
+    // paid model means a paid lane exists.
+    var paidModel = paidBlock && paidBlock.model ? paidBlock : null;
+    var tokens = t.total || 0;
+    var paidTokens = (t.paid && t.paid.tokens) || 0;
+    var freeTokens = (t.free && t.free.tokens) || 0;
+    var freePct = tokens > 0 ? (freeTokens / tokens) * 100 : 100;
+    var paidPct = tokens > 0 ? (paidTokens / tokens) * 100 : 0;
+    var errs = d.last_errors || [];
+    var rl = d.rate_limits || {};
+
+    // Header chips
+    var modeChip = $("mode-chip");
+    if (modeChip) {
+      modeChip.textContent = d.free_only
+        ? (paidModel ? "FREE + PAID BRAIN" : "FREE ONLY")
+        : "MODE UNKNOWN";
+      modeChip.classList.remove("ok", "warn");
+      modeChip.classList.add(d.free_only ? "ok" : "warn");
+    }
+
+    // KPI: workers
+    var current = w.current, target = w.target;
+    var workerKnown = isNum(current);
+    setText("k-workers", workerKnown ? (fmtInt(current) + " / " + fmtInt(target)) : "–");
+    var wSub = [];
+    if (w.dry_run === true) wSub.push("DRY RUN — not applying");
+    if (w.status) wSub.push("autoscaler " + w.status);
+    if (isNum(w.last_tick)) wSub.push("tick " + fmtAgo(Date.now() / 1000 - w.last_tick));
+    setText("k-workers-sub", wSub.length ? wSub.join(" · ") : "no autoscaler tick yet");
+    var wk = $("kpi-workers");
+    wk.classList.remove("ok", "warn", "bad");
+    if (workerKnown) wk.classList.add((w.dry_run === true || w.status === "autoscaler_not_ticked") ? "warn" : "ok");
+    if (w.status === "unreadable") wk.classList.add("bad");
+
+    // KPI: queue
+    var qd = d.queue_depth;
+    setText("k-queue", isNum(qd) ? fmtInt(qd) : "–");
+    var qk = $("kpi-queue"); qk.classList.remove("ok", "warn", "bad");
+    if (isNum(qd)) qk.classList.add(qd > 0 ? "warn" : "ok");
+
+    // KPI: tokens
+    setText("k-tokens", fmtCompact(tokens));
+    setText("k-tokens-sub", fmtCompact(t.prompt) + " prompt · " + fmtCompact(t.completion) + " out · " +
+            fmtCompact(t.reasoning) + " reasoning · " + fmtCompact(t.cached) + " cached");
+
+    // KPI: free share
+    setText("k-free", tokens > 0 ? freePct.toFixed(1) + "%" : "–");
+    setText("k-free-sub", tokens > 0 ? fmtInt(freeTokens) + " tokens on free routes" : "no token usage recorded yet");
+    var fk = $("kpi-free"); fk.classList.remove("ok", "warn", "bad");
+    if (tokens > 0) fk.classList.add(paidTokens > 0 ? "warn" : "ok");
+
+    // KPI: paid
+    var spentLifetime = paidBlock && isNum(paidBlock.spent_lifetime_usd) ? paidBlock.spent_lifetime_usd : 0;
+    if (paidModel) {
+      setText("k-paid", fmtInt(paidTokens));
+      setText("k-paid-sub", "paid tokens · " + fmtUsd(spentLifetime) + " lifetime · " +
+              fmtUsd(paidBlock.spent_today_usd) + " today");
+      $("kpi-paid").classList.remove("ok", "warn", "bad");
+      $("kpi-paid").classList.add(paidTokens > 0 || spentLifetime > 0 ? "warn" : "ok");
+    } else {
+      setText("k-paid", "0");
+      setText("k-paid-sub", "no paid model configured — free-only router · " +
+              fmtUsd(spentLifetime) + " lifetime paid spend");
+      $("kpi-paid").classList.remove("ok", "warn", "bad");
+      $("kpi-paid").classList.add(t.paid && t.paid.tokens > 0 ? "bad" : "ok");
+    }
+
+    // KPI: failures
+    setText("k-fail", fmtInt(t.failed));
+    setText("k-fail-sub", fmtInt(t.requests) + " usage requests · " + fmtInt(t.successful) + " OK · " +
+            fmtInt(rl.today || 0) + " rate-limit events today");
+    var fk2 = $("kpi-fail"); fk2.classList.remove("ok", "warn", "bad");
+    if (isNum(t.failed)) fk2.classList.add(t.failed > 0 ? "warn" : "ok");
+
+    // Split panel
+    var bar = $("split-bar"); clear(bar);
+    if (tokens > 0) {
+      var fSeg = el("div", "free"); fSeg.style.width = Math.min(100, Math.max(freePct, 100 - paidPct)) + "%";
+      fSeg.title = "free";
+      bar.appendChild(fSeg);
+      if (paidPct > 0) {
+        var pSeg = el("div", "paid"); pSeg.style.width = paidPct + "%"; pSeg.title = "paid";
+        bar.appendChild(pSeg);
+      }
+    } else {
+      bar.appendChild(el("div", "empty", ""));
+    }
+    var leg = $("split-legend"); clear(leg);
+    if (tokens > 0) {
+      var l1 = el("div"); l1.appendChild(el("span", "sw green")); l1.appendChild(document.createTextNode(
+        "free " + fmtInt(freeTokens) + " tokens · " + fmtInt(t.free && t.free.requests) + " req · " + fmtInt(t.free && t.free.successful) + " OK"));
+      leg.appendChild(l1);
+      if (paidPct > 0) {
+        var l2 = el("div"); l2.appendChild(el("span", "sw red")); l2.appendChild(document.createTextNode(
+          "paid " + fmtInt(paidTokens) + " tokens · " + fmtInt(t.paid && t.paid.requests) + " req · " + fmtInt(t.paid && t.paid.successful) + " OK"));
+        leg.appendChild(l2);
+      }
+    } else {
+      leg.appendChild(el("div", "muted", "no usage recorded yet"));
+    }
+    var splitNote = $("split-note");
+    if (paidModel) {
+      splitNote.textContent = "paid model: " + (paidBlock.model || "?") + " · caps " +
+        fmtUsd(paidBlock.daily_usd) + "/day, " + fmtUsd(paidBlock.lifetime_usd) + " lifetime · spent today " +
+        fmtUsd(paidBlock.spent_today_usd);
+    } else if (t.paid && t.paid.models && t.paid.models.length) {
+      splitNote.textContent = "paid usage recorded for " + t.paid.models.join(", ") +
+        " but no paid model is configured now (paid spend reported as 0)";
+      splitNote.className = "note warn";
+    } else {
+      splitNote.textContent = "free-only router — every recorded token came from the free routes; no paid model is configured.";
+      splitNote.className = "note";
+    }
+
+    // Workers defs
+    var wd = $("workers-defs"); clear(wd);
+    function defRow(root, k, v, cls) {
+      root.appendChild(el("div", "k", k));
+      root.appendChild(el("div", "v" + (cls ? " " + cls : ""), v));
+    }
+    defRow(wd, "current workers", isNum(current) ? fmtInt(current) : "unknown");
+    defRow(wd, "target workers", isNum(target) ? fmtInt(target) : "unknown");
+    defRow(wd, "queue depth", isNum(qd) ? fmtInt(qd) : "unknown");
+    defRow(wd, "dry run", w.dry_run === true ? "yes — set_workers not applied" : (w.dry_run === false ? "no — applying" : "unknown"),
+           w.dry_run === true ? "warn-text" : "");
+    defRow(wd, "autoscaler status", w.status || "unknown", w.status === "ok" ? "" : "warn-text");
+    defRow(wd, "last tick", isNum(w.last_tick) ? fmtClock(w.last_tick) + " (" + fmtAgo(Date.now() / 1000 - w.last_tick) + ")" : "never");
+    var wnote = $("workers-note");
+    if (w.status === "autoscaler_not_ticked") wnote.textContent = "autoscaler has not ticked yet — worker numbers are unknown, not zero.";
+    else if (w.status === "unreadable") wnote.textContent = "autoscaler state could not be parsed.";
+    else wnote.textContent = "workers + queue come from the autoscaler state row (last tick above).";
+
+    // Tokens defs
+    var td = $("tokens-defs"); clear(td);
+    defRow(td, "total tokens", fmtInt(t.total));
+    defRow(td, "prompt", fmtInt(t.prompt));
+    defRow(td, "completion", fmtInt(t.completion));
+    defRow(td, "reasoning", fmtInt(t.reasoning));
+    defRow(td, "cached prompt", fmtInt(t.cached));
+    defRow(td, "requests", fmtInt(t.requests));
+    defRow(td, "successful", fmtInt(t.successful));
+    defRow(td, "failed", fmtInt(t.failed), (t.failed || 0) > 0 ? "warn-text" : "");
+    defRow(td, "no usage block", fmtInt(t.no_usage));
+    defRow(td, "tokens / success", isNum(t.tokens_per_success) ? fmtInt(t.tokens_per_success) : "–");
+    setText("tokens-note", "counts are usage rows: one per request that returned a usage block (successful or failed).");
+
+    // Errors list
+    var ul = $("errors-list"); clear(ul);
+    if (!errs.length) {
+      ul.appendChild(el("li", "empty-row", "no failures recorded"));
+    } else {
+      errs.forEach(function (e) {
+        var li = el("li");
+        var when = fmtAgo(Date.now() / 1000 - e.at);
+        li.appendChild(el("span", "when", when));
+        var what = el("span", "what");
+        what.appendChild(el("span", "model", e.model || "?"));
+        what.appendChild(document.createTextNode("  "));
+        what.appendChild(el("span", "msg", e.error || "error"));
+        li.appendChild(what);
+        if (isNum(e.at)) li.title = fmtClock(e.at);
+        ul.appendChild(li);
+      });
+    }
+    setText("errors-note", "list scrolls · latest " + errs.length + " failed attempts (events, retries included) · failed usage rows: " + fmtInt(t.failed));
+
+    // Rate limits defs
+    var rd = $("rl-defs"); clear(rd);
+    defRow(rd, "rate-limit hits (total)", fmtInt(rl.total || 0));
+    defRow(rd, "today", fmtInt(rl.today || 0), (rl.today || 0) > 0 ? "warn-text" : "");
+    var bm = rl.by_model || {};
+    var top = Object.keys(bm).sort(function (a, b) { return (bm[b].today || 0) - (bm[a].today || 0); }).slice(0, 5);
+    var rnote = $("rl-note"); clear(rnote);
+    if (!top.length) {
+      rnote.appendChild(document.createTextNode("no per-model 429s recorded"));
+    } else {
+      var allModels = Object.keys(bm).length;
+      var sumTop = top.reduce(function (s, k) { return s + (bm[k].today || 0); }, 0);
+      var restModels = allModels - top.length;
+      rnote.appendChild(el("div", "note",
+        "top " + top.length + " of " + allModels + " rate-limited models" +
+        (restModels > 0 ? " · " + fmtInt(Math.max(0, (rl.today || 0) - sumTop)) +
+          " more hits on " + restModels + " other model" + (restModels === 1 ? "" : "s") : "")));
+      var rtab = el("table");
+      var thead = el("thead");
+      var hr = el("tr");
+      hr.appendChild(el("th", "", "model"));
+      hr.appendChild(el("th", "num", "today"));
+      hr.appendChild(el("th", "num", "total"));
+      hr.appendChild(el("th", "num", "last"));
+      thead.appendChild(hr); rtab.appendChild(thead);
+      var tb = el("tbody");
+      top.forEach(function (k) {
+        var r = bm[k] || {};
+        var tr = el("tr");
+        tr.title = k;
+        tr.appendChild(el("td", "ellipsis", k));
+        tr.appendChild(el("td", "num", fmtInt(r.today || 0)));
+        tr.appendChild(el("td", "num", fmtInt(r.count || 0)));
+        tr.appendChild(el("td", "num", isNum(r.last_at) ? fmtAgo(Date.now() / 1000 - r.last_at) : "–"));
+        tb.appendChild(tr);
+      });
+      rtab.appendChild(tb);
+      rnote.appendChild(rtab);
+    }
+
+    // Cooldowns note appended to rate limits
+    var cool = d.cooldowns || {};
+    var coolKeys = Object.keys(cool);
+    if (coolKeys.length) {
+      var p = el("div", "note warn");
+      p.textContent = "cooling now: " + coolKeys.map(function (k) {
+        return k + " → " + fmtAgo(Date.now() / 1000 - (cool[k] || 0));
+      }).join(", ");
+      rnote.appendChild(p);
+    }
+
+    // Providers table
+    var pb = $("providers-body"); clear(pb);
+    var names = Object.keys(d.providers || {});
+    if (!names.length) {
+      pb.appendChild(el("tr")).appendChild(el("td", "empty-row", "no providers configured"));
+    }
+    names.forEach(function (name) {
+      var p = d.providers[name] || {};
+      var tr = el("tr");
+      tr.appendChild(el("td", "", name));
+      var state = (p.enabled === false) ? "disabled" : (p.configured ? "live" : "no key");
+      tr.appendChild(el("td", p.enabled === false ? "muted" : (p.configured ? "ok-text" : "warn-text"), state));
+      tr.appendChild(el("td", "num", p.enabled === false ? "–" : fmtInt((p.models || []).length)));
+      if (p.enabled === false) {
+        tr.appendChild(el("td", "num", "–"));
+        tr.appendChild(el("td", "num", "–"));
+        tr.appendChild(el("td", "num", "–"));
+      } else {
+        var b = (p.buckets || {})["provider:" + name] || null;
+        tr.appendChild(el("td", "num", b ? fmtInt(b.daily_used || 0) + " / " + fmtInt(b.daily_limit) : "–"));
+        tr.appendChild(el("td", "num", b ? fmtInt(b.daily_remaining) : "–"));
+        tr.appendChild(el("td", "num", fmtInt(p.rate_limits_today || 0)));
+      }
+      pb.appendChild(tr);
+    });
+
+    // Models table
+    var mb = $("models-body"); clear(mb);
+    var models = (d.models || []).slice().sort(function (a, b) { return (b.requests || 0) - (a.requests || 0); });
+    if (!models.length) {
+      mb.appendChild(el("tr")).appendChild(el("td", "empty-row", "no models listed"));
+    }
+    models.forEach(function (m) {
+      var tr = el("tr");
+      tr.title = m.model || "";
+      tr.appendChild(el("td", "ellipsis", m.model || "?"));
+      tr.appendChild(el("td", "num", fmtInt(m.requests || 0)));
+      tr.appendChild(el("td", "num", isNum(m.success_rate) ? (m.success_rate * 100).toFixed(0) + "%" : "–"));
+      tr.appendChild(el("td", "num", isNum(m.p50_latency_seconds) ? m.p50_latency_seconds.toFixed(2) : "–"));
+      var st = "live", cls = "ok-text";
+      if (!m.configured) { st = "no key"; cls = "muted"; }
+      else if (isNum(m.cooling_until) && m.cooling_until > Date.now() / 1000) {
+        st = "cooling " + fmtAgo(Date.now() / 1000 - m.cooling_until); cls = "warn-text";
+      } else if (!m.available) { st = "unavailable"; cls = "warn-text"; }
+      tr.appendChild(el("td", cls, st));
+      mb.appendChild(tr);
+    });
+
+    // Data-age labels on every panel (the age of the payload drawn)
+    var now = Date.now() / 1000;
+    var age = dataAge(d);
+    var ageText = isNum(age) ? "data age " + fmtAgo(age) + " · fetched " + fmtClock(now) : "data age unknown";
+    ["age-split", "age-workers", "age-tokens", "age-errors", "age-rl", "age-providers", "age-models"].forEach(function (id) {
+      setText(id, ageText);
+    });
+  }
+
+  function setFeed(state, text) {
+    setChip("feed-chip", "feed-dot", "feed-text", state, text);
+  }
+
+  function refreshAgeChips() {
+    var d = lastGood;
+    if (!d) return;
+    var age = dataAge(d);
+    var now = Date.now() / 1000;
+    setText("age-chip", isNum(age) ? "data age " + fmtAgo(age) : "data age unknown");
+    if (!offline && isNum(age) && age > STALE_S) setFeed("warn", "STALE");
+    if (offline && lastGoodAt) {
+      var since = (Date.now() - lastGoodAt) / 1000;
+      setText("age-chip", "last good " + fmtAgo(since) + " · data age " + (isNum(age) ? fmtAgo(age) : "unknown"));
+    }
+  }
+
+  function poll() {
+    fetch(STATUS_URL, { cache: "no-store", headers: { "Accept": "application/json" } })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (d) {
+        if (!d || d.object !== "megacook.status") throw new Error("unexpected payload");
+        lastGood = d;
+        lastGoodAt = Date.now();
+        offline = false;
+        document.body.classList.remove("offline");
+        var age = dataAge(d);
+        if (isNum(age) && age > STALE_S) setFeed("warn", "STALE");
+        else setFeed("ok", "LIVE");
+        render(d);
+        refreshAgeChips();
+      })
+      .catch(function () {
+        offline = true;
+        document.body.classList.add("offline");
+        setFeed("bad", "OFFLINE");
+        refreshAgeChips();
+      });
+  }
+
+  poll();
+  setInterval(poll, POLL_MS);
+  setInterval(refreshAgeChips, 1000);
+})();
+</script>
+</body>
+</html>

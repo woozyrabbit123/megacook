@@ -1,0 +1,6 @@
+# per-run sandbox artefacts — never tracked
+runs/
+worktrees/
+venvs/
+.run-socks/
+download_cli.sh

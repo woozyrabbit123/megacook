@@ -1,0 +1,115 @@
+{
+  "name": "megacook-fixed",
+  "version": "1.0.0",
+  "description": "Fixed megacook benchmark: the 3 demo apps (from eval/tasks) plus 5 standard offline string/JSON/CSV/file/log tasks. Deterministic, no network, no API keys.",
+  "tasks": [
+    {
+      "id": "a01-habit-tracker",
+      "kind": "demo",
+      "title": "Demo 1: habit tracker",
+      "spec_ref": "eval/tasks/a01-habit-tracker",
+      "checks": [
+        {"type": "html_page", "path": "index.html"},
+        {"type": "testids_present", "path": "index.html", "ids": ["habit-input", "habit-add", "habit-row", "habit-tick", "habit-streak", "done-count"]},
+        {"type": "no_external_resources"}
+      ]
+    },
+    {
+      "id": "a02-expense-splitter",
+      "kind": "demo",
+      "title": "Demo 2: expense splitter",
+      "spec_ref": "eval/tasks/a02-expense-splitter",
+      "checks": [
+        {"type": "html_page", "path": "index.html"},
+        {"type": "testids_present", "path": "index.html", "ids": ["person-input", "person-add", "expense-desc", "expense-amount", "expense-payer", "expense-add", "expense-row", "balances", "balance-row", "csv-output", "export-csv"]},
+        {"type": "no_external_resources"}
+      ]
+    },
+    {
+      "id": "a03-markdown-notes",
+      "kind": "demo",
+      "title": "Demo 3: markdown notes",
+      "spec_ref": "eval/tasks/a03-markdown-notes",
+      "checks": [
+        {"type": "html_page", "path": "index.html"},
+        {"type": "testids_present", "path": "index.html", "ids": ["note-title", "note-tags", "note-body", "note-save", "note-item", "note-list", "preview", "search"]},
+        {"type": "no_external_resources"}
+      ]
+    },
+    {
+      "id": "s01-slugify-titles",
+      "kind": "standard",
+      "title": "Standard 1: string slugs",
+      "prompt": "Given input.titles, write output.json: a JSON list of URL slugs in the same order. Fold accents to ASCII, lowercase, turn whitespace and underscores into '-', drop anything other than a-z, 0-9 and '-', collapse repeated '-' and strip leading/trailing '-'.",
+      "input": {
+        "titles": ["Hello, World!", "  Café Déjà Vu  ", "A_B  C--D", "---Edge Cases---"]
+      },
+      "checks": [
+        {"type": "json_equals", "path": "output.json", "expected": ["hello-world", "cafe-deja-vu", "a-b-c-d", "edge-cases"]}
+      ]
+    },
+    {
+      "id": "s02-json-aggregate",
+      "kind": "standard",
+      "title": "Standard 2: JSON aggregation",
+      "prompt": "Given input.orders (objects with id, customer, amount, status), write output.json with {\"paid_total\": sum of amount for status=='paid', \"by_customer\": {customer: sorted list of paid order ids}}. Customers with no paid orders are omitted.",
+      "input": {
+        "orders": [
+          {"id": "o3", "customer": "ana", "amount": 40, "status": "paid"},
+          {"id": "o1", "customer": "ben", "amount": 15, "status": "paid"},
+          {"id": "o2", "customer": "ana", "amount": 25, "status": "refunded"},
+          {"id": "o5", "customer": "cara", "amount": 10, "status": "paid"},
+          {"id": "o4", "customer": "ana", "amount": 35, "status": "paid"},
+          {"id": "o6", "customer": "dan", "amount": 99, "status": "pending"}
+        ]
+      },
+      "checks": [
+        {"type": "json_equals", "path": "output.json", "expected": {"paid_total": 100, "by_customer": {"ana": ["o3", "o4"], "ben": ["o1"], "cara": ["o5"]}}}
+      ]
+    },
+    {
+      "id": "s03-csv-summary",
+      "kind": "standard",
+      "title": "Standard 3: CSV group summary",
+      "prompt": "Given input.csv with columns name,dept,salary, write output.json: {dept: {\"count\": n, \"total\": sum of salaries, \"avg\": round(total / count, 2)}}.",
+      "input": {
+        "csv": "name,dept,salary\nAna,eng,120\nBen,eng,100\nCara,sales,90\nDan,eng,110\nEve,sales,80\n"
+      },
+      "checks": [
+        {"type": "json_equals", "path": "output.json", "expected": {"eng": {"count": 3, "total": 330, "avg": 110.0}, "sales": {"count": 2, "total": 170, "avg": 85.0}}}
+      ]
+    },
+    {
+      "id": "s04-file-transform",
+      "kind": "standard",
+      "title": "Standard 4: file transform + manifest",
+      "prompt": "For each entry in input.files (source name + content), write a target file at the workdir root named from the source stem (whitespace-trimmed, accents folded, lowercased, whitespace/underscores to '-', other chars dropped, repeated '-' collapsed, edges stripped) plus '.md', preserving content verbatim. If two sources map to the same target, append '-2', '-3', ... in input order. Also write manifest.json: {\"files\": [{\"source\": original name, \"target\": target, \"lines\": number of lines in content}]} sorted by target.",
+      "input": {
+        "files": [
+          {"name": "  Annual Report 2025.MD ", "content": "# Annual\nline two\n"},
+          {"name": "annual report 2025.txt", "content": "duplicate slug\n"},
+          {"name": "Notes_01.txt", "content": "hello\n"},
+          {"name": "Draft_Plan.md", "content": "draft\nplan\nmore\n"}
+        ]
+      },
+      "checks": [
+        {"type": "json_equals", "path": "manifest.json", "expected": {"files": [{"source": "annual report 2025.txt", "target": "annual-report-2025-2.md", "lines": 1}, {"source": "  Annual Report 2025.MD ", "target": "annual-report-2025.md", "lines": 2}, {"source": "Draft_Plan.md", "target": "draft-plan.md", "lines": 3}, {"source": "Notes_01.txt", "target": "notes-01.md", "lines": 1}]}},
+        {"type": "file_equals", "name": "target-a", "path": "annual-report-2025.md", "content": "# Annual\nline two\n"},
+        {"type": "file_equals", "name": "target-b", "path": "annual-report-2025-2.md", "content": "duplicate slug\n"},
+        {"type": "file_exists", "name": "target-c", "path": "draft-plan.md"}
+      ]
+    },
+    {
+      "id": "s05-log-filter",
+      "kind": "standard",
+      "title": "Standard 5: log filter + sort",
+      "prompt": "Given input.log (lines of 'TIMESTAMP LEVEL message'), keep only lines whose LEVEL token is ERROR, drop duplicate lines, sort by timestamp ascending, and write them to output.txt one per line with a trailing newline.",
+      "input": {
+        "log": "2026-01-02T10:00:00 ERROR disk full\n2026-01-01T09:30:00 INFO started\n2026-01-02T08:15:00 ERROR timeout\n2026-01-02T10:00:00 ERROR disk full\n2026-01-03T07:00:00 WARN retry\n2026-01-01T11:00:00 ERROR auth failed\n"
+      },
+      "checks": [
+        {"type": "text_equals", "path": "output.txt", "expected": "2026-01-01T11:00:00 ERROR auth failed\n2026-01-02T08:15:00 ERROR timeout\n2026-01-02T10:00:00 ERROR disk full\n"}
+      ]
+    }
+  ]
+}

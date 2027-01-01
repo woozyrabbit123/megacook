@@ -12,6 +12,16 @@ Design:
 * **Claim / lease** - a worker claims one pending job and gets a time-boxed
   lease.  The lease is renewed by heartbeat; if the worker dies the lease
   expires and the job is handed out again (up to ``max_attempts``).
+* **No zombie leases** - a heartbeat thread alone cannot keep a lease alive
+  forever.  Renewal is progress-gated: it succeeds only if the job reported
+  progress (a state change, growing ``output_bytes``, or a growing ``step``
+  counter) since the last progress, or the job is still inside its
+  ``max_quiet`` window (seconds; store default, or a longer window declared
+  per job at enqueue time for legitimate long builds).  Once ``max_quiet``
+  is exceeded with no progress the renewal is refused (409) and the lease
+  expires.  Independently, ``max_lease_age`` (seconds, store-configured)
+  caps the total age of any lease: past it the lease must be re-claimed,
+  however much progress was reported.
 * **Cap-aware** - the queue refuses claims past a global active-lease cap, a
   per-node cap (how many jobs a rig may run at once) and a per-worker cap
   (how many the worker asked to run concurrently).  A cap refusal is an
@@ -28,7 +38,8 @@ HTTP API (JSON; optional ``Authorization: Bearer <token>``):
     GET  /queue/job?id=<job-id>               full record incl. answer
     POST /queue/enqueue  {prompt, ...}        add a job -> {job: {...}}
     POST /queue/claim    {node, worker_id}    lease the next pending job
-    POST /queue/heartbeat {lease_id}          extend the lease
+    POST /queue/heartbeat {lease_id, progress: {state, output_bytes, step}}
+                                              extend the lease (progress-gated)
     POST /queue/finish   {lease_id, outcome, answer, ...}
     POST /queue/abandon  {lease_id, reason}   give the lease back (requeue)
 
@@ -55,6 +66,7 @@ import fcntl
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import sys
@@ -67,6 +79,20 @@ import uuid
 
 PREFIX = "/queue"
 DEFAULT_LEASE_SECONDS = 120.0
+# Hard cap on total lease age: past this a lease must be re-claimed even if
+# heartbeats keep reporting progress.  One hour is far beyond a single LLM
+# call (the in-repo worker's default timeout is 180s) while bounding how
+# long a stuck-but-heartbeating (or progress-faking) job can hold a slot.
+DEFAULT_MAX_LEASE_AGE = 3600.0
+# Default progress-free grace window.  A blocking LLM call cannot report
+# output growth, so the default must cover the worker's 180s call timeout;
+# 300s does, and a zombie with a live heartbeat thread still loses its
+# lease five minutes after its last progress.  Long builds declare a
+# longer per-job max_quiet at enqueue; max_quiet=0 means every renewal
+# must carry progress.
+DEFAULT_MAX_QUIET = 300.0
+MAX_MAX_QUIET = 86400.0       # declared quiet windows are capped at 24h
+MAX_MAX_LEASE_AGE = 604800.0  # configured lease-age caps are capped at 7d
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_MAX_ACTIVE = 4
 DEFAULT_PER_NODE = 2
@@ -121,6 +147,51 @@ def _job_id(value):
     return value
 
 
+def _seconds(value, field, *, allow_zero=False, maximum=None):
+    """Validate a duration in seconds; returns float. Raises QueueError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QueueError("bad_request", "%s must be a number of seconds" % field)
+    value = float(value)
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        raise QueueError("bad_request", "%s must be %s seconds"
+                         % (field, ">= 0" if allow_zero else "> 0"))
+    if maximum is not None and value > maximum:
+        raise QueueError("bad_request", "%s must be <= %g seconds" % (field, maximum))
+    return value
+
+
+def _progress(progress, state, output_bytes, step):
+    """Normalise a heartbeat progress report to a dict (possibly empty).
+
+    Accepts a ``progress`` mapping and/or flat fields (flat wins).  Only
+    ``state`` (short string), ``output_bytes`` and ``step`` (non-negative
+    ints) are progress signals; anything else is a bad request, so a
+    caller cannot smuggle an always-changing junk field past the gate.
+    """
+    report = {}
+    if progress is not None:
+        if not isinstance(progress, dict):
+            raise QueueError("bad_request", "progress must be an object")
+        unknown = set(progress) - {"state", "output_bytes", "step"}
+        if unknown:
+            raise QueueError("bad_request",
+                             "progress has unknown fields: %s" % sorted(unknown))
+        report.update(progress)
+    for key, value in (("state", state), ("output_bytes", output_bytes),
+                       ("step", step)):
+        if value is not None:
+            report[key] = value
+    if "state" in report:
+        report["state"] = _text(report["state"], "progress.state", limit=64)
+    for key in ("output_bytes", "step"):
+        if key in report:
+            value = report[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise QueueError("bad_request",
+                                 "progress.%s must be an integer >= 0" % key)
+    return report
+
+
 def _open_dir_anchored(path):
     """Open an absolute directory path by walking from / with O_NOFOLLOW.
 
@@ -146,13 +217,27 @@ class QueueStore:
     """File-backed queue state, safe across threads and processes on one host."""
 
     def __init__(self, path, *, caps=None, lease_seconds=None, max_attempts=None,
-                 clock=time.time):
+                 max_lease_age=None, max_quiet=None, clock=time.time):
         self.path = str(path)
         self.caps = dict(caps or {})
         self.lease_seconds = float(lease_seconds or self.caps.get("lease_seconds")
                                    or DEFAULT_LEASE_SECONDS)
         self.max_attempts = int(max_attempts or self.caps.get("max_attempts")
                                 or DEFAULT_MAX_ATTEMPTS)
+        # max_lease_age is a store-level hard cap (a job cannot declare its
+        # way past it); max_quiet here is only the default window, which a
+        # job may extend by declaring its own at enqueue time.
+        if max_lease_age is None:
+            max_lease_age = self.caps.get("max_lease_age", DEFAULT_MAX_LEASE_AGE)
+        if max_quiet is None:
+            max_quiet = self.caps.get("max_quiet", DEFAULT_MAX_QUIET)
+        try:
+            self.max_lease_age = _seconds(max_lease_age, "max_lease_age",
+                                          maximum=MAX_MAX_LEASE_AGE)
+            self.max_quiet = _seconds(max_quiet, "max_quiet", allow_zero=True,
+                                      maximum=MAX_MAX_QUIET)
+        except QueueError as exc:
+            raise ValueError(exc.message) from None
         self.clock = clock
         self._lock = threading.Lock()
 
@@ -216,27 +301,59 @@ class QueueStore:
         return now
 
     # -------------------------------------------------------------- helpers
+    def _lease_deadline(self, lease):
+        """Absolute time past which this lease may not live (max age cap)."""
+        try:
+            acquired = float(lease.get("acquired_ts"))
+        except (TypeError, ValueError):
+            return None
+        try:
+            max_age = _seconds(lease.get("max_lease_age", self.max_lease_age),
+                               "max_lease_age", maximum=MAX_MAX_LEASE_AGE)
+        except QueueError:
+            max_age = self.max_lease_age
+        return acquired + max_age
+
+    def _expire_job(self, job, now, reason="lease_expired"):
+        """Requeue (or fail) one leased job whose lease has ended."""
+        lease = job.get("lease") or {}
+        job["lease"] = None
+        job["last_error"] = "lease_expired"
+        self._history(job, {"at": utcnow(now), "event": "lease_expired",
+                            "reason": reason,
+                            "node": lease.get("node"),
+                            "worker_id": lease.get("worker_id")})
+        attempts = int(job.get("attempts") or 0)
+        if attempts >= int(job.get("max_attempts") or self.max_attempts):
+            job["state"] = "failed"
+            job["finished_at"] = utcnow(now)
+            job["result"] = {"outcome": "failed", "error": "lease_expired",
+                             "finished_at": utcnow(now), "lease_seconds": None}
+        else:
+            job["state"] = "pending"
+
     def _expire(self, state, now):
-        """Requeue (or fail) leases whose time ran out. Returns how many were reaped."""
+        """Requeue (or fail) leases whose time ran out. Returns how many were reaped.
+
+        A lease ends at ``lease_until_ts`` or at its ``max_lease_age``
+        deadline, whichever comes first.  Quiet (no-progress) expiry is
+        enforced at heartbeat time, not here: a progress-carrying
+        heartbeat or a finish that arrives before ``lease_until_ts`` is
+        proof of life and must not be pre-empted by a status/claim sweep.
+        """
         reaped = 0
         for job in state["jobs"]:
             if job.get("state") != "leased":
                 continue
             lease = job.get("lease") or {}
-            if float(lease.get("lease_until_ts") or 0) > now:
+            deadline = self._lease_deadline(lease)
+            if float(lease.get("lease_until_ts") or 0) > now \
+                    and (deadline is None or deadline > now):
                 continue
-            job["lease"] = None
-            job["last_error"] = "lease_expired"
-            self._history(job, {"at": utcnow(now), "event": "lease_expired",
-                                "node": lease.get("node"), "worker_id": lease.get("worker_id")})
-            attempts = int(job.get("attempts") or 0)
-            if attempts >= int(job.get("max_attempts") or self.max_attempts):
-                job["state"] = "failed"
-                job["finished_at"] = utcnow(now)
-                job["result"] = {"outcome": "failed", "error": "lease_expired",
-                                 "finished_at": utcnow(now), "lease_seconds": None}
-            else:
-                job["state"] = "pending"
+            reason = ("max_lease_age" if deadline is not None and deadline <= now
+                      and float(lease.get("lease_until_ts") or 0) > now
+                      else "lease_expired")
+            self._expire_job(job, now, reason)
             reaped += 1
         return reaped
 
@@ -271,6 +388,7 @@ class QueueStore:
             "state": job["state"], "attempts": job.get("attempts", 0),
             "max_attempts": job.get("max_attempts"), "created_at": job.get("created_at"),
             "lease_until": lease.get("lease_until"),
+            "max_quiet": job.get("max_quiet"),
             "result": (job.get("result") or {}).get("outcome") if job.get("result") else None,
         }
 
@@ -280,7 +398,7 @@ class QueueStore:
 
     # ---------------------------------------------------------------- public
     def enqueue(self, prompt, *, job_id=None, kind="prompt", model=None,
-                max_attempts=None, max_tokens=None, meta=None):
+                max_attempts=None, max_tokens=None, meta=None, max_quiet=None):
         """Add a job. A caller-supplied ``job_id`` must be one safe path
         component (1-128 chars: letters, digits, '.', '_', '-'; no path
         separators and no '..'), because workers use it as a record filename.
@@ -300,6 +418,12 @@ class QueueStore:
             max_tokens = int(max_tokens)
             if max_tokens < 1 or max_tokens > 100000:
                 raise QueueError("bad_request", "max_tokens must be 1..100000")
+        if max_quiet is not None:
+            # A job may declare a long quiet window for a legitimate long
+            # build (or 0: progress required at every renewal).  It cannot
+            # declare past max_lease_age; that cap is store-level only.
+            max_quiet = _seconds(max_quiet, "max_quiet", allow_zero=True,
+                                 maximum=MAX_MAX_QUIET)
         with self._transaction() as state:
             now = self._now(state)
             self._expire(state, now)
@@ -312,6 +436,7 @@ class QueueStore:
                 "kind": kind, "prompt": prompt, "model": model,
                 "max_tokens": max_tokens, "meta": meta or {},
                 "state": "pending", "attempts": 0, "max_attempts": attempts,
+                "max_quiet": max_quiet,
                 "created_at": utcnow(now), "created_ts": now,
                 "lease": None, "result": None, "history": [],
             }
@@ -365,13 +490,22 @@ class QueueStore:
                         "reason": "no_matching_job" if any_pending else "empty",
                         "retry_after": 2.0}
             lease_id = "l-" + uuid.uuid4().hex[:16]
-            until = now + self.lease_seconds
+            # The lease may never run past its max-age deadline, however
+            # often it is renewed.
+            deadline = now + self.max_lease_age
+            until = min(now + self.lease_seconds, deadline)
+            quiet = pending.get("max_quiet")
+            quiet = self.max_quiet if quiet is None else float(quiet)
             pending["state"] = "leased"
             pending["attempts"] = int(pending.get("attempts") or 0) + 1
             pending["lease"] = {
                 "lease_id": lease_id, "node": node, "worker_id": worker_id,
                 "acquired_at": utcnow(now), "acquired_ts": now,
                 "lease_until": utcnow(until), "lease_until_ts": until, "heartbeats": 0,
+                "max_lease_age": self.max_lease_age, "max_quiet": quiet,
+                "lease_deadline": utcnow(deadline), "lease_deadline_ts": deadline,
+                "last_progress_at": utcnow(now), "last_progress_ts": now,
+                "progress": {"state": None, "output_bytes": 0, "step": 0},
             }
             self._history(pending, {"at": utcnow(now), "event": "claimed",
                                     "node": node, "worker_id": worker_id,
@@ -383,29 +517,102 @@ class QueueStore:
                 "max_attempts": pending.get("max_attempts"),
                 "lease_id": lease_id, "lease_until": utcnow(until),
                 "lease_seconds": self.lease_seconds,
+                "max_lease_age": self.max_lease_age, "max_quiet": quiet,
+                "lease_deadline": utcnow(deadline),
             }
             counts = _counts(state)
             return {"job": payload, "queue": counts}
 
-    def heartbeat(self, lease_id):
+    def _active_lease(self, state, lease_id, now, action=""):
+        """Return (job, lease) for a live lease, else expire it and raise 409.
+
+        ``action`` is "" for heartbeat, " before finish" / " before abandon"
+        so refusal messages keep their existing wording.
+        """
+        job = self._find_lease(state, lease_id)
+        if job is None:
+            raise QueueError("lease_lost", "unknown lease", 409)
+        lease = job.get("lease") or {}
+        if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
+            raise QueueError("lease_lost", "lease is not active", 409)
+        deadline = self._lease_deadline(lease)
+        if deadline is not None and deadline <= now:
+            self._expire_job(job, now, "max_lease_age")
+            raise QueueError(
+                "lease_lost",
+                "lease exceeded max_lease_age%s; it must be re-claimed" % action,
+                409)
+        if float(lease.get("lease_until_ts") or 0) <= now:
+            self._expire(state, now)
+            raise QueueError("lease_lost", "lease expired" + action, 409)
+        return job, lease
+
+    def heartbeat(self, lease_id, progress=None, *, state=None,
+                  output_bytes=None, step=None):
+        """Renew a lease, gated on progress and capped by max lease age.
+
+        Renewal succeeds only if the report shows progress since the last
+        progress (state changed, ``output_bytes`` grew, or ``step`` grew)
+        or the job is still within its ``max_quiet`` window since the last
+        progress.  A progress-free renewal past ``max_quiet`` is refused
+        with 409 and the lease expires immediately, so the job can be
+        re-claimed at once; the same applies past ``max_lease_age``.
+        """
         lease_id = _text(lease_id, "lease_id", limit=96)
+        report = _progress(progress, state, output_bytes, step)
         with self._transaction() as state:
             now = self._now(state)
-            job = self._find_lease(state, lease_id)
-            if job is None:
-                raise QueueError("lease_lost", "unknown lease", 409)
-            lease = job.get("lease") or {}
-            if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
-                raise QueueError("lease_lost", "lease is not active", 409)
-            if float(lease.get("lease_until_ts") or 0) <= now:
-                self._expire(state, now)
-                raise QueueError("lease_lost", "lease expired", 409)
-            lease["lease_until_ts"] = now + self.lease_seconds
-            lease["lease_until"] = utcnow(lease["lease_until_ts"])
+            job, lease = self._active_lease(state, lease_id, now)
+            stored = lease.get("progress") or {}
+            last = {"state": stored.get("state"),
+                    "output_bytes": int(stored.get("output_bytes") or 0),
+                    "step": int(stored.get("step") or 0)}
+            progressed = (
+                ("state" in report and report["state"] != last["state"])
+                or report.get("output_bytes", 0) > last["output_bytes"]
+                or report.get("step", 0) > last["step"])
+            try:
+                last_progress_ts = float(lease.get("last_progress_ts"))
+            except (TypeError, ValueError):
+                # Lease written before progress tracking: its quiet window
+                # runs from acquisition (or from now if that is unknown).
+                try:
+                    last_progress_ts = float(lease.get("acquired_ts"))
+                except (TypeError, ValueError):
+                    last_progress_ts = now
+            quiet = lease.get("max_quiet")
+            if quiet is None:
+                quiet = job.get("max_quiet")
+            quiet = self.max_quiet if quiet is None else float(quiet)
+            if progressed:
+                if "state" in report:
+                    last["state"] = report["state"]
+                last["output_bytes"] = max(last["output_bytes"],
+                                           report.get("output_bytes", 0))
+                last["step"] = max(last["step"], report.get("step", 0))
+                lease["progress"] = last
+                lease["last_progress_ts"] = now
+                lease["last_progress_at"] = utcnow(now)
+            elif now - last_progress_ts > quiet:
+                self._expire_job(job, now, "no_progress")
+                raise QueueError(
+                    "lease_lost",
+                    "lease lost: no progress within max_quiet (%gs)" % quiet,
+                    409)
+            deadline = self._lease_deadline(lease)
+            until = now + self.lease_seconds
+            if deadline is not None:
+                until = min(until, deadline)
+            lease["lease_until_ts"] = until
+            lease["lease_until"] = utcnow(until)
             lease["heartbeats"] = int(lease.get("heartbeats") or 0) + 1
             return {"ok": True, "lease_until": lease["lease_until"],
                     "lease_seconds": self.lease_seconds,
-                    "heartbeats": lease["heartbeats"]}
+                    "heartbeats": lease["heartbeats"],
+                    "progress": lease.get("progress") or last,
+                    "last_progress_at": lease.get("last_progress_at"),
+                    "max_quiet": quiet,
+                    "lease_deadline": lease.get("lease_deadline")}
 
     def finish(self, lease_id, outcome="done", answer=None, model=None, provider=None,
                tokens_in=0, tokens_out=0, duration_s=0, error=None, meta=None):
@@ -418,15 +625,8 @@ class QueueStore:
             answer = answer[:MAX_ANSWER_BYTES] + "\n[truncated by remote queue]"
         with self._transaction() as state:
             now = self._now(state)
-            job = self._find_lease(state, lease_id)
-            if job is None:
-                raise QueueError("lease_lost", "unknown lease", 409)
-            lease = job.get("lease") or {}
-            if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
-                raise QueueError("lease_lost", "lease is not active", 409)
-            if float(lease.get("lease_until_ts") or 0) <= now:
-                self._expire(state, now)
-                raise QueueError("lease_lost", "lease expired before finish", 409)
+            job, lease = self._active_lease(state, lease_id, now,
+                                            " before finish")
             job["state"] = "done" if outcome == "done" else "failed"
             job["lease"] = None
             job["finished_at"] = utcnow(now)
@@ -450,15 +650,8 @@ class QueueStore:
         reason = _text(reason, "reason", limit=512, allow_empty=True)
         with self._transaction() as state:
             now = self._now(state)
-            job = self._find_lease(state, lease_id)
-            if job is None:
-                raise QueueError("lease_lost", "unknown lease", 409)
-            lease = job.get("lease") or {}
-            if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
-                raise QueueError("lease_lost", "lease is not active", 409)
-            if float(lease.get("lease_until_ts") or 0) <= now:
-                self._expire(state, now)
-                raise QueueError("lease_lost", "lease expired before abandon", 409)
+            job, lease = self._active_lease(state, lease_id, now,
+                                            " before abandon")
             job["lease"] = None
             job["last_error"] = reason or "abandoned"
             attempts = int(job.get("attempts") or 0)
@@ -512,6 +705,7 @@ class QueueStore:
                          "default_per_node": self._node_cap("__default__"),
                          "per_worker": int(self.caps.get("per_worker", DEFAULT_PER_WORKER))},
                 "lease_seconds": self.lease_seconds, "max_attempts": self.max_attempts,
+                "max_lease_age": self.max_lease_age, "max_quiet": self.max_quiet,
                 "jobs": jobs,
             }
 
@@ -566,14 +760,18 @@ def handle_store_request(store, method, path, body=None):
             result = store.enqueue(
                 body.get("prompt"), job_id=body.get("id"), kind=body.get("kind", "prompt"),
                 model=body.get("model"), max_attempts=body.get("max_attempts"),
-                max_tokens=body.get("max_tokens"), meta=body.get("meta"))
+                max_tokens=body.get("max_tokens"), meta=body.get("meta"),
+                max_quiet=body.get("max_quiet"))
             return 201, {"ok": True, **result}
         if sub == "/claim":
             return 200, store.claim(body.get("node"), body.get("worker_id"),
                                     cap=body.get("cap", 1),
                                     accept_models=body.get("accept_models"))
         if sub == "/heartbeat":
-            return 200, store.heartbeat(body.get("lease_id"))
+            return 200, store.heartbeat(
+                body.get("lease_id"), progress=body.get("progress"),
+                state=body.get("state"), output_bytes=body.get("output_bytes"),
+                step=body.get("step"))
         if sub == "/finish":
             return 200, store.finish(
                 body.get("lease_id"), outcome=body.get("outcome", "done"),
@@ -719,8 +917,12 @@ class QueueClient:
             body["accept_models"] = list(accept_models)
         return self.request("POST", "/claim", body)
 
-    def heartbeat(self, lease_id):
-        return self.request("POST", "/heartbeat", {"lease_id": lease_id})
+    def heartbeat(self, lease_id, progress=None, **fields):
+        body = {"lease_id": lease_id}
+        if progress is not None:
+            body["progress"] = progress
+        body.update(fields)
+        return self.request("POST", "/heartbeat", body)
 
     def finish(self, lease_id, **fields):
         return self.request("POST", "/finish", {"lease_id": lease_id, **fields})
@@ -809,7 +1011,7 @@ class RemoteQueueWorker:
     def _heartbeat_loop(self, lease_id, interval, stop, state):
         while not stop.wait(interval):
             try:
-                self.client.heartbeat(lease_id)
+                self.client.heartbeat(lease_id, progress={"state": "running"})
                 state["beats"] = state.get("beats", 0) + 1
             except QueueClientError as exc:
                 state["lost"] = True
@@ -987,7 +1189,8 @@ def _cmd_serve(args):
     if args.allowed_node:
         caps["allowed_nodes"] = list(args.allowed_node)
     store = QueueStore(args.state, caps=caps, lease_seconds=args.lease_seconds,
-                       max_attempts=args.max_attempts)
+                       max_attempts=args.max_attempts,
+                       max_lease_age=args.max_lease_age, max_quiet=args.max_quiet)
     bearer = _read_token(args.token_file, args.token)
     host = (args.host or "").strip()
     if host.lower() not in LOOPBACK_HOSTS and not bearer.strip():
@@ -1011,7 +1214,8 @@ def _cmd_submit(args):
     if not prompt:
         raise SystemExit("submit needs a prompt or --prompt-file")
     fields = {}
-    for key in ("id", "kind", "model", "max_attempts", "max_tokens", "idempotency_key"):
+    for key in ("id", "kind", "model", "max_attempts", "max_tokens", "max_quiet",
+                "idempotency_key"):
         value = getattr(args, key, None)
         if value is not None:
             fields[key] = value
@@ -1096,6 +1300,13 @@ def build_parser():
     serve.add_argument("--token-file")
     serve.add_argument("--token")
     serve.add_argument("--lease-seconds", type=float)
+    serve.add_argument("--max-lease-age", type=float,
+                       help="hard cap in seconds on total lease age before "
+                            "re-claim (default %g)" % DEFAULT_MAX_LEASE_AGE)
+    serve.add_argument("--max-quiet", type=float,
+                       help="default progress-free heartbeat window in "
+                            "seconds (default %g; jobs may declare longer "
+                            "at submit time)" % DEFAULT_MAX_QUIET)
     serve.add_argument("--max-attempts", type=int)
     serve.add_argument("--max-active", type=int, help="global active lease cap")
     serve.add_argument("--per-node", action="append", metavar="NODE=COUNT")
@@ -1117,6 +1328,10 @@ def build_parser():
     submit.add_argument("--model")
     submit.add_argument("--max-attempts", type=int)
     submit.add_argument("--max-tokens", type=int)
+    submit.add_argument("--max-quiet", type=float,
+                        help="declare a progress-free window in seconds for "
+                             "a legitimate long build (0 = progress "
+                             "required at every heartbeat)")
     submit.add_argument("--json", action="store_true")
     submit.set_defaults(func=_cmd_submit)
 

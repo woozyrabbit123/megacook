@@ -160,6 +160,19 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Context-aware routing.** Declare a model's window with `context_tokens` in its
+  `[[providers.<name>.models]]` table and `auto` skips models that cannot hold the
+  conservatively estimated request (messages, tools, tool calls/results, non-ASCII text)
+  plus the reserved output, before reserving quota. An upstream context-length rejection
+  fails `auto` over to the next eligible model and is remembered for that model for
+  `routing.context_learned_ttl_seconds` (default 3600). With the opt-in
+  `routing.compact_context = true`, the oldest conversation turns are dropped (system/
+  developer messages, the latest user turn and tool-call/result pairs are preserved, and
+  a counts-only `X-Megacook-Compaction` header reports the removal) when no eligible model
+  can hold the request; if the protected content itself cannot fit, the router returns
+  413 `context_length_exceeded` without an upstream call. Privacy classification runs on
+  the original request before any compaction. Models without `context_tokens` behave
+  exactly as before.
 - **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
   and latency for the whole provider. `auto` moves a provider behind healthy free ones
   after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over

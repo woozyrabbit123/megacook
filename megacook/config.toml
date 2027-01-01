@@ -328,6 +328,13 @@ daily = 100
 [routing]
 enabled = true
 long_context_chars = 12000
+# Context-aware routing: declare a model's window with context_tokens in its
+# [[providers.<name>.models]] table and `auto` skips models that cannot hold
+# the estimated request plus reserved output. compact_context (opt-in) drops
+# the oldest conversation turns when no eligible model can hold the request.
+compact_context = false
+# How long an upstream context-length rejection is remembered for that model.
+context_learned_ttl_seconds = 3600
 
 [routing.prefer]
 code = ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]

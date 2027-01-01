@@ -1,6 +1,7 @@
 """Behavioural coverage for megacook.autoscaler error paths and lifecycle."""
 import copy
 import json
+import os
 import logging
 import signal
 import subprocess
@@ -102,35 +103,58 @@ def test_command_adapter_rejects_malformed_command_types(cfg):
 
 
 def test_command_adapter_kills_process_group_on_timeout(cfg, monkeypatch):
+    # Bounded capture reads a real pipe: the fake leader never writes and
+    # never exits, so the adapter deadline must kill its process group.
+    read_fd, write_fd = os.pipe()
+
     class FakeProc:
         pid = 4242
         returncode = None
-        calls = 0
+        stdout = os.fdopen(read_fd, "rb")
 
-        def communicate(self, timeout=None):
-            FakeProc.calls += 1
-            if FakeProc.calls == 1:
-                raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
-            return "", ""
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    killed = []
+    c = cmd_cfg(cfg, timeout=0.2)
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    try:
+        with pytest.raises(RuntimeError, match="timed out"):
+            GenericAdapter(c["autoscaler"]).queue_depth()
+    finally:
+        os.close(write_fd)
+    assert killed == [(4242, signal.SIGKILL)]
+
+
+def test_command_adapter_nonzero_exit_raises(cfg, monkeypatch):
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"out")
+    os.close(write_fd)
+
+    class FakeProc:
+        pid = 1
+        returncode = 3
+        stdout = os.fdopen(read_fd, "rb")
+
+        def poll(self):
+            return 3
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 3
 
     killed = []
     monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: FakeProc())
     monkeypatch.setattr(mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
-    with pytest.raises(RuntimeError, match="timed out"):
-        GenericAdapter(cfg["autoscaler"]).queue_depth()
-    assert killed == [(4242, signal.SIGKILL)]
-    assert FakeProc.calls == 2
-
-
-def test_command_adapter_nonzero_exit_raises(cfg, monkeypatch):
-    class FakeProc:
-        pid = 1
-        returncode = 3
-
-        def communicate(self, timeout=None):
-            return "out", "err"
-
-    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: FakeProc())
     with pytest.raises(RuntimeError, match="exited with status 3"):
         GenericAdapter(cfg["autoscaler"]).current_workers()
 

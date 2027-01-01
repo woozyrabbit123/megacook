@@ -162,3 +162,132 @@ def test_read_memory_legitimate_meminfo_unchanged(tmp_path):
                  "HugePages_Total: 0\n")
     assert read_memory(str(p)) == {"available_mb": 8000.0, "total_mb": 16000.0,
                                     "swap_total_mb": 1000.0, "swap_free_mb": 500.0}
+
+
+# ------------------------------------------------- review fix: bounded capture
+# Milk review on #447: communicate() buffered stdout+stderr unbounded before
+# the cap check, parse_count raised raw RecursionError on deep JSON, and
+# read_memory followed symlinks / blocked on FIFOs via plain open().
+
+import os
+import subprocess
+import sys
+import threading
+import time
+
+
+def command_adapter(cfg, code, timeout=6):
+    c = copy.deepcopy(cfg)
+    c["autoscaler"]["adapter"]["queue_depth"]["command"] = [
+        sys.executable, "-c", code]
+    c["autoscaler"]["adapter_timeout_seconds"] = timeout
+    return GenericAdapter(c["autoscaler"])
+
+
+def test_command_stdout_flood_killed_at_cap_not_buffered(cfg):
+    # Floods past the cap, then sleeps: a bounded capture refuses at cap+1
+    # and kills the group promptly; communicate() would buffer the flood
+    # and only fail at the adapter timeout.
+    adapter = command_adapter(cfg, (
+        "import sys, time;"
+        "sys.stdout.write(' ' * (2 * 1024 * 1024)); sys.stdout.flush();"
+        "time.sleep(30)"))
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="exceeds the maximum size"):
+        adapter.queue_depth()
+    assert time.monotonic() - start < 3
+
+
+def test_command_stderr_flood_does_not_block_or_poison_count(cfg):
+    adapter = command_adapter(cfg, (
+        "import sys;"
+        "sys.stderr.write('x' * (4 * 1024 * 1024)); sys.stderr.flush();"
+        "print(7)"))
+    assert adapter.queue_depth() == 7
+
+
+def test_command_stdin_and_stderr_are_devnull(cfg, monkeypatch):
+    # Neither stream may be inherited or pipe-buffered in our memory:
+    # stderr was captured-then-discarded, stdin was inherited outright.
+    seen = {}
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args, **kwargs):
+        seen.update(kwargs)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr("megacook.autoscaler.subprocess.Popen", recording_popen)
+    assert command_adapter(cfg, "print(7)").queue_depth() == 7
+    assert seen["stdin"] == subprocess.DEVNULL
+    assert seen["stderr"] == subprocess.DEVNULL
+
+
+def test_command_pipe_holding_grandchild_does_not_stall(cfg):
+    # Leader prints the count and exits; a grandchild keeps stdout open.
+    # Waiting for pipe EOF would stall to the timeout (and then refuse a
+    # good count): leader exit must kill the group and drain the pipe.
+    adapter = command_adapter(cfg, (
+        "import subprocess, sys;"
+        "subprocess.Popen([sys.executable, '-c',"
+        " 'import time; time.sleep(30)']);"
+        "print(7, flush=True)"))
+    start = time.monotonic()
+    assert adapter.queue_depth() == 7
+    assert time.monotonic() - start < 3
+
+
+def test_command_non_utf8_output_refused_as_runtime_error(cfg):
+    adapter = command_adapter(cfg, (
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe');"
+        "sys.stdout.buffer.flush()"))
+    with pytest.raises(RuntimeError, match="not UTF-8"):
+        adapter.queue_depth()
+
+
+def test_parse_count_deep_json_is_value_error_not_recursion():
+    # ~40 KiB nested ~20,000 deep is well under the size cap; callers
+    # outside tick() must get the documented ValueError, not a raw crash.
+    with pytest.raises(ValueError):
+        parse_count("[" * 20000 + "]" * 20000)
+    with pytest.raises(ValueError):
+        parse_count('{"a":' * 20000 + "1" + "}" * 20000, "a")
+
+
+_MEMINFO = ("MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n"
+            "SwapTotal: 1024000 kB\nSwapFree: 512000 kB\n")
+
+
+def test_read_memory_refuses_symlink(tmp_path):
+    target = tmp_path / "real-meminfo"
+    target.write_text(_MEMINFO)
+    link = tmp_path / "meminfo"
+    link.symlink_to(target)
+    with pytest.raises(RuntimeError):
+        read_memory(str(link))
+
+
+def test_read_memory_refuses_hardlink(tmp_path):
+    target = tmp_path / "real-meminfo"
+    target.write_text(_MEMINFO)
+    link = tmp_path / "meminfo"
+    os.link(target, link)
+    with pytest.raises(RuntimeError):
+        read_memory(str(link))
+
+
+def test_read_memory_fifo_refused_without_blocking(tmp_path):
+    fifo = tmp_path / "meminfo"
+    os.mkfifo(fifo)
+    outcome = []
+
+    def attempt():
+        try:
+            outcome.append(read_memory(str(fifo)))
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=attempt, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "read_memory blocked opening a FIFO"
+    assert isinstance(outcome[0], RuntimeError)

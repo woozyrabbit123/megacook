@@ -6,21 +6,24 @@ import logging
 import math
 import os
 import re
+import selectors
 import signal
+import stat
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from .hooks import kill_and_reap
 from .router import NoRedirect, remaining_capacity
 
 log = logging.getLogger("megacook")
 
-# Bounded grace for reaping a timed-out adapter command; see hooks.kill_and_reap.
+# Bounded grace for reaping a killed adapter command / draining its pipe
+# after the leader exits (a pipe-holding grandchild gets no longer).
 _REAP_TIMEOUT_SECONDS = 5.0
 
 # Adapter output is a single count (optionally wrapped in JSON): anything
@@ -63,9 +66,14 @@ def parse_count(raw: str, path: str = ""):
     if not isinstance(raw, str) or len(raw) > MAX_ADAPTER_OUTPUT_BYTES:
         raise ValueError("adapter output exceeds the maximum size")
     # Strict JSON: duplicate keys must not let a later value silently win,
-    # and NaN/Infinity are not counts.
-    value = json.loads(raw.strip(), object_pairs_hook=_strict_object,
-                       parse_constant=_reject_constant)
+    # and NaN/Infinity are not counts. Deep nesting under the size cap
+    # must surface as the documented ValueError, not a raw RecursionError
+    # for queue_depth()/current_workers() callers outside tick().
+    try:
+        value = json.loads(raw.strip(), object_pairs_hook=_strict_object,
+                           parse_constant=_reject_constant)
+    except RecursionError:
+        raise ValueError("adapter JSON is nested too deeply") from None
     if path:
         for part in path.split("."):
             if not part:
@@ -87,6 +95,128 @@ def parse_count(raw: str, path: str = ""):
             or not 0 <= value <= MAX_ADAPTER_COUNT):
         raise ValueError("adapter must return a non-negative integer within bounds")
     return value
+
+
+def _kill_adapter_group(proc) -> None:
+    """SIGKILL the adapter's process group and reap the leader, bounded.
+
+    Deliberately not hooks.kill_and_reap: that communicate()s, which would
+    buffer the very stdout flood the caller is refusing. Our stdout pipe
+    is closed here instead; buffered-but-unread output is discarded.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=_REAP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=_REAP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+
+def _run_adapter_command(args, env, name, timeout) -> str:
+    """Run an adapter command with bounded capture, fail closed.
+
+    stdin/stderr are DEVNULL (stderr was captured-then-discarded before,
+    so discarding it in the kernel changes nothing observable except that
+    a stderr flood can no longer be buffered in our memory or fill a
+    pipe). Stdout is read at most cap+1 bytes: overflow, timeout, and
+    leader-exit-with-a-pipe-holding-grandchild all kill the process
+    group instead of buffering/stalling unbounded. Strict UTF-8, like
+    the HTTP transport.
+    """
+    # Deadline first: an unusable timeout must fail before anything spawns.
+    deadline = None if timeout is None else time.monotonic() + timeout
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=env, start_new_session=True)
+    cap = MAX_ADAPTER_OUTPUT_BYTES
+    chunks, total = [], 0
+    drain_deadline = None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)
+    try:
+        while True:
+            now = time.monotonic()
+            limit = deadline
+            if drain_deadline is not None:
+                limit = drain_deadline if limit is None else min(limit, drain_deadline)
+            wait = 0.05 if limit is None else min(0.05, max(0.0, limit - now))
+            if selector.select(wait):
+                try:
+                    chunk = os.read(fd, min(65536, cap + 1 - total))
+                except BlockingIOError:
+                    chunk = None
+                if chunk == b"":
+                    break  # EOF: every writer is gone
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > cap:
+                        _kill_adapter_group(proc)
+                        raise RuntimeError(
+                            f"adapter {name} output exceeds the maximum size")
+                    continue
+            if drain_deadline is None and proc.poll() is not None:
+                # Leader exited: the command is done, so anything still
+                # holding the pipe is a grandchild that must not stall
+                # the cycle to the timeout. Kill the group, then drain
+                # what is already buffered within a bounded grace (a
+                # setsid-escaped holder that never closes the pipe is
+                # refused, not waited on: a truncated count must not
+                # parse as a smaller one).
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                drain_deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
+                continue
+            if limit is not None and not limit > time.monotonic():
+                _kill_adapter_group(proc)
+                raise RuntimeError(f"adapter {name} timed out")
+    finally:
+        selector.close()
+    # EOF only means stdout is closed; the leader may still be working
+    # (set_workers). It keeps the rest of its adapter timeout, not just
+    # the reap grace.
+    if deadline is None or not math.isfinite(deadline):
+        wait_timeout = None
+    else:
+        wait_timeout = max(0.0, deadline - time.monotonic())
+    try:
+        returncode = proc.wait(timeout=wait_timeout)
+    except subprocess.TimeoutExpired:
+        _kill_adapter_group(proc)
+        raise RuntimeError(f"adapter {name} timed out") from None
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if returncode:
+        raise RuntimeError(f"adapter {name} exited with status {returncode}")
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError(f"adapter {name} output is not UTF-8") from None
 
 
 class GenericAdapter:
@@ -128,18 +258,7 @@ class GenericAdapter:
                 args = [x.replace("{n}", str(n)) if n is not None else x for x in command]
             else:
                 raise ValueError(f"{name}.command must be a shell string or an argument array")
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, env=env, start_new_session=True)
-            try:
-                stdout, _ = proc.communicate(timeout=self.timeout)
-            except subprocess.TimeoutExpired:
-                kill_and_reap(proc, _REAP_TIMEOUT_SECONDS)
-                raise RuntimeError(f"adapter {name} timed out") from None
-            if proc.returncode:
-                raise RuntimeError(f"adapter {name} exited with status {proc.returncode}")
-            if len(stdout) > MAX_ADAPTER_OUTPUT_BYTES:
-                raise RuntimeError(f"adapter {name} output exceeds the maximum size")
-            return stdout
+            return _run_adapter_command(args, env, name, self.timeout)
 
         if self.kind == "http":
             url = spec["url"]
@@ -310,8 +429,33 @@ def read_memory(path="/proc/meminfo"):
     # that cannot coexist (available > total, swap_free > swap_total) --
     # each of those silently disables the RAM/swap brakes instead of
     # engaging them.
-    with open(path, "rb") as fh:
-        raw = fh.read(_MAX_MEMINFO_BYTES + 1)
+    # No-follow, non-blocking open of a regular single-link file only:
+    # a planted symlink/hardlink must not redirect the read, and a FIFO
+    # must refuse instead of blocking the cycle on open(). /proc/meminfo
+    # itself is a regular single-link file, so the default is unaffected.
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read memory file {path}: {exc}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(
+                f"memory file {path} is not a regular single-link file")
+        chunks, total = [], 0
+        while total <= _MAX_MEMINFO_BYTES:
+            chunk = os.read(fd, min(65536, _MAX_MEMINFO_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read memory file {path}: {exc}") from None
+    finally:
+        os.close(fd)
     if len(raw) > _MAX_MEMINFO_BYTES:
         raise RuntimeError(f"memory file {path} exceeds the maximum size")
     try:

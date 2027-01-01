@@ -28,6 +28,14 @@ whitespace or control characters are refused for every source; the fetch
 body is size-bounded and the timeout must be finite and positive.  When in
 doubt, not free.
 
+The persisted ``state.json`` baseline is held to the same standard: it is
+read bounded, without following planted links, and parsed as strict JSON
+(no duplicate keys, no NaN/Infinity, no deep-nesting crash) and validated
+against the schema this code writes.  Corrupt state fails loud with
+``WatchError`` and is left untouched -- never silently reset, which would
+suppress or fabricate "appeared" proposals -- while a missing file is
+still simply the first run.
+
 A proposal is a **text artifact only** (``proposal.md`` plus the proposed file
 contents under ``files/``), written into the state dir.  It is built only for
 ids that appeared in a catalogue since the previous snapshot (the first run
@@ -43,6 +51,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -64,6 +73,14 @@ USER_AGENT = "megacook-freewatch/1 (catalogue diff)"
 # memory (the socket timeout bounds time, not total bytes).  fetch_source
 # reads at most cap + 1 byte and refuses anything beyond the cap.
 MAX_CATALOGUE_BYTES = 8 * 1024 * 1024
+
+# Hard caps on the persisted baseline.  Real state is four sorted id lists
+# (kilobytes); the byte cap matches one catalogue body and the count/length
+# caps are orders of magnitude beyond any real free catalogue, so only a
+# planted or corrupt file can trip them.
+MAX_STATE_BYTES = 8 * 1024 * 1024
+MAX_STATE_IDS_PER_SOURCE = 100_000
+MAX_STATE_ID_CHARS = 1024
 
 # openrouter ids the router accepts (same shape as config.check_free).
 OR_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free")
@@ -375,24 +392,98 @@ def allowlist(repo_root=None, live_config=None):
 # ------------------------------------------------------------ state + report
 
 
+def _reject_constant(name):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _reject_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def load_state(path):
-    """Load state.json.  Missing file = first run; corrupt/unreadable fails loud."""
+    """Load state.json.  Missing file = first run; corrupt/unreadable fails loud.
+
+    The baseline decides which ids count as newly appeared, so anything
+    this code could not have written is refused rather than trusted or
+    silently reset: planted symlink/hardlink/FIFO/non-regular files are
+    never followed or blocked on (``O_NOFOLLOW`` + ``O_NONBLOCK`` +
+    fstat), the read is bounded by MAX_STATE_BYTES, the JSON is strict
+    (UTF-8, no duplicate keys -- a second ``seen`` must not reset the
+    baseline -- no NaN/Infinity, deep nesting is WatchError not a
+    RecursionError crash), and the shape is validated (schema, known
+    sources only, bounded lists of unique ids that pass the same
+    ``_valid_id`` bar as catalogue ids).
+    """
     p = Path(path)
     try:
-        raw = p.read_text(encoding="utf-8")
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return {"schema": SCHEMA, "seen": {}}
     except OSError as exc:
-        raise WatchError(f"state file {p} could not be read ({type(exc).__name__})") from exc
+        raise WatchError(
+            f"state file {p} could not be read ({type(exc).__name__})") from exc
     try:
-        data = json.loads(raw)
-    except ValueError as exc:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise WatchError(
+                f"state file {p} could not be read (IsADirectoryError)")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise WatchError(
+                f"state file {p} is corrupt: not a private regular file")
+        if info.st_size > MAX_STATE_BYTES:
+            raise WatchError(
+                f"state file {p} is corrupt: over the "
+                f"{MAX_STATE_BYTES}-byte cap")
+        chunks, total = [], 0
+        while total <= MAX_STATE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_STATE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except WatchError:
+        raise
+    except OSError as exc:
+        raise WatchError(
+            f"state file {p} could not be read ({type(exc).__name__})") from exc
+    finally:
+        os.close(fd)
+    if total > MAX_STATE_BYTES:
+        raise WatchError(
+            f"state file {p} is corrupt: over the {MAX_STATE_BYTES}-byte cap")
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"),
+                          object_pairs_hook=_reject_duplicates,
+                          parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise WatchError(f"state file {p} is corrupt: invalid JSON") from exc
     if not isinstance(data, dict) or not isinstance(data.get("seen"), dict):
         raise WatchError(f"state file {p} is corrupt: missing 'seen' object")
     for name, ids in data["seen"].items():
-        if not isinstance(ids, list) or not all(isinstance(mid, str) for mid in ids):
-            raise WatchError(f"state file {p} is corrupt: seen[{name!r}] is not a list of ids")
+        if name not in SOURCES:
+            raise WatchError(
+                f"state file {p} is corrupt: unknown source {name!r}")
+        if not isinstance(ids, list) or len(ids) > MAX_STATE_IDS_PER_SOURCE:
+            raise WatchError(
+                f"state file {p} is corrupt: seen[{name!r}] is not a "
+                "bounded list of ids")
+        if not all(_valid_id(mid) and len(mid) <= MAX_STATE_ID_CHARS
+                   for mid in ids) or len(set(ids)) != len(ids):
+            raise WatchError(
+                f"state file {p} is corrupt: seen[{name!r}] is not a "
+                "list of ids this watcher could have written")
+    if data.get("schema") != SCHEMA:
+        raise WatchError(f"state file {p} is corrupt: unexpected schema")
+    if set(data) - {"schema", "run", "seen"}:
+        raise WatchError(f"state file {p} is corrupt: unknown top-level keys")
+    if "run" in data and not isinstance(data["run"], str):
+        raise WatchError(f"state file {p} is corrupt: 'run' is not a string")
     return data
 
 

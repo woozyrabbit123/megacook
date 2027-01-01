@@ -57,8 +57,10 @@ import http.client
 import http.server
 import json
 import os
+import math
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -774,9 +776,14 @@ class RemoteQueueWorker:
         self.model = model or "auto"
         self.cap = max(1, int(cap))
         self.accept_models = list(accept_models) if accept_models else None
-        self.llm_timeout = float(llm_timeout)
-        if not (self.llm_timeout > 0) or self.llm_timeout != self.llm_timeout:
-            raise ValueError("llm_timeout must be a positive number of seconds")
+        if isinstance(llm_timeout, bool) or not isinstance(llm_timeout, (int, float)):
+            raise ValueError("llm_timeout must be a finite positive number of seconds <= 3600")
+        try:
+            self.llm_timeout = float(llm_timeout)
+        except (OverflowError, ValueError):
+            raise ValueError("llm_timeout must be a finite positive number of seconds <= 3600") from None
+        if not (math.isfinite(self.llm_timeout) and 0 < self.llm_timeout <= 3600):
+            raise ValueError("llm_timeout must be a finite positive number of seconds <= 3600")
         self.poll_seconds = float(poll_seconds)
         self.out_dir = out_dir
         self.log = log
@@ -788,21 +795,41 @@ class RemoteQueueWorker:
             self.log(json.dumps(record))
 
     @staticmethod
-    def _deadline_opener(sockets):
-        """Build a no-proxy opener that publishes each live connection socket.
+    def _deadline_opener(sockets, deadline):
+        """Build a no-proxy opener bound to ONE absolute wall-clock deadline.
 
         urllib's ``timeout`` is a per-socket idle timeout, not a wall-clock
-        deadline.  Recording the live socket lets ``_chat`` cap every read to
-        the *remaining* budget and interrupt a stalled header/body read when
-        the deadline expires.
+        deadline.  Register each socket as soon as ``connect()`` returns so
+        connect/TLS/request-send/header phases are all bounded, bound each
+        socket's timeout to the *remaining* budget, and re-check the shared
+        deadline before every ``getresponse()`` (including every redirect hop).
         """
+        def _remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise LlmWallClockTimeout("llm wall-clock timeout exceeded")
+            return left
+
         def connection_class(base):
             class _DeadlineConnection(base):
-                def getresponse(self):
-                    resp = super().getresponse()
+                def connect(self):
+                    super().connect()
                     if self.sock is not None and self.sock not in sockets:
                         sockets.append(self.sock)
-                    return resp
+                        try:
+                            self.sock.settimeout(_remaining())
+                        except OSError:
+                            pass
+
+                def getresponse(self):
+                    _remaining()
+                    if self.sock is not None and self.sock not in sockets:
+                        sockets.append(self.sock)
+                    try:
+                        self.sock.settimeout(_remaining())
+                    except (OSError, AttributeError):
+                        pass
+                    return super().getresponse()
             return _DeadlineConnection
 
         http_conn = connection_class(http.client.HTTPConnection)
@@ -833,14 +860,18 @@ class RemoteQueueWorker:
 
         deadline = time.monotonic() + self.llm_timeout
         sockets = []
-        opener = self._deadline_opener(sockets)
+        opener = self._deadline_opener(sockets, deadline)
         expired = threading.Event()
 
         def _expire():
             expired.set()
             for sock in list(sockets):
                 try:
-                    sock.shutdown(socket.SHUT_RDWR)
+                    # On TLS sockets, shutdown() on the SSLSocket mutates
+                    # _sslobj from another thread while read1() uses it;
+                    # interrupt the underlying transport instead.
+                    raw = sock.sock if isinstance(sock, ssl.SSLSocket) else sock
+                    raw.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
@@ -872,7 +903,7 @@ class RemoteQueueWorker:
         timer.daemon = True
         timer.start()
         try:
-            with opener.open(req, timeout=self.llm_timeout) as resp:
+            with opener.open(req, timeout=max(0.001, deadline - time.monotonic())) as resp:
                 data = json.loads(_read_bounded(resp) or b"{}")
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:300].decode("utf-8", "replace")

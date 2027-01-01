@@ -288,7 +288,7 @@ def test_bwrap_argv_masks_home_and_clears_env(tmp_path):
     assert bind_pos > _pos("--tmpfs", "/tmp")
     assert bind_pos > _pos("--tmpfs", "/var/tmp")
     for sibling in sorted(Path("/home").iterdir()) if Path("/home").is_dir() else []:
-        if sibling.is_dir() and sibling != Path("/home/someone"):
+        if sibling.is_dir() and sibling != Path(home):
             assert bind_pos > _pos("--tmpfs", str(sibling)), sibling
     assert _pos("--ro-bind", "/", "/") == 1
     assert "--clearenv" in argv and "--unshare-pid" in argv and "--die-with-parent" in argv

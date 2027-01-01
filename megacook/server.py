@@ -14,6 +14,7 @@ import stat
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import monotonic
 from urllib.parse import urlsplit
 
 from .router import RequestError, Stream
@@ -31,6 +32,13 @@ NODE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 # Hermes runs at most 8 workers; excess local connections get 503 instead of
 # growing threads and memory without limit on a swap-full rig.
 MAX_CONNECTIONS = 32
+
+# Bounds on draining an excess (busy) connection before closing it. The drain
+# runs in the accept thread, so it must be capped in both bytes and total time:
+# a client that keeps sending (flood, or a drip inside the per-recv timeout)
+# must never stall accepting new connections after slots have freed up.
+MAX_BUSY_DRAIN_BYTES = 256 * 1024
+BUSY_DRAIN_SECONDS = 2.0
 
 # Config files are small; the reload watcher refuses to read anything larger
 # (or any non-regular file such as a FIFO, which would block the poll loop).
@@ -68,8 +76,18 @@ class Server(ThreadingHTTPServer):
                 # Close gracefully: drain what the client already sent so the
                 # 503 is delivered instead of being dropped by a TCP reset.
                 request.shutdown(socket.SHUT_WR)
-                while request.recv(65536):
-                    pass
+                deadline = monotonic() + BUSY_DRAIN_SECONDS
+                drained = 0
+                while drained < MAX_BUSY_DRAIN_BYTES:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    request.settimeout(remaining)
+                    chunk = request.recv(
+                        min(65536, MAX_BUSY_DRAIN_BYTES - drained))
+                    if not chunk:
+                        break
+                    drained += len(chunk)
             except OSError:
                 pass
             finally:

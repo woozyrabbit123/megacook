@@ -574,3 +574,68 @@ def test_serve_registers_signals_watcher_and_closes(router, tmp_path, monkeypatc
     watcher = watchers[0]
     assert watcher.started is True and watcher.stop_event.is_set() is True
     assert watcher.path == config_path
+
+
+class EndlessRequest(FakeRequest):
+    """Excess client that never stops sending (flood or slow drip)."""
+
+    def __init__(self, chunk=b"x" * 65536, on_recv=None):
+        super().__init__()
+        self.chunk = chunk
+        self.on_recv = on_recv
+        self.recv_calls = 0
+
+    def recv(self, size):
+        self.recv_calls += 1
+        if self.recv_calls > 1000:
+            raise RuntimeError("busy drain still running after 1000 recvs")
+        if self.on_recv is not None:
+            self.on_recv()
+        return self.chunk[:size]
+
+
+def _hold_all_slots(server):
+    held = 0
+    while server.slots.acquire(blocking=False):
+        held += 1
+    assert held == server_mod.MAX_CONNECTIONS
+    return held
+
+
+def test_server_busy_drain_is_byte_bounded(router):
+    server = make_server(router, port=0)
+    held = _hold_all_slots(server)
+    try:
+        fake = EndlessRequest()
+        server.process_request(fake, ("127.0.0.1", 1234))
+        assert fake.closed is True
+        assert fake.sent and b"503" in fake.sent[0]
+        # Bounded: at most the drain cap worth of full chunks, never endless.
+        assert fake.recv_calls * 65536 <= (
+            server_mod.MAX_BUSY_DRAIN_BYTES + 65536)
+    finally:
+        for _ in range(held):
+            server.slots.release()
+        server.server_close()
+
+
+def test_server_busy_drain_is_time_bounded_for_slow_drip(router, monkeypatch):
+    server = make_server(router, port=0)
+    held = _hold_all_slots(server)
+    clock = [1000.0]
+    # raising=False so this fails behaviourally (unbounded drain), not on a
+    # missing symbol, when run against pre-fix main.
+    monkeypatch.setattr(server_mod, "monotonic", lambda: clock[0], raising=False)
+    try:
+        # 1 byte per recv, each recv taking 0.75s of wall time: every recv is
+        # inside a 2s per-recv timeout, but the total drain must still stop.
+        fake = EndlessRequest(chunk=b"x",
+                              on_recv=lambda: clock.__setitem__(0, clock[0] + 0.75))
+        server.process_request(fake, ("127.0.0.1", 1234))
+        assert fake.closed is True
+        assert fake.recv_calls <= 4
+        assert clock[0] - 1000.0 <= server_mod.BUSY_DRAIN_SECONDS + 0.75
+    finally:
+        for _ in range(held):
+            server.slots.release()
+        server.server_close()

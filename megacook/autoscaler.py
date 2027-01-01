@@ -23,6 +23,18 @@ log = logging.getLogger("megacook")
 # Bounded grace for reaping a timed-out adapter command; see hooks.kill_and_reap.
 _REAP_TIMEOUT_SECONDS = 5.0
 
+# Adapter output is a single count (optionally wrapped in JSON): anything
+# beyond this is not a count, it is a flood. The HTTP transport already
+# capped reads at 1 MiB; the command transport and parse_count now refuse
+# the same bound instead of buffering/parsing unbounded output.
+MAX_ADAPTER_OUTPUT_BYTES = 1024 * 1024
+# Workers are capped at 32 by config; a queue/current count beyond this is
+# not a measurement, and letting it through would fabricate demand and
+# poison the persisted decision. Generous enough for any real queue.
+MAX_ADAPTER_COUNT = 10_000_000
+# /proc/meminfo is a few KiB; a larger "meminfo" is planted, not read.
+_MAX_MEMINFO_BYTES = 1024 * 1024
+
 
 class WorkerAdapter(Protocol):
     def queue_depth(self) -> int: ...
@@ -34,16 +46,46 @@ class AdapterNotConfigured(RuntimeError):
     pass
 
 
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"adapter JSON has duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise ValueError(f"adapter JSON constant {name} is not a count")
+
+
 def parse_count(raw: str, path: str = ""):
-    text = raw.strip()
+    if not isinstance(raw, str) or len(raw) > MAX_ADAPTER_OUTPUT_BYTES:
+        raise ValueError("adapter output exceeds the maximum size")
+    # Strict JSON: duplicate keys must not let a later value silently win,
+    # and NaN/Infinity are not counts.
+    value = json.loads(raw.strip(), object_pairs_hook=_strict_object,
+                       parse_constant=_reject_constant)
     if path:
-        value = json.loads(text)
         for part in path.split("."):
-            value = value[int(part)] if isinstance(value, list) else value[part]
-    else:
-        value = json.loads(text)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError("adapter must return a non-negative integer")
+            if not part:
+                raise ValueError("adapter json_path has an empty part")
+            if isinstance(value, list):
+                if not part.isascii() or not part.isdigit():
+                    raise ValueError("adapter json_path list index must be a plain index")
+                index = int(part)
+                if index >= len(value):
+                    raise ValueError("adapter json_path index out of range")
+                value = value[index]
+            elif isinstance(value, dict):
+                if part not in value:
+                    raise ValueError("adapter json_path key missing")
+                value = value[part]
+            else:
+                raise ValueError("adapter json_path traverses a scalar")
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not 0 <= value <= MAX_ADAPTER_COUNT):
+        raise ValueError("adapter must return a non-negative integer within bounds")
     return value
 
 
@@ -95,6 +137,8 @@ class GenericAdapter:
                 raise RuntimeError(f"adapter {name} timed out") from None
             if proc.returncode:
                 raise RuntimeError(f"adapter {name} exited with status {proc.returncode}")
+            if len(stdout) > MAX_ADAPTER_OUTPUT_BYTES:
+                raise RuntimeError(f"adapter {name} output exceeds the maximum size")
             return stdout
 
         if self.kind == "http":
@@ -119,7 +163,15 @@ class GenericAdapter:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
             with opener.open(req, timeout=self.timeout) as resp:
-                return resp.read(1024 * 1024).decode()
+                # Read cap + 1 and refuse beyond it: silently truncating at
+                # the cap could turn a flood into a plausible count.
+                body = resp.read(MAX_ADAPTER_OUTPUT_BYTES + 1)
+            if len(body) > MAX_ADAPTER_OUTPUT_BYTES:
+                raise RuntimeError(f"adapter {name} output exceeds the maximum size")
+            try:
+                return body.decode("utf-8")
+            except UnicodeDecodeError:
+                raise RuntimeError(f"adapter {name} output is not UTF-8") from None
         raise ValueError(f"unsupported adapter type {self.kind}")
 
     def queue_depth(self):
@@ -252,17 +304,50 @@ def read_memory_darwin(run=None):
 def read_memory(path="/proc/meminfo"):
     if path == "/proc/meminfo" and not Path(path).exists() and sys.platform == "darwin":
         return read_memory_darwin()
+    # Bounded, strict read: a planted meminfo must not flood memory, smuggle
+    # non-UTF-8, repeat a figure so the last line wins, use a unit other
+    # than kB (dividing it by 1024 would fabricate RAM), or report figures
+    # that cannot coexist (available > total, swap_free > swap_total) --
+    # each of those silently disables the RAM/swap brakes instead of
+    # engaging them.
+    with open(path, "rb") as fh:
+        raw = fh.read(_MAX_MEMINFO_BYTES + 1)
+    if len(raw) > _MAX_MEMINFO_BYTES:
+        raise RuntimeError(f"memory file {path} exceeds the maximum size")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError(f"invalid memory figure in {path}") from None
+    relevant = ("MemAvailable", "MemTotal", "SwapTotal", "SwapFree")
     values = {}
-    for line in Path(path).read_text().splitlines():
-        key, _, rest = line.partition(":")
+    for line in text.splitlines():
+        key, sep, rest = line.partition(":")
         parts = rest.split()
-        if parts:
-            try:
-                values[key] = int(parts[0]) / 1024.0
-            except (OverflowError, ValueError):
-                raise RuntimeError(f"invalid memory figure in {path}") from None
+        if not sep or not parts:
+            continue
+        if key in relevant:
+            if key in values:
+                raise RuntimeError(f"duplicate memory figure {key} in {path}")
+            if len(parts) != 2 or parts[1] != "kB":
+                raise RuntimeError(f"invalid memory figure in {path}")
+        try:
+            number = int(parts[0])
+        except ValueError:
+            raise RuntimeError(f"invalid memory figure in {path}") from None
+        if key in relevant and number < 0:
+            raise RuntimeError(f"invalid memory figure in {path}")
+        try:
+            values[key] = number / 1024.0
+        except OverflowError:
+            raise RuntimeError(f"invalid memory figure in {path}") from None
+        if not math.isfinite(values[key]):
+            raise RuntimeError(f"invalid memory figure in {path}")
     if "MemAvailable" not in values:
         raise RuntimeError("MemAvailable missing from /proc/meminfo")
+    if values.get("MemTotal", 0.0) > 0 and values["MemAvailable"] > values["MemTotal"]:
+        raise RuntimeError("MemAvailable exceeds MemTotal")
+    if values.get("SwapFree", 0.0) > values.get("SwapTotal", 0.0):
+        raise RuntimeError("SwapFree exceeds SwapTotal")
     return {
         "available_mb": values["MemAvailable"],
         "total_mb": values.get("MemTotal", 0.0),
@@ -309,7 +394,8 @@ class Autoscaler:
             depth = self.adapter.queue_depth()
             current = self.adapter.current_workers()
             for value in (depth, current):
-                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                if (isinstance(value, bool) or not isinstance(value, int)
+                        or not 0 <= value <= MAX_ADAPTER_COUNT):
                     raise ValueError("adapter returned an invalid count")
             mem = self.memory()
             # Validate the memory figures like the adapter counts: a
@@ -324,6 +410,14 @@ class Autoscaler:
                     continue
                 if not _is_finite_non_negative(mem.get(key)):
                     raise ValueError(f"memory figure {key} is invalid")
+            # Internally inconsistent figures fail closed too: available
+            # beyond total makes the RAM-brake fraction negative (brake
+            # never engages) and swap_free beyond swap_total hides swap
+            # pressure. total_mb == 0/absent stays "unknown" as before.
+            if mem.get("total_mb") and mem["available_mb"] > mem["total_mb"]:
+                raise ValueError("memory figure available_mb exceeds total_mb")
+            if mem["swap_free_mb"] > mem["swap_total_mb"]:
+                raise ValueError("memory figure swap_free_mb exceeds swap_total_mb")
         except Exception:
             self.reset()
             raise

@@ -9,7 +9,9 @@
     { "id": "x02-streak-month-boundary", "desc": "streak counts consecutive days across a month boundary in UTC+9", "tests": ["x02: streak counts consecutive days across a month boundary"] },
     { "id": "x02-streak-yesterday-grace", "desc": "streak stays alive when today is unticked but yesterday is ticked", "tests": ["x02: streak stays alive when today is unticked but yesterday is ticked"] },
     { "id": "x02-completion-rate-tz", "desc": "completionRate window is correct in a UTC+9 timezone", "tests": ["x02: completionRate window is correct in a UTC+9 timezone"] },
-    { "id": "x02-summary-streak-tz", "desc": "summary longestStreak is correct in a UTC+9 timezone", "tests": ["x02: summary longestStreak is correct in a UTC+9 timezone"] }
+    { "id": "x02-summary-streak-tz", "desc": "summary longestStreak is correct in a UTC+9 timezone", "tests": ["x02: summary longestStreak is correct in a UTC+9 timezone"] },
+    { "id": "x02-tz-america-new-york", "desc": "date arithmetic is timezone-independent behind UTC (America/New_York, incl. 2026-03-08 DST spring-forward)", "tests": ["x02: date arithmetic is timezone-independent in America/New_York"] },
+    { "id": "x02-tz-pacific-kiritimati", "desc": "date arithmetic is timezone-independent at UTC+14 (Pacific/Kiritimati), so a hardcoded UTC+9 correction fails", "tests": ["x02: date arithmetic is timezone-independent in Pacific/Kiritimati"] }
   ],
   "regression": { "id": "x02-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",

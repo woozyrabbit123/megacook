@@ -64,6 +64,7 @@ MAX_TEST_TIMEOUT = 604800.0  # 7 days, matching the CLI duration cap
 MAX_STATE_BYTES = 8 * 1024 * 1024
 _ROW_STATUSES = ("pending", "running", "completed", "failed", "blocked")
 _STATE_STATUSES = ("running", "passed", "failed")
+STATUS_REPORT_NAME = "status-report.md"
 JUNK_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache")
 _GIT_IDENTITY = ("-c", "user.name=megacook-vibe", "-c", "user.email=vibe@localhost",
                  "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
@@ -750,6 +751,301 @@ def require_acceptance_gate(plan_dir) -> dict:
         raise VibeBuildError("vibe acceptance gate failed: "
                              + "; ".join(gate["reasons"][:8]))
     return gate
+# Shareable Markdown status / acceptance report
+# ---------------------------------------------------------------------------
+# ``vibe status`` is terminal/JSON only, which is awkward to share or archive.
+# The renderer below turns plan state into one self-contained Markdown file:
+# waves, per-task status, declared tests, acceptance proof and failures.
+# Everything interpolated comes from model/worker output or on-disk JSON, so
+# it is treated as untrusted: control characters are stripped, Markdown and
+# HTML metacharacters are escaped, fields are length-bounded, and local
+# filesystem paths (plan dir, repo) are deliberately omitted.  The passed
+# verdict is recomputed from task + acceptance results, never trusted from
+# a status string alone.
+
+_MD_ESCAPE = str.maketrans({c: "\\" + c for c in "\\`*_[]|#!~"})
+
+
+def _clean(value, limit=500) -> str:
+    """One-line, control-free, length-bounded text from an untrusted value."""
+    text = "" if value is None else str(value)
+    text = "".join(" " if c in "\t\n\r" else c for c in text
+                   if c in "\t\n\r" or (ord(c) >= 0x20 and ord(c) != 0x7f))
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit].rstrip() + " … [truncated]"
+    return text
+
+
+def _md(value, limit=500) -> str:
+    """Escaped inline Markdown prose (no links, HTML, headings or tables)."""
+    text = _clean(value, limit).replace("&", "&amp;") \
+        .replace("<", "&lt;").replace(">", "&gt;")
+    return text.translate(_MD_ESCAPE) or "—"
+
+
+def _code(value, limit=300) -> str:
+    """Inline code span; backticks/newlines cannot break out of it."""
+    text = _clean(value, limit).replace("`", "'") \
+        .replace("<", "‹").replace(">", "›")
+    return f"`{text}`" if text else "—"
+
+
+def _code_list(values, limit=50) -> str:
+    if not isinstance(values, (list, tuple)):
+        return "—"
+    items = [_code(v) for v in list(values)[:limit]]
+    if len(values) > limit:
+        items.append(f"… [{len(values) - limit} more, truncated]")
+    return ", ".join(items) or "—"
+
+
+def _fence(value, limit=1000) -> list[str]:
+    """Fenced block whose fence outruns any backtick run in the content."""
+    text = "" if value is None else str(value)
+    text = "".join(c for c in text
+                   if c in "\t\n" or (ord(c) >= 0x20 and ord(c) != 0x7f))
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "\n… [truncated]"
+    longest = max((len(m.group()) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [fence, text, fence] if text else []
+
+
+def _load_json_object(path: Path, name: str) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise VibeBuildError(f"{name} is unreadable: {e}") from e
+    if not isinstance(data, dict):
+        raise VibeBuildError(f"{name} must contain a JSON object")
+    return data
+
+
+def _attempts(row: dict) -> int:
+    value = row.get("attempts")
+    return value if isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0 else 0
+
+
+def render_status_report(plan_dir) -> str:
+    """Render a shareable Markdown status/acceptance report for a plan.
+
+    Pure: reads the validated plan plus ``build-state.json`` /
+    ``build-report.json`` when present and returns Markdown.  Corrupt state
+    or report JSON raises ``VibeBuildError`` rather than rendering a guess;
+    a plan that was never built renders as pending / not run.
+    """
+    plan = Path(plan_dir).expanduser()
+    spec, tasks, waves = load_plan(plan)
+    state = _load_json_object(plan / STATE_NAME, STATE_NAME) or {}
+    report = _load_json_object(plan / REPORT_NAME, REPORT_NAME) or {}
+    state_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    report_tasks = report.get("tasks") if isinstance(report.get("tasks"), dict) else {}
+
+    rows: dict[str, dict] = {}
+    for task in tasks:
+        row = {}
+        for source in (report_tasks.get(task["id"]), state_tasks.get(task["id"])):
+            if isinstance(source, dict):
+                row.update(source)
+        row.setdefault("status", "pending")
+        rows[task["id"]] = row
+    unknown = sorted((set(state_tasks) | set(report_tasks))
+                     - {t["id"] for t in tasks})
+
+    # Acceptance proof, recomputed: a check passes only when every mapped
+    # test has a recorded passing result in the build report.
+    proof = report.get("acceptance") if isinstance(
+        report.get("acceptance"), dict) else {}
+    checks = []
+    tests_run = tests_passed = tests_total = 0
+    for ac in spec.get("acceptance") or []:
+        recorded = proof.get(ac["id"]) if isinstance(
+            proof.get(ac["id"]), dict) else {}
+        recorded_tests = recorded.get("tests") if isinstance(
+            recorded.get("tests"), dict) else {}
+        mapped = [t for t in (ac.get("tests") or []) if isinstance(t, str)]
+        test_rows = []
+        for test_id in mapped + [t for t in recorded_tests if t not in mapped]:
+            result = recorded_tests.get(test_id)
+            result = result if isinstance(result, dict) else None
+            test_rows.append((test_id, result))
+            if test_id in mapped:
+                tests_total += 1
+                if result is not None:
+                    tests_run += 1
+                    tests_passed += bool(result.get("ok"))
+        ok = bool(mapped) and all(
+            isinstance(recorded_tests.get(t), dict)
+            and recorded_tests[t].get("ok") for t in mapped)
+        checks.append({"id": ac["id"], "statement": ac.get("statement"),
+                       "ok": ok, "ran": bool(recorded_tests),
+                       "tests": test_rows})
+
+    status = _clean(state.get("status") or report.get("status")
+                    or "not-started", 60)
+    completed = sum(r["status"] == "completed" for r in rows.values())
+    checks_passed = sum(c["ok"] for c in checks)
+    verdict_passed = (status == "passed" and completed == len(tasks)
+                      and bool(checks) and checks_passed == len(checks))
+
+    lines = [f"# Vibe status report: {_md(spec.get('title'), 200)}", ""]
+    if spec.get("summary"):
+        lines += [_md(spec["summary"], 1000), ""]
+    lines += ["## Summary", "",
+              f"- **Verdict:** {'PASSED' if verdict_passed else 'not passed'}",
+              f"- **Build status:** {_md(status, 60)}",
+              f"- **Tasks completed:** {completed}/{len(tasks)}",
+              f"- **Acceptance checks passed:** {checks_passed}/{len(checks)}",
+              f"- **Acceptance tests passed:** {tests_passed}/{tests_total} "
+              f"({tests_run} run)"]
+    for label, value in (("Branch", state.get("branch") or report.get("branch")),
+                         ("Base commit", state.get("base_commit")
+                          or report.get("base_commit")),
+                         ("Integration commit", report.get("integration_commit")),
+                         ("Updated", state.get("updated_at")),
+                         ("Finished", report.get("finished_at"))):
+        if value:
+            lines.append(f"- **{label}:** {_code(value)}")
+    recovered = state.get("recovered_interrupted") \
+        or report.get("recovered_interrupted")
+    if isinstance(recovered, list) and recovered:
+        lines.append("- **Recovered after interruption:** "
+                     + _code_list(recovered))
+    if unknown:
+        lines.append("- **Unknown task ids in build state:** "
+                     + _code_list(unknown))
+    lines.append("")
+
+    lines += ["## Waves", ""]
+    for i, wave in enumerate(waves, 1):
+        lines.append(f"- **Wave {i}:** " + _code_list(wave))
+    lines.append("")
+
+    lines += ["## Tasks", "",
+              "| Task | Title | Status | Attempts | Declared test |",
+              "| --- | --- | --- | ---: | --- |"]
+    for task in tasks:
+        row = rows[task["id"]]
+        lines.append(
+            f"| {_code(task['id'])} | {_md(task['title'], 200)} "
+            f"| {_md(row['status'], 60)} | {_attempts(row)} "
+            f"| {_code(task['test'])} |")
+    lines.append("")
+    for task in tasks:
+        row = rows[task["id"]]
+        lines += [f"### {_code(task['id'])} — {_md(task['title'], 200)}", "",
+                  f"- **Status:** {_md(row['status'], 60)} "
+                  f"(attempts: {_attempts(row)})",
+                  f"- **Depends on:** {_code_list(task['depends_on'])}",
+                  f"- **Files:** {_code_list(task['files'])}",
+                  f"- **Declared test:** {_code(task['test'])}",
+                  f"- **Acceptance:** {_code_list(task['acceptance'])}"]
+        for label, key in (("Model", "model"), ("Commit", "commit"),
+                           ("Integrated commit", "integrated_commit")):
+            if row.get(key):
+                lines.append(f"- **{label}:** {_code(row[key])}")
+        if row.get("changed"):
+            lines.append(f"- **Changed:** {_code_list(row['changed'])}")
+        if row.get("error"):
+            lines.append(f"- **Error:** {_md(row['error'], 2000)}")
+        lines.append("")
+
+    lines += ["## Acceptance proof", ""]
+    for check in checks:
+        state_word = "passed" if check["ok"] else \
+            ("failed" if check["ran"] else "not run")
+        lines += [f"### {_code(check['id'])} — {state_word}", "",
+                  _md(check["statement"], 1000), ""]
+        for test_id, result in check["tests"]:
+            if result is None:
+                lines.append(f"- {_code(test_id)}: not run")
+                continue
+            rc = result.get("rc")
+            rc_text = f"rc={rc}" if isinstance(rc, int) \
+                and not isinstance(rc, bool) else "rc=unknown"
+            lines.append(f"- {_code(test_id)}: "
+                         f"{'passed' if result.get('ok') else 'failed'} "
+                         f"({rc_text})")
+            lines += _fence(result.get("output_tail")
+                            or result.get("output"))
+        lines.append("")
+
+    lines += ["## Failures", ""]
+    failures = []
+    for task in tasks:
+        row = rows[task["id"]]
+        if row["status"] in ("failed", "blocked") or row.get("error"):
+            failures.append(f"- **Task {_code(task['id'])}** "
+                            f"({_md(row['status'], 60)}): "
+                            f"{_md(row.get('error') or 'no error recorded', 2000)}")
+    for check in checks:
+        for test_id, result in check["tests"]:
+            if result is not None and not result.get("ok"):
+                failures.append(f"- **Acceptance {_code(check['id'])}** test "
+                                f"{_code(test_id)} failed")
+    lines += failures or ["No failures recorded."]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def export_status_report(plan_dir, out_path=None) -> Path:
+    """Write :func:`render_status_report` to a new Markdown file.
+
+    Defaults to ``status-report.md`` inside the plan directory.  Refuses to
+    overwrite anything and refuses symlinks: an existing destination (file,
+    directory or dangling symlink), a symlinked explicit parent directory,
+    or a missing parent all raise ``VibeBuildError`` and write nothing.
+    The file is created ``O_EXCL | O_NOFOLLOW`` under a pinned parent
+    directory fd, mode 644 so it can be shared as-is.
+    """
+    plan = Path(plan_dir).expanduser()
+    explicit = out_path is not None
+    dest = Path(out_path).expanduser() if explicit else plan / STATUS_REPORT_NAME
+    if not dest.name or dest.name in (".", ".."):
+        raise VibeBuildError(f"invalid report destination: {dest}")
+    parent = dest.parent if str(dest.parent) else Path(".")
+    if explicit and parent.is_symlink():
+        raise VibeBuildError(f"refusing symlinked report directory: {parent}")
+    if not parent.is_dir():
+        raise VibeBuildError(f"report directory does not exist: {parent}")
+    if os.path.lexists(dest):
+        raise VibeBuildError(f"refusing to overwrite existing file: {dest}")
+    text = render_status_report(plan)  # render first: no partial file on error
+    flags = os.O_DIRECTORY | (os.O_NOFOLLOW if explicit else 0)
+    try:
+        parent_fd = os.open(parent, flags)
+    except OSError as e:
+        raise VibeBuildError(f"cannot open report directory {parent}: {e}") from e
+    try:
+        try:
+            fd = os.open(dest.name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o644, dir_fd=parent_fd)
+        except FileExistsError:
+            raise VibeBuildError(
+                f"refusing to overwrite existing file: {dest}") from None
+        except OSError as e:
+            raise VibeBuildError(f"cannot create report {dest}: {e}") from e
+        try:
+            os.fchmod(fd, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            try:
+                os.unlink(dest.name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(parent_fd)
+    return dest
 
 
 # ---------------------------------------------------------------------------

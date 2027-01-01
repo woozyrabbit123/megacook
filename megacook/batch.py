@@ -782,7 +782,18 @@ def _prepare_state(state_dir, identity, *, new_batch, order):
     lock = _acquire_lock(state_dir)
     try:
         existing = None
-        if (state_dir / MANIFEST_NAME).exists():
+        manifest_path = state_dir / MANIFEST_NAME
+        if new_batch and manifest_path.is_dir() and not manifest_path.is_symlink():
+            # --new-batch discards the checkpoint, but never a directory
+            # tree planted at the manifest path.
+            raise BatchError(f"batch checkpoint manifest in {state_dir} is a "
+                             "directory; refusing to discard it")
+        if not new_batch and manifest_path.exists():
+            # With --new-batch the old checkpoint is discarded unread:
+            # a corrupt/unknown-format manifest (crash mid-write, another
+            # version) must not block the documented way out.  The atomic
+            # manifest write below replaces the file/symlink/FIFO itself
+            # without following it.
             existing = load_manifest(state_dir)
         if existing is not None and not new_batch:
             for field, value in identity.items():

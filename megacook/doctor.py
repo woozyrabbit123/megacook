@@ -22,9 +22,12 @@ import math
 import os
 import platform
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 import unicodedata
 from pathlib import Path
@@ -64,6 +67,11 @@ _NVIDIA_PROC = "/proc/driver/nvidia/version"
 # into the terminal/JSON report and the £0 local-model tier sizing.  Bound
 # it and refuse forged fields rather than carrying them into the report.
 _GPU_MAX_OUTPUT_CHARS = 65_536
+# The capture itself is bounded at the same size in bytes (real nvidia-smi
+# CSV is ASCII, so this never cuts a legitimate report): reading cap+1
+# bytes is enough to prove overflow without buffering a flood.
+_GPU_MAX_OUTPUT_BYTES = _GPU_MAX_OUTPUT_CHARS
+_GPU_TIMEOUT_S = 5.0
 _GPU_MAX_DEVICES = 128
 _GPU_MAX_NAME_CHARS = 128
 _GPU_MAX_DRIVER_CHARS = 64
@@ -268,28 +276,176 @@ def _parse_vram_mb(value):
     return number if 0 < number <= _GPU_MAX_VRAM_MB else None
 
 
-def probe_gpu(which=shutil.which, run=subprocess.run, exists=os.path.exists, read_text=None) -> dict:
+class _GpuCaptureError(Exception):
+    """Bounded-capture failure carrying the report's error label."""
+
+    def __init__(self, label: str):
+        super().__init__(label)
+        self.label = label
+
+
+def _kill_gpu_group(proc) -> None:
+    """SIGKILL the probe's whole process group and reap the leader.
+
+    The tool runs in its own session, so its pid is the group id: killing
+    the group also takes pipe-holding grandchildren, which killing only
+    the leader would leave behind.  Never raises.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _capture_gpu_stdout(smi) -> tuple[int, str]:
+    """Run nvidia-smi with bounded capture; return (returncode, stdout).
+
+    ``capture_output=True`` buffered and decoded all of stdout *and*
+    stderr before any size check, so a flooding tool ballooned doctor's
+    memory first and was refused second, and a grandchild holding the
+    stdout pipe blocked the probe to timeout and discarded a valid
+    device.  Here stdin/stderr are DEVNULL (stderr is never inspected),
+    stdout is read at most cap+1 bytes against a monotonic deadline, and
+    the process group is killed on overflow, on timeout, and once the
+    leader exits (draining what it already wrote first).  Decoding is
+    strict UTF-8, fail closed.  Raises _GpuCaptureError with the report
+    label, or the OSError from spawning.
+    """
+    proc = subprocess.Popen(
+        [smi, *_GPU_QUERY],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + _GPU_TIMEOUT_S
+    selector = selectors.DefaultSelector()
+    try:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_gpu_group(proc)
+                raise _GpuCaptureError("TimeoutExpired")
+            chunk = None
+            if selector.select(min(remaining, 0.05)):
+                try:
+                    chunk = os.read(
+                        fd, min(65_536, _GPU_MAX_OUTPUT_BYTES + 1 - total))
+                except BlockingIOError:
+                    chunk = None
+                except InterruptedError:
+                    continue
+                if chunk == b"":
+                    break  # EOF: every pipe holder has closed stdout
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > _GPU_MAX_OUTPUT_BYTES:
+                        _kill_gpu_group(proc)
+                        raise _GpuCaptureError("output too large")
+                    continue
+            if proc.poll() is not None:
+                # Leader exited but a grandchild may hold the pipe open,
+                # so EOF may never come.  Drain what the leader already
+                # wrote (pipe buffer), then kill the group instead of
+                # blocking to the deadline and discarding the device.
+                while True:
+                    try:
+                        chunk = os.read(
+                            fd, min(65_536, _GPU_MAX_OUTPUT_BYTES + 1 - total))
+                    except InterruptedError:
+                        continue
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > _GPU_MAX_OUTPUT_BYTES:
+                        _kill_gpu_group(proc)
+                        raise _GpuCaptureError("output too large")
+                _kill_gpu_group(proc)
+                break
+        if proc.returncode is None:
+            # EOF but the leader is still running (closed stdout, then
+            # hung): it gets only the rest of the deadline.
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _kill_gpu_group(proc)
+                raise _GpuCaptureError("TimeoutExpired") from None
+            _kill_gpu_group(proc)
+        else:
+            # EOF with the leader already reaped: still kill the group so
+            # a grandchild that closed stdout cannot outlive the probe.
+            _kill_gpu_group(proc)
+    except _GpuCaptureError:
+        raise
+    except BaseException:
+        _kill_gpu_group(proc)
+        raise
+    finally:
+        selector.close()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    try:
+        stdout = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise _GpuCaptureError("unreadable output") from None
+    return proc.returncode, stdout
+
+
+def probe_gpu(which=shutil.which, run=None, exists=os.path.exists, read_text=None) -> dict:
     """Detect an NVIDIA GPU without requiring one.  Never raises.
 
-    Tool output is untrusted (the binary comes from PATH): output size,
-    device count and field lengths are bounded, every field must be clean
-    printable text, and a malformed row is refused rather than reported.
-    One forged row does not hide a clean device on the next line.
+    Tool output is untrusted (the binary comes from PATH): the capture
+    itself is bounded (see _capture_gpu_stdout), device count and field
+    lengths are bounded, every field must be clean printable text, and a
+    malformed row is refused rather than reported.  One forged row does
+    not hide a clean device on the next line.
+
+    ``run`` is an injection seam for tests: passing a callable uses it
+    (with the post-capture bounds below still applied); the default, and
+    an explicit ``subprocess.run``, take the bounded-capture path.
     """
     try:
         smi = which("nvidia-smi")
     except Exception:
         smi = None
     if smi:
-        try:
-            res = run([smi, *_GPU_QUERY], capture_output=True, text=True, timeout=5)
-        except Exception as e:  # timeout, permission, missing binary
-            return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
-        if getattr(res, "returncode", None) != 0:
-            code = res.returncode
-            label = code if isinstance(code, int) and not isinstance(code, bool) else "unknown"
+        if run is None or run is subprocess.run:
+            try:
+                returncode, stdout = _capture_gpu_stdout(smi)
+            except _GpuCaptureError as e:
+                return {"available": False, "tool": "nvidia-smi", "error": e.label}
+            except Exception as e:  # permission, missing binary
+                return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
+        else:
+            try:
+                res = run([smi, *_GPU_QUERY], capture_output=True, text=True,
+                          timeout=_GPU_TIMEOUT_S)
+            except Exception as e:  # timeout, permission, missing binary
+                return {"available": False, "tool": "nvidia-smi", "error": type(e).__name__}
+            returncode = getattr(res, "returncode", None)
+            stdout = getattr(res, "stdout", None)
+        if returncode != 0:
+            label = returncode if isinstance(returncode, int) and not isinstance(returncode, bool) else "unknown"
             return {"available": False, "tool": "nvidia-smi", "error": f"exit {label}"}
-        stdout = getattr(res, "stdout", None)
         if not isinstance(stdout, str):
             return {"available": False, "tool": "nvidia-smi", "error": "unreadable output"}
         if len(stdout) > _GPU_MAX_OUTPUT_CHARS:

@@ -454,3 +454,158 @@ def test_router_client_quota_and_kill_switch_errors_hide_body():
         assert exc.value.code == "redirect_refused"
     finally:
         router.close()
+
+
+# ---------------------------------------------------------------------------
+# Corrupt checkpoint manifest schema (#303): fail closed with BatchError
+# ---------------------------------------------------------------------------
+
+def _write_manifest(tmp_path, manifest):
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / "manifest.json").write_text(
+        manifest if isinstance(manifest, str) else json.dumps(manifest))
+    return state
+
+
+def _valid_manifest(**overrides):
+    manifest = {"version": 1, "kind": "run", "status": "paused",
+                "order": ['"a"', '"b"'],
+                "results": {'"a"': {"status": "ok", "model": "fake/free-1",
+                                     "result": "done"}},
+                "calls_made": 1, "max_calls": 10, "out": "/tmp/out.jsonl"}
+    manifest.update(overrides)
+    return manifest
+
+
+_CORRUPT_MANIFESTS = [
+    # The shapes verified in #303.
+    {"version": 1, "results": "oops", "order": [1]},
+    {"version": 1, "results": {}, "order": [1], "calls_made": "many"},
+    _valid_manifest(order={"a": 1}),
+    _valid_manifest(order="ab"),
+    _valid_manifest(order=2),
+    _valid_manifest(order=[1, 2]),
+    _valid_manifest(results=[]),
+    _valid_manifest(results=3),
+    _valid_manifest(results=None),
+    _valid_manifest(order=None),
+    # Counters: bool/float/negative/string all corrupt.
+    _valid_manifest(calls_made=True),
+    _valid_manifest(calls_made=1.5),
+    _valid_manifest(calls_made=-1),
+    _valid_manifest(max_calls="10"),
+    _valid_manifest(max_calls=False),
+    _valid_manifest(max_calls=10.0),
+    _valid_manifest(max_calls=-5),
+    # status/kind must be strings when present.
+    _valid_manifest(status=123),
+    _valid_manifest(status=None),
+    _valid_manifest(kind=["run"]),
+    _valid_manifest(kind=7),
+    # Result rows must be objects with a writer-emitted status.
+    _valid_manifest(results={'"a"': "ok"}),
+    _valid_manifest(results={'"a"': None}),
+    _valid_manifest(results={'"a"': ["ok"]}),
+    _valid_manifest(results={'"a"': {"model": "m", "result": "x"}}),
+    _valid_manifest(results={'"a"': {"status": 1, "result": "x"}}),
+    _valid_manifest(results={'"a"': {"status": "pending", "result": None}}),
+    _valid_manifest(results={'"a"': {"status": "ok", "result": 42}}),
+    _valid_manifest(results={'"a"': {"status": "ok", "model": 42, "result": "x"}}),
+    _valid_manifest(results={'"a"': {"status": "error", "error": 42}}),
+    # Non-finite counters (json.loads accepts NaN/Infinity literals).
+    '{"version": 1, "results": {}, "order": [], "calls_made": NaN}',
+    '{"version": 1, "results": {}, "order": [], "max_calls": Infinity}',
+    # Version must be the integer 1, not True/"1".
+    _valid_manifest(version=True),
+    _valid_manifest(version="1"),
+    _valid_manifest(version=2),
+]
+
+
+@pytest.mark.parametrize("manifest", _CORRUPT_MANIFESTS)
+def test_corrupt_manifest_fails_cleanly_everywhere(tmp_path, manifest):
+    state = _write_manifest(tmp_path, manifest)
+    for call in (batch.load_manifest, batch.batch_status, batch.cancel_batch):
+        with pytest.raises(BatchError, match="corrupt|unknown format"):
+            call(state)
+    # A refused cancel must not leave a cancel marker behind.
+    assert not (state / "cancel").exists()
+
+
+def test_corrupt_manifest_never_fabricates_status_totals(tmp_path):
+    # order as a dict/string used to be silently counted by length.
+    for order in ({"a": 1, "b": 2}, "abc"):
+        state = _write_manifest(tmp_path, _valid_manifest(order=order))
+        with pytest.raises(BatchError, match="corrupt"):
+            batch.batch_status(state)
+
+
+def test_oversized_manifest_refused_before_parsing(tmp_path, monkeypatch):
+    monkeypatch.setattr(batch, "MAX_MANIFEST_BYTES", 256, raising=False)
+    state = _write_manifest(tmp_path, _valid_manifest(pad="x" * 512))
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.batch_status(state)
+    # A manifest within the cap still loads.
+    state = _write_manifest(tmp_path, {"version": 1})
+    assert batch.load_manifest(state) == {"version": 1}
+
+
+def test_minimal_and_writer_manifests_still_load(tmp_path):
+    state = _write_manifest(tmp_path, {"version": 1})
+    status = batch.batch_status(state)
+    assert status["status"] == "unknown" and status["total"] == 0
+    assert status["calls_made"] == 0 and status["max_calls"] is None
+
+    state = _write_manifest(tmp_path, _valid_manifest())
+    assert batch.load_manifest(state)["calls_made"] == 1
+    status = batch.batch_status(state)
+    assert status["total"] == 2 and status["completed"] == 1
+    assert status["pending"] == 1 and status["calls_made"] == 1
+
+
+def test_real_run_manifest_round_trips_and_corrupt_resume_refused(tmp_path):
+    inp, prompt, out = write_inputs(
+        tmp_path, [{"id": "a", "text": "x"}, {"id": "b", "text": "y"}])
+    state = batch.default_state_dir(out)
+    summary = batch.run_records(inp, prompt, out, FakeClient(),
+                                concurrency=1, max_calls=1)
+    assert summary["status"] == "paused" and summary["completed"] == 1
+    # The manifest a real run wrote loads and reports exactly as before.
+    assert batch.load_manifest(state)["calls_made"] == 1
+    assert batch.batch_status(state)["completed"] == 1
+
+    # Corrupt the call counter: resume must refuse up front with BatchError,
+    # never crash mid-run with TypeError, and never call the model.
+    manifest = json.loads((state / "manifest.json").read_text())
+    manifest["calls_made"] = "many"
+    (state / "manifest.json").write_text(json.dumps(manifest))
+    client = FakeClient()
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.resume_batch(state, client, concurrency=1)
+    assert not client.calls
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.batch_status(state)
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.cancel_batch(state)
+    assert not (state / "cancel").exists()
+
+    # Repairing the counter lets the same checkpoint resume and finish.
+    manifest["calls_made"] = 1
+    (state / "manifest.json").write_text(json.dumps(manifest))
+    summary = batch.resume_batch(state, FakeClient(), concurrency=1, max_calls=10)
+    assert summary["status"] == "complete" and summary["completed"] == 2
+
+
+def test_resume_manifest_missing_identity_fails_cleanly(tmp_path):
+    for manifest in ({"version": 1, "kind": "run", "results": {}, "order": []},
+                     {"version": 1, "kind": "document", "results": {}, "order": []},
+                     {"version": 1, "kind": "run", "input": 3,
+                      "prompt_file": "p", "out": "o", "results": {}, "order": []}):
+        state = _write_manifest(tmp_path, manifest)
+        client = FakeClient()
+        with pytest.raises(BatchError, match="corrupt|resumable"):
+            batch.resume_batch(state, client)
+        assert not client.calls

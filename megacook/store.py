@@ -107,13 +107,28 @@ def month_window(now: float, tz: str = "UTC") -> tuple[float, float]:
     return start.timestamp(), end.timestamp()
 
 
+# Longest plausible upstream Retry-After: 366 days covers any daily or
+# monthly quota reset with a wide margin. Beyond that the header is
+# malformed (buggy or hostile upstream), not a real reset time.
+MAX_RETRY_AFTER_SECONDS = 366 * 86400.0
+
+
 def parse_retry_after(value, now: float) -> float:
+    """Seconds to wait per an upstream Retry-After, or 0.0 if unusable.
+
+    NaN/inf already returned 0.0 so the capped computed backoff applies;
+    absurd finite magnitudes and far-future HTTP-dates get the same
+    treatment. Honouring them would persist an effectively-permanent
+    cooldown in ``Store.cool`` and silently park a free lane forever.
+    Plausible values (up to 366 days) are honoured exactly, so we never
+    retry before a real quota reset.
+    """
     if value is None:
         return 0.0
     value = str(value).strip()
     try:
         n = float(value)
-        if math.isfinite(n):
+        if math.isfinite(n) and n <= MAX_RETRY_AFTER_SECONDS:
             return max(0.0, n)
         return 0.0
     except ValueError:
@@ -122,7 +137,10 @@ def parse_retry_after(value, now: float) -> float:
         d = parsedate_to_datetime(value)
         if d.tzinfo is None:
             d = d.replace(tzinfo=ZoneInfo("UTC"))
-        return max(0.0, d.timestamp() - now)
+        seconds = d.timestamp() - now
+        if seconds > MAX_RETRY_AFTER_SECONDS:
+            return 0.0
+        return max(0.0, seconds)
     except (TypeError, ValueError, OverflowError):
         return 0.0
 

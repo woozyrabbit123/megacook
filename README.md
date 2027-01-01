@@ -126,7 +126,12 @@ megacook vibe check ./vibe-demo
 `vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
 summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
 check maps to a test and no two tasks in a wave write the same file
-(`OK: ./vibe-demo: ...`). With no key at all there is nothing for the router to route:
+(`OK: ./vibe-demo: ...`). `megacook vibe build ./vibe-demo --repo <git-repo>` then executes
+the plan: dependency waves run in parallel in per-task sandboxed git worktrees, out-of-scope
+edits are rejected, declared tests run in the sandbox, and successful tasks land on a
+dedicated local `vibe-build/...` branch with resume state and a private acceptance report
+in the plan directory — your current branch and working tree are never touched, and nothing
+is pushed. `megacook vibe status ./vibe-demo` shows the persisted per-task state. With no key at all there is nothing for the router to route:
 `vibe plan` fails with `router HTTP 400 for intake` (`no free model answered`). For a
 credential-free smoke test, declare a local OpenAI-compatible stub under
 `[extra_providers]` (plain `http://127.0.0.1` is allowed for loopback; see

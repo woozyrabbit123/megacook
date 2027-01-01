@@ -261,6 +261,45 @@ directory to check.
 megacook vibe check ~/.local/state/megacook/vibe/<run-id>
 ```
 
+## megacook vibe build
+
+`megacook vibe build <plan-dir> --repo <git-repo>` executes a vibe plan. It
+revalidates the plan and refuses to run when the plan is invalid, the target
+repository has uncommitted changes, bubblewrap is missing, or the kill switch
+is active. Each dependency wave runs in parallel (up to `--max-parallel`,
+default 4), every task in its own git worktree based on the completed
+previous wave, using the sandboxed free-model worker (`--worker-cmd` runs a
+scripted command instead, still sandboxed; there is no unsandboxed mode).
+Changes outside a task's declared files — including symlink escapes and
+`.git` tampering — are rejected, and the task's declared test runs inside
+the sandbox. Successful tasks are integrated into a dedicated local branch
+(`--branch`, default `vibe-build/<plan>-<hash>`); a merge conflict or failed
+test gets a bounded retry (`--retries`, default 1), then dependent tasks are
+marked blocked while unrelated tasks continue. State is persisted privately
+in `<plan-dir>/build-state.json` after every task, so re-running resumes
+without repeating completed tasks and safely rebuilds an interrupted one.
+Finally every acceptance check's mapped tests run on the integration branch
+and `<plan-dir>/build-report.json` (mode 600) maps each check to its result;
+the exit code is non-zero unless everything passes. The current branch and
+working tree are never modified, and nothing is pushed or turned into a pull
+request. Other options: `--model` (repeatable `opencode/<free-model>`),
+`--timeout`, `--test-timeout`, `--work-root` (default
+`<plan-dir>/.vibe-build`), `--kill-switch-path`, and `--json`.
+
+```bash
+megacook vibe build ./vibe-demo --repo ~/src/my-app --max-parallel 4
+```
+
+## megacook vibe status
+
+`megacook vibe status <plan-dir>` shows the persisted build state for a plan
+(per-task status and attempts, integration branch); `--json` prints it as
+JSON. Before any build it reports every task as pending.
+
+```bash
+megacook vibe status ./vibe-demo
+```
+
 ## megacook remote-queue
 
 `megacook remote-queue` is a shared lease-based queue for workers on several

@@ -406,10 +406,14 @@ def _openhands_tree(root, with_anchors):
     for name in ("chat_options.py", "responses_options.py"):
         (base / name).write_text(body, encoding="utf-8")
     llm = root / _OPENHANDS_LLM / "llm.py"
+    # Real llm.py has exactly two litellm_completion sites; the patcher now
+    # enforces that count, so the fixture must model both.
+    site = ("        drop_params=self.drop_params,\n" if with_anchors
+            else "        other=1,\n")
     llm.write_text(
-        "def f():\n    return litellm_completion(\n"
-        + ("        drop_params=self.drop_params,\n" if with_anchors else "        other=1,\n")
-        + "    )\n", encoding="utf-8")
+        "def f():\n    return litellm_completion(\n" + site + "    )\n"
+        "def g():\n    return litellm_completion(\n" + site + "    )\n",
+        encoding="utf-8")
     return base, llm
 
 

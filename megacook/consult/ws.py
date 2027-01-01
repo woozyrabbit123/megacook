@@ -16,7 +16,7 @@ import struct
 import time
 from urllib.error import URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import cdp_url
 from .errors import TransportError
@@ -66,13 +66,40 @@ class WebSocketError(Exception):
     pass
 
 
-def loopback_only(url: str) -> str:
-    """Refuse any CDP endpoint that is not loopback (hard limit: CDP on localhost only)."""
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
+def loopback_only(url: str, schemes=("http", "https", "ws", "wss")) -> str:
+    """Refuse any CDP endpoint that is not loopback (hard limit: CDP on localhost only).
+
+    The hostname alone is not enough: ``file://127.0.0.1/etc/passwd`` has a
+    loopback host but urllib would read a local file, and embedded userinfo
+    or a malformed port must fail closed here rather than downstream.
+    """
+    if not isinstance(url, str) or not url or url != url.strip() \
+            or any(ord(c) < 0x21 or ord(c) == 0x7f for c in url) or "\\" in url:
+        raise TransportError(f"refused: CDP endpoint must be loopback, got {url!r}")
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        # Malformed IPv6 / NFKC-hostile netloc / bad port: refuse cleanly
+        # as TransportError, never leak urlsplit's ValueError to callers
+        # that only handle transport failures.
+        raise TransportError(
+            f"refused: CDP endpoint must be loopback, got {url!r}") from None
+    if parts.scheme.lower() not in schemes or host not in _LOOPBACK_HOSTS \
+            or parts.username is not None or parts.password is not None \
+            or port == -1 or (port is not None and not 1 <= port <= 65535):
         raise TransportError(f"refused: CDP endpoint must be loopback, got {url!r}")
     return url
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuse redirects: a squatter on the CDP port must not bounce the
+    discovery request (GET /json/*, PUT /json/new) off loopback to an
+    arbitrary host. Returning None makes urllib raise HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _mask(payload: bytes, key: bytes) -> bytes:
@@ -292,14 +319,18 @@ class CDP:
 
     def __init__(self, base_url: str | None = None, timeout: float = 10.0):
         _validate_timeout(timeout)
-        self.base = loopback_only(base_url or cdp_url()).rstrip("/")
+        self.base = loopback_only(base_url or cdp_url(),
+                                   schemes=("http", "https")).rstrip("/")
         self.timeout = timeout
 
     def _http(self, method: str, path: str):
         _validate_timeout(self.timeout)
         req = Request(self.base + path, method=method)
+        # ProxyHandler({}): ambient http_proxy/https_proxy must never route
+        # loopback CDP discovery through a proxy (which could forge replies).
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 body = resp.read(MAX_HTTP_BODY_SIZE + 1)
         except (URLError, OSError) as exc:
             raise TransportError(

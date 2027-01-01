@@ -344,6 +344,26 @@ class Autoscaler:
             # Let one worker make progress when a full task is affordable.
             quota_cap = 1
 
+        # Worker-node registry capacity: connected nodes' advertised
+        # cpu/ram counts toward cluster capacity (and the demand they
+        # could absorb), stale/malformed nodes count zero.  There is no
+        # remote dispatch yet, so node capacity must NOT raise the local
+        # target -- those workers would run on this machine's RAM.  A
+        # registry read failure counts zero, never crashes the tick.
+        try:
+            nodes_cfg = self.cfg.get("nodes") or {}
+            node_cap = self.store.node_capacity(
+                stale_after=nodes_cfg.get("stale_after_seconds", 90),
+                worker_mb=a["worker_mb"], reserve_mb=a["reserve_mb"])
+            node_workers = node_cap["node_workers"]
+            node_capacity_error = None
+        except Exception as exc:  # noqa: BLE001 - fail closed, keep scaling locally
+            node_cap = {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0}
+            node_workers = 0
+            node_capacity_error = type(exc).__name__
+        cluster_cap = min(a["max_workers"] + node_workers,
+                          ram_cap + node_workers, quota_cap)
+
         safety = min(a["max_workers"], ram_cap, quota_cap)
         demand = math.ceil(depth / a["tasks_per_worker"])
         desired = max(a["min_workers"], min(a["max_workers"], demand))
@@ -425,6 +445,17 @@ class Autoscaler:
                 round(ram_used_fraction, 4) if ram_used_fraction is not None else None),
             "load1": round(load1, 2) if load1 is not None else None,
             "recent_rate_limits": recent_rate_limits,
+            "connected_nodes": node_cap["connected_nodes"],
+            "stale_nodes": node_cap["stale_nodes"],
+            "malformed_nodes": node_cap["malformed_nodes"],
+            "node_workers": node_workers,
+            "cluster_capacity_workers": cluster_cap,
+            # Unmet demand connected nodes could absorb once dispatch
+            # lands; counted now so status/doctor show real headroom.
+            "node_absorbable_workers": min(
+                node_workers, max(0, desired - target),
+                max(0, cluster_cap - target)),
+            "node_capacity_error": node_capacity_error,
         }
         if apply and not dry:
             self.adapter.set_workers(target)

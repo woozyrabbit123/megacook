@@ -255,9 +255,24 @@ def discover(endpoints, timeout=1.0) -> list:
 
 
 def proposed_snippet(results) -> str:
-    """A ``[local_models]`` snippet for the operator to paste, never applied."""
-    lines = ["[local_models]", "enabled = true", 'policy = "fallback"']
+    """A ``[local_models]`` snippet for the operator to paste, never applied.
+
+    With no usable models (nothing answered, or only cloud-backed models
+    did) the snippet stays disabled: proposing ``enabled = true`` with
+    no endpoints/models would be a config ``normalise_section`` rejects.
+    """
     usable = [r for r in results if r.get("models")]
+    if not usable:
+        return ("[local_models]\n"
+                "# No usable local models were discovered, so the lane "
+                "stays off.\n"
+                "# Start llama.cpp/Ollama on loopback, then re-run "
+                "`megacook local discover`.\n"
+                "enabled = false\n"
+                'policy = "fallback"\n'
+                "endpoints = []\n"
+                "models = []\n")
+    lines = ["[local_models]", "enabled = true", 'policy = "fallback"']
     if len(usable) == 1:
         r = usable[0]
         lines.append(f"endpoints = [{json.dumps(r['url'])}]")

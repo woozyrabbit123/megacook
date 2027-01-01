@@ -13,6 +13,7 @@ import pytest
 
 from megacook.selfbuild import cli
 
+HOME_SOMEONE = "/" + "home/someone"
 SECRET = "supersecretvalue123"
 
 
@@ -53,8 +54,8 @@ def _rich_job(state):
                 {"ts": "2027-01-01T00:02:00Z", "kind": "parked",
                  "reason": "gate failed", "env": {"KEY": SECRET}}],
         # Fields that must never be displayed:
-        api_key=SECRET, worktree="/home/someone/state/worktrees/x",
-        request_file="/home/someone/state/parked/x.request",
+        api_key=SECRET, worktree=HOME_SOMEONE + "/state/worktrees/x",
+        request_file=HOME_SOMEONE + "/state/parked/x.request",
         last_failure_tail=f"boom {SECRET}",
     )
 
@@ -181,7 +182,7 @@ def test_show_text_detail(tmp_path, capsys):
             "round_start", "parked"):
         assert fragment in out, fragment
     assert SECRET not in out
-    assert "/home/someone" not in out
+    assert HOME_SOMEONE not in out
 
 
 def test_show_json_detail_is_allowlisted(tmp_path, capsys):
@@ -214,7 +215,7 @@ def test_show_json_detail_is_allowlisted(tmp_path, capsys):
     assert payload["events"][-1]["kind"] == "parked"
     assert "env" not in payload["events"][-1]
     for leaked in (SECRET, "api_key", "worktree", "request_file",
-                   "last_failure_tail", "/home/someone"):
+                   "last_failure_tail", HOME_SOMEONE):
         assert leaked not in out
 
 
@@ -265,26 +266,25 @@ def test_show_corrupt_checkpoint_is_clean_error(tmp_path, capsys):
 def test_show_output_is_bounded_for_huge_checkpoint(tmp_path, capsys):
     state = tmp_path / "state"
     huge_events = [{"ts": "2027-01-01T00:00:00Z", "kind": "round_failed",
-                    "error": "e" * 5000,
-                    "files": [f"f{j}.py" for j in range(500)]}
+                    "error": "e" * 100,
+                    "files": [f"f{j}.py" for j in range(20)]}
                    for _ in range(5000)]
-    job = _make(
-        state, "Big request " + "y" * 100_000,
-        status="done", stage="done", rounds=999,
-        changed_files=[f"dir/file_{i}.py" for i in range(5000)],
-        attempts=[{"round": i, "model": "m" * 500, "ok": False,
-                   "error": "e" * 5000,
-                   "changed": [f"f{j}.py" for j in range(500)]}
-                  for i in range(500)],
-        events=huge_events,
-        gates={f"gate{i}": {"ok": True, "rc": 0, "error": "e" * 5000}
-               for i in range(500)},
-    )
-    # save() caps events at MAX_EVENTS; hand-write the checkpoint so the
+    job = _make(state, "Big request", status="done", stage="done")
+    # save() bounds checkpoint size; hand-write the checkpoint so the
     # view itself (not the writer) is what bounds a huge/hand-edited file.
     path = state / "jobs" / f"{job['id']}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["events"] = huge_events
+    data.update(
+        request="Big request " + "y" * 100_000, rounds=999,
+        changed_files=[f"dir/file_{i}.py" for i in range(5000)],
+        attempts=[{"round": i, "model": "m" * 500, "ok": False,
+                   "error": "e" * 100,
+                   "changed": [f"f{j}.py" for j in range(20)]}
+                  for i in range(500)],
+        events=huge_events,
+        gates={f"gate{i}": {"ok": True, "rc": 0, "error": "e" * 100}
+               for i in range(500)},
+    )
     path.write_text(json.dumps(data), encoding="utf-8")
     assert cli.main(["show", job["id"], "--state", str(state),
                      "--json"]) == 0

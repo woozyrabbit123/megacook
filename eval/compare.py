@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Decision gate for vibe-coding eval results (eval/results.jsonl).
+
+The directive's rule:
+
+    Run before and after every megacook change.
+    Keep it only if pass rate rises, or holds while time or tokens drop;
+    otherwise revert.
+
+Two modes:
+
+  change mode   compare.py --before LABEL --after LABEL [--results PATH]
+                exit 0 = KEEP, 1 = REVERT, 2 = INVALID (not comparable)
+
+  variant mode  compare.py --a LABEL --b LABEL [--results PATH]
+                (benchmarking two routing/provider variants against the same suite)
+                exit 0 = PREFER_A or TIE, 1 = PREFER_B, 2 = INVALID
+
+Notes on honesty:
+  * A label that has no token measurement in any row leaves `tokens_comparable`
+    false; the decision then rests on pass rate and time only and the reason
+    string says so.
+  * Time and token drops must exceed --tol (default 2% relative) to count as a
+    drop, so wall-clock noise does not flip a verdict.
+  * Labels must have been produced by the same suite (suite_sha256) over the
+    same task set; otherwise INVALID.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+EVAL_DIR = Path(__file__).resolve().parent
+
+
+def load_rows(path: Path):
+    rows = []
+    with path.open(encoding="utf-8") as fh:
+        for i, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception as e:
+                raise SystemExit(f"{path}:{i}: invalid JSON: {e}")
+            if "run_id" not in row:
+                raise SystemExit(f"{path}:{i}: row has no run_id")
+            rows.append(row)
+    return rows
+
+
+def latest_block(rows, label):
+    """Rows belonging to the most recent contiguous block with this run_id."""
+    idx = [i for i, r in enumerate(rows) if r.get("run_id") == label]
+    if not idx:
+        return []
+    blocks = []
+    cur = [idx[0]]
+    for i in idx[1:]:
+        if i == cur[-1] + 1:
+            cur.append(i)
+        else:
+            blocks.append(cur)
+            cur = [i]
+    blocks.append(cur)
+    return [rows[i] for i in blocks[-1]]
+
+
+def aggregate(rows):
+    tasks = {}
+    for r in rows:
+        tasks.setdefault(r["task_id"], []).append(r)
+
+    def mean(vals):
+        vals = [v for v in vals if v is not None]
+        return round(sum(vals) / len(vals), 6) if vals else None
+
+    per_task = []
+    for tid in sorted(tasks):
+        rs = tasks[tid]
+        per_task.append(
+            {
+                "task_id": tid,
+                "kind": rs[0].get("kind"),
+                "reps": len(rs),
+                "pass": all(bool(r.get("pass")) for r in rs),
+                "pass_rate": mean([r.get("pass_rate") for r in rs]),
+                "time_s": mean([r.get("time_s") for r in rs]),
+                "tokens": mean([(r.get("tokens") or {}).get("total") if r.get("tokens") else None for r in rs]),
+                "checks": mean([(r.get("checks") or {}).get("passed", 0) / max(1, (r.get("checks") or {}).get("total", 0)) for r in rs]),
+                "tests": mean([(r.get("tests") or {}).get("passed", 0) / max(1, (r.get("tests") or {}).get("total", 0)) for r in rs]),
+                "failing": sorted({fc for r in rs for fc in (r.get("failing_checks") or [])}),
+                "errors": sorted({e for r in rs for e in (r.get("errors") or [])}),
+            }
+        )
+    n = len(rows)
+    reps = max({pt["reps"] for pt in per_task}, default=1)
+    tokens_missing = sum(1 for r in rows if not (r.get("tokens") and (r.get("tokens") or {}).get("total") is not None))
+    return {
+        "run_id": rows[0]["run_id"] if rows else None,
+        "rows": n,
+        "reps": reps,
+        "suite_sha256": rows[0].get("suite_sha256") if rows else None,
+        "builder": rows[0].get("builder") if rows else None,
+        "subject_ref": rows[0].get("subject_ref") if rows else None,
+        "ts_first": rows[0].get("ts") if rows else None,
+        "ts_last": rows[-1].get("ts") if rows else None,
+        "tasks": [pt["task_id"] for pt in per_task],
+        "per_task": per_task,
+        "tasks_passed": sum(1 for pt in per_task if pt["pass"]),
+        "tasks_total": len(per_task),
+        "pass_rate": mean([pt["pass_rate"] for pt in per_task]),
+        "checks_rate": mean([pt["checks"] for pt in per_task]),
+        "tests_rate": mean([pt["tests"] for pt in per_task]),
+        "time_s": mean([pt["time_s"] for pt in per_task]),
+        "tokens_per_run": round(sum(pt["tokens"] or 0 for pt in per_task) / max(1, reps), 3),
+        "tokens_missing_rows": tokens_missing,
+        "tokens_comparable": tokens_missing == 0 and sum(1 for r in rows if (r.get("tokens") or {}).get("total")) > 0,
+        "rows_with_errors": sum(1 for r in rows if r.get("errors")),
+    }
+
+
+def rel_delta(after, before):
+    if after is None or before is None:
+        return None
+    if before == 0:
+        return None if after == 0 else float("inf")
+    return (after - before) / before
+
+
+def compare_common(a, b):
+    """Return list of comparability problems for two aggregates."""
+    problems = []
+    if not a["rows"] or not b["rows"]:
+        problems.append("a label has no rows")
+        return problems
+    if a["suite_sha256"] != b["suite_sha256"]:
+        problems.append(f"suite_sha256 differs: {a['suite_sha256']} vs {b['suite_sha256']}")
+    if set(a["tasks"]) != set(b["tasks"]):
+        only_a = sorted(set(a["tasks"]) - set(b["tasks"]))
+        only_b = sorted(set(b["tasks"]) - set(a["tasks"]))
+        problems.append(f"task sets differ (only in first: {only_a}; only in second: {only_b})")
+    return problems
+
+
+def decide_change(before, after, tol):
+    eps = 1e-9
+    reasons = []
+    d = {
+        "pass_rate": round((after["pass_rate"] or 0) - (before["pass_rate"] or 0), 6),
+        "tasks_passed": after["tasks_passed"] - before["tasks_passed"],
+        "time_rel": rel_delta(after["time_s"], before["time_s"]),
+        "tokens_rel": rel_delta(after["tokens_per_run"], before["tokens_per_run"]) if (after["tokens_comparable"] and before["tokens_comparable"]) else None,
+        "tokens_comparable": bool(after["tokens_comparable"] and before["tokens_comparable"]),
+    }
+    if d["pass_rate"] > eps:
+        reasons.append(f"pass rate rose {before['pass_rate']:.4f} -> {after['pass_rate']:.4f}")
+        return "KEEP", reasons, d
+    if d["pass_rate"] < -eps:
+        reasons.append(f"pass rate fell {before['pass_rate']:.4f} -> {after['pass_rate']:.4f}")
+        return "REVERT", reasons, d
+    reasons.append(f"pass rate held at {after['pass_rate']:.4f}")
+    t_drop = d["time_rel"] is not None and d["time_rel"] < -tol
+    k_drop = d["tokens_rel"] is not None and d["tokens_rel"] < -tol
+    t_rose = d["time_rel"] is not None and d["time_rel"] > tol
+    k_rose = d["tokens_rel"] is not None and d["tokens_rel"] > tol
+    if t_drop:
+        reasons.append(f"time dropped {abs(d['time_rel']) * 100:.1f}%")
+    elif t_rose:
+        reasons.append(f"time rose {d['time_rel'] * 100:.1f}%")
+    else:
+        reasons.append("time did not drop beyond tolerance")
+    if d["tokens_comparable"]:
+        if k_drop:
+            reasons.append(f"tokens dropped {abs(d['tokens_rel']) * 100:.1f}%")
+        elif k_rose:
+            reasons.append(f"tokens rose {d['tokens_rel'] * 100:.1f}%")
+        else:
+            reasons.append("tokens did not drop beyond tolerance")
+    else:
+        reasons.append("tokens not measured on one or both sides; tokens comparison unavailable")
+    if t_drop or k_drop:
+        if t_drop and k_rose:
+            reasons.append("note: time dropped while tokens rose; directive wording keeps this, review cost")
+        if k_drop and t_rose:
+            reasons.append("note: tokens dropped while time rose; directive wording keeps this, review latency")
+        return "KEEP", reasons, d
+    return "REVERT", reasons, d
+
+
+def decide_variant(a, b, tol):
+    eps = 1e-9
+    d = {
+        "pass_rate": round((b["pass_rate"] or 0) - (a["pass_rate"] or 0), 6),
+        "tasks_passed": b["tasks_passed"] - a["tasks_passed"],
+        "time_rel_b_vs_a": rel_delta(b["time_s"], a["time_s"]),
+        "tokens_rel_b_vs_a": rel_delta(b["tokens_per_run"], a["tokens_per_run"]) if (a["tokens_comparable"] and b["tokens_comparable"]) else None,
+        "tokens_comparable": bool(a["tokens_comparable"] and b["tokens_comparable"]),
+    }
+    reasons = []
+    if d["pass_rate"] > eps:
+        reasons.append(f"B pass rate higher: {a['pass_rate']:.4f} -> {b['pass_rate']:.4f}")
+        return "PREFER_B", reasons, d
+    if d["pass_rate"] < -eps:
+        reasons.append(f"A pass rate higher: {b['pass_rate']:.4f} vs {a['pass_rate']:.4f}")
+        return "PREFER_A", reasons, d
+    reasons.append(f"pass rate equal at {a['pass_rate']:.4f}")
+    a_time_better = d["time_rel_b_vs_a"] is not None and d["time_rel_b_vs_a"] > tol
+    b_time_better = d["time_rel_b_vs_a"] is not None and d["time_rel_b_vs_a"] < -tol
+    if d["tokens_comparable"]:
+        a_tok_better = d["tokens_rel_b_vs_a"] is not None and d["tokens_rel_b_vs_a"] > tol
+        b_tok_better = d["tokens_rel_b_vs_a"] is not None and d["tokens_rel_b_vs_a"] < -tol
+    else:
+        a_tok_better = b_tok_better = False
+        reasons.append("tokens not measured on both sides; cost comparison unavailable")
+    a_points = int(a_time_better) + int(a_tok_better)
+    b_points = int(b_time_better) + int(b_tok_better)
+    if a_points > b_points:
+        reasons.append(f"A cheaper (time better: {a_time_better}, tokens better: {a_tok_better})")
+        return "PREFER_A", reasons, d
+    if b_points > a_points:
+        reasons.append(f"B cheaper (time better: {b_time_better}, tokens better: {b_tok_better})")
+        return "PREFER_B", reasons, d
+    reasons.append("no measurable cost difference beyond tolerance")
+    return "TIE", reasons, d
+
+
+def fmt_agg(label, a):
+    tok = f"{a['tokens_per_run']:.0f}/run" if a["tokens_comparable"] else f"unmeasured ({a['tokens_missing_rows']} rows missing)"
+    return (
+        f"{label}: pass_rate={a['pass_rate']} ({a['tasks_passed']}/{a['tasks_total']} tasks) "
+        f"checks={a['checks_rate']} tests={a['tests_rate']} time={a['time_s']}s/run tokens={tok} "
+        f"rows={a['rows']} reps={a['reps']} builder={a['builder']} ref={a['subject_ref']}"
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Decision gate over eval/results.jsonl")
+    ap.add_argument("--results", default=str(EVAL_DIR / "results.jsonl"))
+    ap.add_argument("--before", help="baseline label (change mode)")
+    ap.add_argument("--after", help="post-change label (change mode)")
+    ap.add_argument("--a", help="variant A label (variant mode)")
+    ap.add_argument("--b", help="variant B label (variant mode)")
+    ap.add_argument("--tol", type=float, default=0.02, help="relative tolerance for a time/token drop (default 0.02)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    change_mode = bool(args.before or args.after)
+    variant_mode = bool(args.a or args.b)
+    if change_mode == variant_mode:
+        ap.error("use either --before/--after (change mode) or --a/--b (variant mode)")
+    if change_mode and not (args.before and args.after):
+        ap.error("change mode needs both --before and --after")
+    if variant_mode and not (args.a and args.b):
+        ap.error("variant mode needs both --a and --b")
+
+    path = Path(args.results)
+    if not path.is_file():
+        print(f"results file not found: {path}", file=sys.stderr)
+        return 2
+    rows = load_rows(path)
+
+    if change_mode:
+        before_rows = latest_block(rows, args.before)
+        after_rows = latest_block(rows, args.after)
+        before = aggregate(before_rows)
+        after = aggregate(after_rows)
+        problems = compare_common(before, after)
+        if problems:
+            out = {"mode": "change", "decision": "INVALID", "problems": problems, "before": before, "after": after}
+            print(json.dumps(out, indent=2) if args.json else f"INVALID: {'; '.join(problems)}")
+            return 2
+        decision, reasons, deltas = decide_change(before, after, args.tol)
+        out = {"mode": "change", "decision": decision, "reasons": reasons, "deltas": deltas, "before": before, "after": after}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(fmt_agg("before", before))
+            print(fmt_agg("after ", after))
+            print(f"decision: {decision}")
+            for r in reasons:
+                print(f"  - {r}")
+        return 0 if decision == "KEEP" else 1
+
+    rows_a = latest_block(rows, args.a)
+    rows_b = latest_block(rows, args.b)
+    a = aggregate(rows_a)
+    b = aggregate(rows_b)
+    problems = compare_common(a, b)
+    if problems:
+        out = {"mode": "variant", "decision": "INVALID", "problems": problems, "a": a, "b": b}
+        print(json.dumps(out, indent=2) if args.json else f"INVALID: {'; '.join(problems)}")
+        return 2
+    decision, reasons, deltas = decide_variant(a, b, args.tol)
+    out = {"mode": "variant", "decision": decision, "reasons": reasons, "deltas": deltas, "a": a, "b": b}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(fmt_agg("A", a))
+        print(fmt_agg("B", b))
+        print(f"decision: {decision}")
+        for r in reasons:
+            print(f"  - {r}")
+    return 0 if decision in ("PREFER_A", "TIE") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

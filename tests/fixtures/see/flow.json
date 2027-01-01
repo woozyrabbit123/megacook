@@ -1,0 +1,12 @@
+[
+  {"op": "expect_text", "text": "Split the bill"},
+  {"op": "expect_visible", "selector": "#desc"},
+  {"op": "fill", "selector": "#desc", "value": "Dinner"},
+  {"op": "fill", "selector": "#amount", "value": "60"},
+  {"op": "select", "selector": "#payer", "value": "Ana"},
+  {"op": "click", "selector": "#add"},
+  {"op": "expect_text", "text": "Dinner"},
+  {"op": "expect_text", "text": "$60.00"},
+  {"op": "expect_text", "text": "Ana is owed $30.00"},
+  {"op": "expect_text", "text": "Ben owes $30.00"}
+]

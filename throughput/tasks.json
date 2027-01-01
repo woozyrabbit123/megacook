@@ -1,0 +1,103 @@
+{
+  "suite": "throughput-v1",
+  "version": "1.0.0",
+  "description": "Fixed graded task suite for the worker-count throughput benchmark. One task is one graded chat completion: a verified outcome is a completion whose answer passes the task's deterministic grader. Prompts are chosen so a correct answer is a single short reply; the suite is small on purpose so one sweep does not exhaust the shared free-model quota.",
+  "tasks": [
+    {
+      "id": "t01-literal",
+      "kind": "literal",
+      "prompt": "Reply with exactly this and nothing else: OK-42",
+      "grade": {"type": "exact", "expect": "OK-42"}
+    },
+    {
+      "id": "t02-uppercase",
+      "kind": "transform",
+      "prompt": "Reply with only the uppercase form of: quick brown fox",
+      "grade": {"type": "exact", "expect": "QUICK BROWN FOX"}
+    },
+    {
+      "id": "t03-reverse",
+      "kind": "transform",
+      "prompt": "Reply with only the reversed spelling of: stressed",
+      "grade": {"type": "exact", "expect": "desserts"}
+    },
+    {
+      "id": "t04-multiply",
+      "kind": "arithmetic",
+      "prompt": "What is 17 * 23? Reply with only the number.",
+      "grade": {"type": "number", "expect": 391}
+    },
+    {
+      "id": "t05-divide",
+      "kind": "arithmetic",
+      "prompt": "What is 144 / 12? Reply with only the number.",
+      "grade": {"type": "number", "expect": 12}
+    },
+    {
+      "id": "t06-sum",
+      "kind": "arithmetic",
+      "prompt": "Reply with only the sum of these numbers: 4, 9, 13",
+      "grade": {"type": "number", "expect": 26}
+    },
+    {
+      "id": "t07-count",
+      "kind": "counting",
+      "prompt": "How many times does the letter e appear in the word reference? Reply with only the number.",
+      "grade": {"type": "number", "expect": 4}
+    },
+    {
+      "id": "t08-minutes",
+      "kind": "unit",
+      "prompt": "How many minutes are in 3 hours? Reply with only the number.",
+      "grade": {"type": "number", "expect": 180}
+    },
+    {
+      "id": "t09-hex",
+      "kind": "unit",
+      "prompt": "What is 255 in uppercase hexadecimal without a prefix? Reply with only the digits or letters.",
+      "grade": {"type": "exact", "expect": "FF"}
+    },
+    {
+      "id": "t10-digits",
+      "kind": "extract",
+      "prompt": "Reply with only the digits found in this text: abc123def456",
+      "grade": {"type": "exact", "expect": "123456"}
+    },
+    {
+      "id": "t11-sort",
+      "kind": "transform",
+      "prompt": "Reply with only these words in alphabetical order, separated by a comma and a space: pear, apple, fig",
+      "grade": {"type": "exact", "expect": "apple, fig, pear"}
+    },
+    {
+      "id": "t12-json",
+      "kind": "extract",
+      "prompt": "Reply with only compact JSON with the keys name and age for: name Ada, age 36",
+      "grade": {"type": "json_equal", "expect": {"name": "Ada", "age": 36}}
+    },
+    {
+      "id": "t13-choice",
+      "kind": "knowledge",
+      "prompt": "Which of these is a Python list method? A) push B) append C) add. Reply with only the letter.",
+      "grade": {"type": "exact", "expect": "B"}
+    },
+    {
+      "id": "t14-french",
+      "kind": "knowledge",
+      "prompt": "Reply with only the French word for 'thank you'.",
+      "grade": {"type": "exact_ci", "expect": "merci"}
+    },
+    {
+      "id": "t15-weekday",
+      "kind": "knowledge",
+      "prompt": "What day of the week was 2026-01-01? Reply with only the day name.",
+      "grade": {"type": "exact_ci", "expect": "thursday"}
+    },
+    {
+      "id": "t16-capital",
+      "kind": "knowledge",
+      "prompt": "Reply with only the capital city of Japan.",
+      "grade": {"type": "exact_ci", "expect": "tokyo"}
+    }
+  ]
+}

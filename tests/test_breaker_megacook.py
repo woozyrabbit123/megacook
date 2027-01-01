@@ -39,9 +39,15 @@ def cfg_file(cfg, tmp_path):
     import tomllib  # noqa: F401
     text = DEFAULT_TEMPLATE.read_text().replace(
         'state_dir = "~/.local/state/megacook"', f'state_dir = "{cfg["server"]["state_dir"]}"')
-    p = tmp_path / "config.toml"
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    p = conf / "config.toml"
     p.write_text(text.replace("port = 8787", "port = 1"))
-    return p
+    p.chmod(0o444)
+    conf.chmod(0o555)
+    yield p
+    conf.chmod(0o755)
+    p.chmod(0o644)
 
 
 # --- quota state loss -------------------------------------------------------

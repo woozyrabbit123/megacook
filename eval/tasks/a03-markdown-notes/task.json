@@ -1,0 +1,21 @@
+{
+  "id": "a03-markdown-notes",
+  "kind": "app",
+  "title": "Markdown notes",
+  "fixture": null,
+  "prompt": "Build a markdown notes app as a single static web page: write `index.html` (inline CSS/JS is fine; no build step, no external network resources, no CDN, no frameworks). It must let the user compose a note with a title, comma-separated tags and a markdown body (`note-title`, `note-tags`, `note-body` textarea) and save it with `note-save` (reject a blank title) as a new note; list notes as `note-item` elements inside `note-list`, each item showing the title and its tags lowercased, trimmed, deduped and rendered as `#tag`; clicking a `note-item` loads that note into the editor and preview; a `preview` element renders the current `note-body` live (and on selection) supporting only `# heading` as `<h1>`, `**bold**` as `<strong>`, consecutive `- item` lines as `<ul><li>`, and other non-blank lines as `<p>`, with HTML escaped; a `search` input filters the visible `note-item`s by case-insensitive substring across title, body and tags. Persist notes in localStorage so they survive reload. Must render cleanly at 1280x800 and 390px wide with zero console errors.",
+  "grader": { "type": "node-run", "script": "grade/run.mjs" },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "search-title-only",
+        "file": "index.html",
+        "replace": [
+          ["var hay = (note.title + \" \" + note.body + \" \" + (note.tags || []).join(\" \")).toLowerCase();", "var hay = note.title.toLowerCase(); /* mutant: title-only search */"]
+        ],
+        "expect_fail": ["a03-markdown-notes-search-filters-notes"]
+      }
+    ]
+  }
+}

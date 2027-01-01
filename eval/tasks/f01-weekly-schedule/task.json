@@ -1,0 +1,29 @@
+{
+  "id": "f01-weekly-schedule",
+  "kind": "feature",
+  "title": "Weekly habit schedule",
+  "fixture": "fixtures/habit-lib",
+  "prompt": "Feature: add weekly scheduling to the habit library (`src/habits.js`). Export `setSchedule(state, habitId, days)` and `dueOn(state, dateStr)`. `days` is an array of weekday numbers 0-6 (Sunday=0), deduped and sorted ascending on the habit's `schedule` field; reject non-arrays, non-integers, values outside 0-6 and unknown habit ids with RangeError; return a new state without mutating the input. `dueOn` returns the ids (array of strings, in state order) of habits scheduled for that date's weekday; habits without a `schedule` are due every day; reject invalid dates with RangeError. Do not change existing exports and keep the tests in tests/ green.",
+  "grader": { "type": "node-test", "test": "grade/grade.test.mjs" },
+  "checks": [
+    { "id": "f01-schedule-normalised", "desc": "setSchedule stores deduped sorted weekdays without mutating the input", "tests": ["f01: setSchedule stores a deduped sorted weekday list without mutating the input"] },
+    { "id": "f01-schedule-validation", "desc": "setSchedule rejects invalid weekdays and unknown habits", "tests": ["f01: setSchedule rejects invalid weekdays"] },
+    { "id": "f01-due-on-weekday", "desc": "dueOn returns habits due on that weekday in state order", "tests": ["f01: dueOn returns ids of habits scheduled for that weekday"] },
+    { "id": "f01-due-on-unscheduled", "desc": "unscheduled habits are due every day", "tests": ["f01: dueOn includes habits with no schedule every day"] },
+    { "id": "f01-due-on-validation", "desc": "dueOn rejects an invalid date", "tests": ["f01: dueOn rejects an invalid date"] }
+  ],
+  "regression": { "id": "f01-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
+  "golden": "golden",
+  "selftest": {
+    "mutants": [
+      {
+        "id": "weekday-hardcoded",
+        "file": "src/habits.js",
+        "replace": [
+          ["const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();", "const weekday = 1; /* mutant: always Monday */"]
+        ],
+        "expect_fail": ["f01-due-on-weekday"]
+      }
+    ]
+  }
+}

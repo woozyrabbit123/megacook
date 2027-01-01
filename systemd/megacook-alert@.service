@@ -1,0 +1,10 @@
+[Unit]
+Description=megacook local alert for %i
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/megacook/env
+ExecStart=%h/.local/share/megacook/venv/bin/megacook --config /etc/megacook/config.toml alert --unit %i --reason failed
+MemoryMax=64M
+NoNewPrivileges=true
+UMask=0077

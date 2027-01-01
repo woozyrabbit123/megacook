@@ -1,0 +1,224 @@
+{
+  "stage": "see_review",
+  "verdict": "FAIL",
+  "model_verdict": "FAIL",
+  "deterministic_verdict": "FAIL",
+  "overridden_by_deterministic": false,
+  "mode": "vision",
+  "vision": true,
+  "vision_error": null,
+  "target": "direct-gemini:gemini-3.5-flash-lite",
+  "model": "gemini-3.5-flash-lite",
+  "checks": [
+    {
+      "id": "A1",
+      "check": "The page shows the heading 'Split the bill' and a one-line explanation under it.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Heading 'Split the bill' and explanation 'Add what each person paid and see who owes whom.' are visible at the top."
+    },
+    {
+      "id": "A2",
+      "check": "A form offers a labelled text field 'Description', a labelled number field 'Amount', a labelled select 'Paid by' (Ana, Ben) and a button labelled 'Add expense'.",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "All form labels, inputs, select with options Ana/Ben, and 'Add expense' button are present and correctly rendered."
+    },
+    {
+      "id": "A3",
+      "check": "Desktop (1280 wide): layout readable/fits, no horizontal scroll, every label/heading/button/balance fully visible.",
+      "verdict": "fail",
+      "where": "desktop",
+      "evidence": "Machine report and screenshots show balance amounts (e.g. $0.00, $60.00, $30.00) being clipped at the right edge of their containers, and low contrast for Ben's row."
+    },
+    {
+      "id": "A4",
+      "check": "Mobile (390 wide): single column/fits viewport, no horizontal scroll, every label/heading/button/balance fully visible.",
+      "verdict": "fail",
+      "where": "mobile",
+      "evidence": "Machine report and screenshots show balance amounts being clipped at the right edge of their containers on mobile as well."
+    },
+    {
+      "id": "A5",
+      "check": "Main flow: enter Description 'Dinner', Amount '60', Paid by 'Ana', press 'Add expense'. Expenses list shows 'Dinner' and '$60.00', balances show total spent $60.00, Ana is owed $30.00, Ben owes $30.00",
+      "verdict": "pass",
+      "where": "both",
+      "evidence": "Machine flow steps passed 10/10; 'Dinner (Ana)' and '$60.00' appear in the list, and balance amounts update correctly."
+    },
+    {
+      "id": "A6",
+      "check": "No console errors and no uncaught page errors occur while the page loads or during the main flow.",
+      "verdict": "pass",
+      "where": "page",
+      "evidence": "Zero console errors and zero uncaught page errors reported."
+    }
+  ],
+  "issues": [
+    {
+      "severity": "major",
+      "where": "both",
+      "what": "Balance amounts are clipped horizontally inside their container spans.",
+      "evidence": "Machine report notes scroll width > box width for span#total, span#ana-amount, and span#ben-amount (e.g. $60.00 / $30.00 clipped)."
+    },
+    {
+      "severity": "minor",
+      "where": "both",
+      "what": "Low contrast ratio for 'Ben owes' label and amount text.",
+      "evidence": "Contrast ratio 1.24:1 is below the 4.5:1 minimum requirement (rgb(227, 231, 236) on white)."
+    }
+  ],
+  "deterministic_issues": [
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "desktop_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "desktop_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#total (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ana-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile",
+      "detail": "text '$0.00' is clipped by span#ben-amount (scroll 41px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile",
+      "detail": "text '$0.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$60.00' is clipped by span#total (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ana-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "text_clipped",
+      "severity": "major",
+      "where": "mobile_after",
+      "detail": "text '$30.00' is clipped by span#ben-amount (scroll 50px > box 37px)"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text 'Ben owes' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    },
+    {
+      "kind": "low_contrast",
+      "severity": "minor",
+      "where": "mobile_after",
+      "detail": "text '$30.00' contrast 1.24:1 is below 4.5:1 (rgb(227, 231, 236) on rgb(255,255,255))"
+    }
+  ],
+  "attempts": [
+    {
+      "target": "router:gemini/gemini-3.5-flash-lite",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:gemini/gemini-3.5-flash-lite: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/nvidia/nemotron-3.5-super-vl:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/nvidia/nemotron-3.5-super-vl:free: HTTP 503"
+    },
+    {
+      "target": "router:openrouter/google/gemma-4-31b-it:free",
+      "ok": false,
+      "round": 1,
+      "seconds": 0.01,
+      "error": "router:openrouter/google/gemma-4-31b-it:free: HTTP 503"
+    },
+    {
+      "target": "direct-gemini:gemini-3.5-flash-lite",
+      "ok": true,
+      "round": 1,
+      "model": "gemini-3.5-flash-lite",
+      "seconds": 7.99
+    }
+  ],
+  "reviewed_at": "2026-12-30T05:20:03Z",
+  "spec_chars": 1199
+}

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Weekly roll-up for the council scoreboard.
+
+Reads council/scoreboard.jsonl and answers the board's questions:
+  * council win rate vs solo
+  * cost per win (all transports used bill nothing per call at the margin, so
+    cost is measured in model calls and wall-clock seconds; USD is 0)
+  * which models / roles add value, and what to drop
+  * routing recommendation per task type
+
+Usage:
+    python3 council/rollup.py
+    python3 council/rollup.py --in council/scoreboard.jsonl --json-out council/rollup.json --md-out council/rollup.md
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from council import common  # noqa: E402
+
+
+def _latest_rows(rows):
+    """One row per task_id: the most recent run."""
+    latest = {}
+    for r in rows:
+        k = r["task_id"]
+        if k not in latest or r.get("ts", "") >= latest[k].get("ts", ""):
+            latest[k] = r
+    return latest
+
+
+def build_rollup(rows):
+    latest = _latest_rows(rows)
+    voided = []
+    scored = {}
+    for tid, r in sorted(latest.items()):
+        mismatches = r.get("served_by_mismatches") or {}
+        if mismatches:
+            # A role was served by a different model than the one configured
+            # (family distinctness lost). The round is void, not a datapoint.
+            voided.append({"task_id": tid, "served_by_mismatches": mismatches})
+            continue
+        scored[tid] = r
+    by_task = []
+    counts = {"council": 0, "solo": 0, "tie": 0}
+    sc = {"council": [], "solo": []}
+    calls = {"council": 0, "solo": 0, "grader": 0}
+    secs = {"council": 0.0, "solo": 0.0, "grader": 0.0}
+    agree = 0
+    grader_agree = 0
+    grader_judged = 0
+
+    roles = {
+        "proposer_only_kept": 0,
+        "arbiter_changed": 0,
+        "arbiter_change_improved": 0,
+        "arbiter_change_hurt": 0,
+        "falsifier_flagged": 0,
+        "falsifier_flagged_then_improved": 0,
+    }
+    falsifier_verdicts = defaultdict(int)
+    model_stats = defaultdict(lambda: {"roles": set(), "tasks": 0, "wins": 0, "losses": 0, "ties": 0})
+    per_type = defaultdict(lambda: {"council": 0, "solo": 0, "tie": 0})
+
+    for tid, r in sorted(scored.items()):
+        w = r["winner"]
+        counts[w] += 1
+        per_type[r.get("task_type", "?")][w] += 1
+        sc["council"].append(r["score"]["council"])
+        sc["solo"].append(r["score"]["solo"])
+        cu = r.get("calls_used", {})
+        ts = r.get("time_s", {})
+        calls["council"] += cu.get("council", 0)
+        calls["solo"] += cu.get("solo", 0)
+        calls["grader"] += cu.get("grader", 0)
+        secs["council"] += ts.get("council", 0.0)
+        secs["solo"] += ts.get("solo", 0.0)
+        secs["grader"] += ts.get("grader", 0.0)
+        agree += 1 if r.get("agree") else 0
+        g = r.get("grader", {})
+        if g.get("agrees_with_evidence") is not None:
+            grader_judged += 1
+            grader_agree += 1 if g.get("agrees_with_evidence") else 0
+
+        v = r.get("verification", {})
+        prop_score = (v.get("proposal") or {}).get("score")
+        final_score = r["score"]["council"]
+        fals = (r.get("council") or {}).get("falsifier") or {}
+        verdict = (fals.get("verdict") or "").upper()
+        if verdict:
+            falsifier_verdicts[verdict] += 1
+        if verdict == "FLAWED":
+            roles["falsifier_flagged"] += 1
+        changed = bool((r.get("council") or {}).get("arbiter_changed"))
+        if changed:
+            roles["arbiter_changed"] += 1
+            if prop_score is not None and final_score > prop_score:
+                roles["arbiter_change_improved"] += 1
+                if verdict == "FLAWED":
+                    roles["falsifier_flagged_then_improved"] += 1
+            elif prop_score is not None and final_score < prop_score:
+                roles["arbiter_change_hurt"] += 1
+        else:
+            roles["proposer_only_kept"] += 1
+
+        models = r.get("models", {})
+        for role in ("solo", "proposer", "falsifier", "arbiter", "grader"):
+            m = models.get(role)
+            if not m:
+                continue
+            st = model_stats[m]
+            st["roles"].add(role)
+            if role in ("solo", "proposer", "falsifier", "arbiter"):
+                st["tasks"] += 1
+                side = "solo" if role == "solo" else "council"
+                if w == "tie":
+                    st["ties"] += 1
+                elif w == side:
+                    st["wins"] += 1
+                else:
+                    st["losses"] += 1
+
+        by_task.append({
+            "task_id": tid, "task_type": r.get("task_type"), "winner": w,
+            "score_solo": r["score"]["solo"], "score_council": r["score"]["council"],
+            "proposal_score": prop_score,
+            "agree": bool(r.get("agree")),
+            "grader_agrees": g.get("agrees_with_evidence"),
+            "calls_solo": cu.get("solo"), "calls_council": cu.get("council"),
+            "time_s": {"solo": ts.get("solo"), "council": ts.get("council")},
+            "falsifier_verdict": verdict or None, "arbiter_changed": changed,
+        })
+
+    n = len(scored)
+    decisive = counts["council"] + counts["solo"]
+
+    def _mean(xs):
+        return round(sum(xs) / len(xs), 4) if xs else None
+
+    def _per_win(total, wins):
+        return round(total / wins, 2) if wins else None
+
+    rollup = {
+        "schema": "council-rollup/1",
+        "generated_at": common.utcnow(),
+        "rows_total": len(rows),
+        "tasks_scored": n,
+        "tasks_voided": len(voided),
+        "voided": voided,
+        "totals": {
+            "council_wins": counts["council"], "solo_wins": counts["solo"], "ties": counts["tie"],
+            "council_win_rate_all_tasks": round(counts["council"] / n, 4) if n else None,
+            "council_win_rate_decisive": (round(counts["council"] / decisive, 4)
+                                          if decisive else None),
+            "mean_score": {"solo": _mean(sc["solo"]), "council": _mean(sc["council"])},
+            "agree_rate": round(agree / n, 4) if n else None,
+            "blind_grader_agreement_rate": (round(grader_agree / grader_judged, 4)
+                                            if grader_judged else None),
+        },
+        "cost": {
+            "free_only": True,
+            "usd": 0.0,
+            "calls": {"solo": calls["solo"], "council": calls["council"], "grader": calls["grader"]},
+            "calls_per_win": {"solo": _per_win(calls["solo"], counts["solo"]),
+                              "council": _per_win(calls["council"], counts["council"])},
+            "seconds": {k: round(v, 2) for k, v in secs.items()},
+            "seconds_per_win": {"solo": _per_win(secs["solo"], counts["solo"]),
+                                "council": _per_win(secs["council"], counts["council"])},
+            "usd_per_win": 0.0 if counts["solo"] or counts["council"] else None,
+            "note": "Cost is model calls and wall seconds; the transports recorded per row "
+                    "(megacook free-only router, OpenCode Go Plus allowance, local arbiter) "
+                    "bill nothing per call at the margin, so USD is 0.",
+        },
+        "roles": dict(roles, falsifier_verdicts=dict(falsifier_verdicts)),
+        "models": {
+            m: {"roles": sorted(s["roles"]), "tasks": s["tasks"], "wins": s["wins"],
+                "losses": s["losses"], "ties": s["ties"]}
+            for m, s in sorted(model_stats.items())
+        },
+        "routing": {},
+        "by_task": by_task,
+    }
+
+    # Which roles add value; what to drop.
+    keep, drop = [], []
+    if roles["arbiter_changed"] == 0:
+        drop.append("arbiter: never changed the final answer in %d tasks; the proposal always stood"
+                    % n)
+    elif roles["arbiter_change_improved"] >= roles["arbiter_change_hurt"] and \
+            roles["arbiter_change_improved"] > 0:
+        keep.append("arbiter: changed the answer %d times and improved the verified score %d times "
+                    "vs %d times hurt" % (roles["arbiter_changed"],
+                                          roles["arbiter_change_improved"],
+                                          roles["arbiter_change_hurt"]))
+    else:
+        drop.append("arbiter: its changes did not improve the verified score "
+                    "(improved %d, hurt %d)" % (roles["arbiter_change_improved"],
+                                                roles["arbiter_change_hurt"]))
+    if roles["falsifier_flagged_then_improved"] > 0:
+        keep.append("falsifier: %d of %d FLAWED flags led to a better final answer" % (
+            roles["falsifier_flagged_then_improved"], roles["falsifier_flagged"]))
+    else:
+        drop.append("falsifier: %d FLAWED flags produced no verified improvement"
+                    % roles["falsifier_flagged"])
+    g_rate = rollup["totals"]["blind_grader_agreement_rate"]
+    if g_rate is None:
+        drop.append("grader: no verdicts recorded")
+    elif g_rate >= 0.8:
+        keep.append("blind grader: agreed with the verified evidence on %d/%d tasks"
+                    % (grader_agree, grader_judged))
+    else:
+        drop.append("blind grader: agreed with the verified evidence on only %d/%d tasks"
+                    % (grader_agree, grader_judged))
+    rollup["keep"], rollup["drop"] = keep, drop
+
+    # Routing per task type.
+    for ttype, c in sorted(per_type.items()):
+        if c["council"] > c["solo"]:
+            rec = "council"
+        elif c["solo"] > c["council"]:
+            rec = "solo"
+        else:
+            rec = "hold"
+        rollup["routing"][ttype] = dict(c, recommend=rec)
+    return rollup
+
+
+def _na(v):
+    return "n/a" if v is None else v
+
+
+def render_md(r):
+    t = r["totals"]
+    c = r["cost"]
+    lines = [
+        "# Council scoreboard roll-up",
+        "",
+        f"Generated {r['generated_at']} · {r['tasks_scored']} tasks scored "
+        f"({r['rows_total']} scoreboard rows)",
+    ]
+    if r.get("tasks_voided"):
+        voided = ", ".join(f"{v['task_id']} ({', '.join(sorted(v['served_by_mismatches']))})"
+                           for v in r.get("voided", []))
+        lines.append(f"- {r['tasks_voided']} round(s) voided for served_by mismatch "
+                     f"(substituted model; not scored): {voided}")
+    lines += [
+        "",
+        "## Win rate",
+        f"- Council {t['council_wins']} · solo {t['solo_wins']} · ties {t['ties']}",
+        f"- Council win rate: {t['council_win_rate_all_tasks']} of all tasks, "
+        f"{_na(t['council_win_rate_decisive'])} of decisive tasks",
+        f"- Mean verified score: solo {t['mean_score']['solo']} · council {t['mean_score']['council']}",
+        f"- Arms agreed on the answer: {t['agree_rate']} of tasks",
+        f"- Blind grader agreed with the verified evidence: {_na(t['blind_grader_agreement_rate'])}",
+        "",
+        "## Cost per win (marginal USD = 0: free router pools / flat-rate allowance)",
+        f"- Calls: solo {c['calls']['solo']} ({_na(c['calls_per_win']['solo'])} per solo win) · "
+        f"council {c['calls']['council']} ({_na(c['calls_per_win']['council'])} per council win) · "
+        f"grader {c['calls']['grader']}",
+        f"- Seconds: solo {c['seconds']['solo']} ({_na(c['seconds_per_win']['solo'])} per solo win) · "
+        f"council {c['seconds']['council']} ({_na(c['seconds_per_win']['council'])} per council win)",
+        "",
+        "## Roles",
+        f"- proposer kept as final answer: {r['roles']['proposer_only_kept']} · "
+        f"arbiter changed it: {r['roles']['arbiter_changed']} "
+        f"(improved {r['roles']['arbiter_change_improved']}, hurt {r['roles']['arbiter_change_hurt']})",
+        f"- falsifier flagged FLAWED: {r['roles']['falsifier_flagged']} "
+        f"(led to improvement {r['roles']['falsifier_flagged_then_improved']}) · "
+        f"verdicts {r['roles'].get('falsifier_verdicts')}",
+        "",
+        "Keep: " + ("; ".join(r["keep"]) if r["keep"] else "nothing yet"),
+        "",
+        "Drop: " + ("; ".join(r["drop"]) if r["drop"] else "nothing"),
+        "",
+        "## Routing by task type",
+    ]
+    for k, v in sorted(r["routing"].items()):
+        lines.append(f"- {k}: council {v['council']} · solo {v['solo']} · tie {v['tie']} "
+                     f"→ route to **{v['recommend']}**")
+    lines += ["", "## Tasks", "",
+              "| task | type | solo | council | winner | agree | grader agrees | calls s/c |",
+              "|---|---|---|---|---|---|---|---|"]
+    for b in r["by_task"]:
+        lines.append(f"| {b['task_id']} | {b['task_type']} | {b['score_solo']} | "
+                     f"{b['score_council']} | {b['winner']} | {b['agree']} | "
+                     f"{b['grader_agrees']} | {b['calls_solo']}/{b['calls_council']} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--in", dest="inp", default=str(common.SCOREBOARD))
+    ap.add_argument("--json-out", default=str(common.COUNCIL_DIR / "rollup.json"))
+    ap.add_argument("--md-out", default=str(common.COUNCIL_DIR / "rollup.md"))
+    args = ap.parse_args(argv)
+    rows = common.read_rows(args.inp)
+    if not rows:
+        print("no scoreboard rows at", args.inp, file=sys.stderr)
+        return 1
+    r = build_rollup(rows)
+    Path(args.json_out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
+    Path(args.md_out).write_text(render_md(r), encoding="utf-8")
+    print(render_md(r))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

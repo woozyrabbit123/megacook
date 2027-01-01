@@ -1,0 +1,62 @@
+{
+ "id": "r01-ranking-score",
+ "type": "research",
+ "title": "megacook ranking: compute the decayed score for two models from their event logs",
+ "source": "megacook/store.py Store.ranking + ranking values from megacook/config.toml",
+ "evidence_kind": "live_code_computation",
+ "prompt": "Research question — how would megacook's router rank two candidate models right now? The router scores each model from its recorded events using Store.ranking():\n\ndef ranking(self, models):\n    now = self.clock()\n    r = self.cfg[\"ranking\"]\n    ...\n            for provider, mid in models:\n                rows = db.execute(\"SELECT * FROM events WHERE model=? ORDER BY id\", (key,)).fetchall()\n                weight = success_weight = latency_weight = 0.0\n                for e in rows:\n                    w = 0.5 ** (max(0.0, now - e[\"ts\"]) / r[\"half_life_seconds\"])\n                    weight += w\n                    if e[\"success\"]:\n                        success_weight += w\n                        latency_weight += w * e[\"latency\"]\n                # Prior of one pseudo-observation; old observations decay toward it.\n                success = (success_weight + 0.8) / (weight + 1.0)\n                latency = latency_weight / success_weight if success_weight > 1e-12 else 0.0\n                penalty = r[\"latency_penalty\"] * latency / (latency + r[\"latency_scale_seconds\"])\n                score = success * (1.0 - penalty)\n                ...\n                out.append({ \"model\": key, ...,\n                    \"score\": round(score, 6) })\n\n\nConfig values in force: half_life_seconds = 21600, latency_scale_seconds = 10.0, latency_penalty = 0.30.\n\nRecorded events (age = seconds before `now`; a failed request has error HTTP 500; its recorded latency is still used only if the event succeeded):\nModel alpha:\n  1) age 3600 s, success (HTTP 200), latency 2.0 s\n  2) age 7200 s, failure (HTTP 500), latency 0.4 s\n  3) age 21600 s, success (HTTP 200), latency 6.0 s\nModel beta:\n  1) age 1800 s, success (HTTP 200), latency 8.0 s\n  2) age 10800 s, success (HTTP 200), latency 1.0 s\n\nCompute the ranking score (as returned, rounded to 4 decimal places) for alpha and beta and say which model ranks first.",
+ "answer_hint": "JSON shape: {\"alpha\": <number rounded to 4 decimals>, \"beta\": <number rounded to 4 decimals>, \"winner\": \"alpha\" or \"beta\"}",
+ "ground_truth": "Executing the real Store.ranking() over these two event logs gives alpha = 0.635165 (rounded 0.6352) and beta = 0.832077 (rounded 0.8321); beta ranks first. alpha: decayed total weight 2.1846, success weight 1.3909 (ages 3600 s and 21600 s), latency weight 4.7818 -> success (1.3909+0.8)/(2.1846+1.0) = 0.6880, latency 4.7818/1.3909 = 3.4379 s, penalty 0.30*3.4379/(3.4379+10) = 0.0768, score 0.6880*(1-0.0768) = 0.6352. beta: decayed total weight 1.6510, success weight 1.6510, latency weight 8.2578 -> success (1.6510+0.8)/(1.6510+1.0) = 0.9249, latency 8.2578/1.6510 = 5.0017 s, penalty 0.30*5.0017/15.0017 = 0.1000, score 0.9249*0.9000 = 0.8321. Answers within 0.0015 of the executed value count as correct.",
+ "oracle": {
+  "alpha": 0.6352,
+  "beta": 0.8321,
+  "winner": "beta"
+ },
+ "wrong": {
+  "alpha": 0.61,
+  "beta": 0.83,
+  "winner": "beta"
+ },
+ "verify": {
+  "kind": "ranking_scores",
+  "params": {
+   "ranking": {
+    "half_life_seconds": 21600,
+    "latency_scale_seconds": 10.0,
+    "latency_penalty": 0.3
+   },
+   "events": {
+    "alpha": [
+     [
+      3600,
+      1,
+      2.0
+     ],
+     [
+      7200,
+      0,
+      0.4
+     ],
+     [
+      21600,
+      1,
+      6.0
+     ]
+    ],
+    "beta": [
+     [
+      1800,
+      1,
+      8.0
+     ],
+     [
+      10800,
+      1,
+      1.0
+     ]
+    ]
+   },
+   "tolerance": 0.0015
+  }
+ }
+}

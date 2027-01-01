@@ -416,6 +416,7 @@ call. Results are written locally only.
 ```bash
 megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
 megacook batch document ./notes --task summarise|extract|translate --out result.json
+megacook batch list [DIR]
 megacook batch status --out results.jsonl
 megacook batch resume --out results.jsonl
 megacook batch cancel --out results.jsonl
@@ -452,3 +453,15 @@ completes. Symlinks are never followed out of a document input directory,
 input files are never overwritten, output must not be inside the document
 input directory, and writing through an existing output symlink is refused.
 Prompts and upstream error bodies never appear in error messages.
+
+`batch list [DIR]` (default: current directory) is read-only discovery: it
+prints a JSON array of counts-only status rows (kind, status,
+total/completed/errors/pending, calls) for each immediate
+`*.megacook-batch` checkpoint in `DIR`, sorted by name -- or for `DIR`
+itself when it is a checkpoint/state directory (e.g. a custom
+`--state-dir`). Prompt and result content is never printed, symlinks are
+never followed, and nothing is written. A corrupt or planted checkpoint
+(bad or duplicate-key JSON, symlinked state dir or manifest,
+non-directory, oversize manifest) appears as a `status: "corrupt"` row
+without hiding the good batches, and the exit code is 1 if any corrupt
+row is present, 2 for a missing/non-directory/symlink `DIR`, else 0.

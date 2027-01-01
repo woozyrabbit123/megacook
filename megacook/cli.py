@@ -410,6 +410,10 @@ def _batch_command(args):
                                          reduce_group=args.reduce_group, **common)
     elif cmd == "resume":
         summary = batch_mod.resume_batch(state_dir(), client(), **common)
+    elif cmd == "list":
+        rows = batch_mod.list_batches(args.directory)
+        print(json.dumps(rows, indent=2))
+        return 1 if any(row.get("status") == "corrupt" for row in rows) else 0
     elif cmd == "status":
         print(json.dumps(batch_mod.batch_status(state_dir()), indent=2))
         return 0
@@ -676,6 +680,11 @@ def main(argv=None):
     _batch_common(bdoc)
     bresume = bsub.add_parser("resume", help="resume a paused/crashed batch, skipping completed records")
     _batch_common(bresume, max_calls_default=None)
+    blist = bsub.add_parser(
+        "list", help="list resumable batch checkpoints in a directory (read-only)")
+    blist.add_argument("directory", nargs="?", default=".",
+                       help="directory to scan, or a checkpoint/state directory "
+                            "itself (default: current directory)")
     for name, help_text in (("status", "show batch progress from its checkpoint"),
                             ("cancel", "ask a running batch to stop after in-flight calls")):
         bcmd = bsub.add_parser(name, help=help_text)

@@ -17,6 +17,14 @@ by construction rather than by an external rotator:
 - A malformed clock (NaN/inf/huge/non-numeric, or one that raises) falls
   back to the wall clock, then to the epoch, so recording a crash never
   masks the crash itself with a raw ``ValueError``/``OverflowError``.
+- Journal capture is bounded before the record caps run: ``journalctl``
+  output is streamed (never buffered whole), decoded as UTF-8 with
+  replacement so binary a unit printed cannot raise ``UnicodeDecodeError``
+  out of the recorder, at most ``MAX_JOURNAL_CAPTURE_BYTES`` are processed
+  in at most ``_JOURNAL_TIMEOUT_SECONDS``, bytes kept per line are capped
+  (the rest of a huge line is drained and discarded, so later lines still
+  arrive), stderr is discarded rather than buffered, and the child is
+  killed and reaped on timeout or when the byte budget is exhausted.
 
 Privacy is unchanged: files are 0600 from creation, a symlinked
 ``crash.log`` is refused (``O_NOFOLLOW``) rather than followed, and the
@@ -29,10 +37,12 @@ import fcntl
 import json
 import math
 import os
+import select
 import stat
 import subprocess
 import tempfile
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,6 +53,13 @@ MAX_CRASH_LOG_BYTES = 1024 * 1024
 MAX_LOG_LINES = 30
 MAX_LINE_CHARS = 2000
 MAX_FIELD_CHARS = 512
+# Journal capture bounds (see module docstring): bytes kept per line are
+# enough for MAX_LINE_CHARS of 4-byte UTF-8; total bytes processed and wall
+# time are capped so a flooding/hanging journalctl cannot stall or OOM the
+# failure path. Anything cut carries the truncation marker.
+MAX_JOURNAL_LINE_BYTES = MAX_LINE_CHARS * 4
+MAX_JOURNAL_CAPTURE_BYTES = 4 * 1024 * 1024
+_JOURNAL_TIMEOUT_SECONDS = 5.0
 _TRUNCATED = "...[truncated]"
 # datetime.fromtimestamp range guard (9999-12-31T23:59:59Z).
 _MAX_TIMESTAMP = 253402300799
@@ -56,17 +73,102 @@ def _journal_lines(unit: str, limit: int = 30) -> list[str]:
             or any(ord(c) < 0x20 or ord(c) == 0x7F for c in unit)):
         return []
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             # --unit=<value> form: a unit name can never be read as an option.
             ["journalctl", "--user", f"--unit={unit}", "-n", str(limit),
              "--no-pager", "-o", "cat"],
-            capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            # stderr is diagnostics we never record: discard it instead of
+            # buffering an unbounded amount of it in the failure path.
+            stderr=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return []
-    if proc.returncode:
+    lines: deque[str] = deque(maxlen=limit)
+    current = bytearray()
+    current_truncated = False
+
+    def finish_line() -> None:
+        nonlocal current, current_truncated
+        raw = bytes(current)
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        # Replacement decoding: binary a unit printed must never raise
+        # UnicodeDecodeError out of the crash recorder.
+        text = raw.decode("utf-8", "replace")
+        if current_truncated:
+            text += _TRUNCATED
+        if text:
+            lines.append(_cap_text(text, MAX_LINE_CHARS))
+        current = bytearray()
+        current_truncated = False
+
+    def feed(chunk: bytes) -> None:
+        nonlocal current, current_truncated
+        start = 0
+        while True:
+            newline = chunk.find(b"\n", start)
+            segment = chunk[start:] if newline < 0 else chunk[start:newline]
+            room = MAX_JOURNAL_LINE_BYTES - len(current)
+            if len(segment) > room:
+                # Keep only the capped prefix; drain and discard the rest
+                # of the huge line so later lines still arrive.
+                current += segment[:room]
+                current_truncated = True
+            else:
+                current += segment
+            if newline < 0:
+                return
+            finish_line()
+            start = newline + 1
+
+    processed = 0
+    stopped_early = False
+    deadline = time.monotonic() + _JOURNAL_TIMEOUT_SECONDS
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stopped_early = True
+                break
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                stopped_early = True
+                break
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break  # EOF
+            processed += len(chunk)
+            if processed > MAX_JOURNAL_CAPTURE_BYTES:
+                # Feed only up to the budget, then stop: capture memory
+                # and work stay bounded however much journalctl emits.
+                feed(chunk[:len(chunk) - (processed
+                                          - MAX_JOURNAL_CAPTURE_BYTES)])
+                stopped_early = True
+                break
+            feed(chunk)
+    except OSError:
+        stopped_early = True
+    finally:
+        if proc.poll() is None:
+            if stopped_early:
+                proc.kill()
+            else:
+                # EOF but the child has not exited: give it only the time
+                # left in the budget, then kill rather than hang recording.
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    stopped_early = True
+                    proc.kill()
+        proc.wait()  # always reap; never leave a zombie journalctl
+        proc.stdout.close()
+    if current or current_truncated:
+        finish_line()
+    if not stopped_early and proc.returncode:
         return []
-    return [line for line in proc.stdout.splitlines() if line][-limit:]
+    return list(lines)
 
 
 def _coerce_text(value) -> str:

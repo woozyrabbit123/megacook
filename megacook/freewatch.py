@@ -25,8 +25,10 @@ pass as free: a non-list ``data``/``models``/``supportedGenerationMethods``
 keeps its previous snapshot; price evidence must be a finite, non-bool
 number (openrouter's finite string forms like ``"0"`` still count); ids with
 whitespace or control characters are refused for every source; the fetch
-body is size-bounded and the timeout must be finite and positive.  When in
-doubt, not free.
+body is size-bounded, the timeout must be finite and positive, redirects
+are refused and proxy env vars ignored so a key-bearing fetch (nvidia,
+gemini) can only reach its fixed catalogue endpoint.  When in doubt, not
+free.
 
 Every run also appends one record to ``history.jsonl`` in the state dir
 (0600, append-only).  ``--history`` reports the trend over the most recent
@@ -200,6 +202,32 @@ def _entries(payload, key, source):
     return entries
 
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: catalogue URLs are fixed official https endpoints.
+
+    Returning None makes urllib raise HTTPError for the 30x instead of
+    following it.  Following would copy the Authorization / x-goog-api-key
+    header to the redirect target (urllib strips only content headers), so
+    a compromised or downgrading endpoint could harvest the nvidia/gemini
+    key and substitute the catalogue diffed against the £0 allowlist.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_catalogue(req, timeout):
+    """Open a catalogue request with no redirects and no ambient proxy.
+
+    ``ProxyHandler({})`` ignores http_proxy/https_proxy env vars, matching
+    every other key-bearing client in the codebase: the operator chose the
+    fixed catalogue endpoint, not whatever proxy the environment names.
+    """
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
+    return opener.open(req, timeout=timeout)
+
 def fetch_source(name, env=None, timeout=25.0):
     """GET one catalogue and return the parsed JSON body.
 
@@ -214,7 +242,7 @@ def fetch_source(name, env=None, timeout=25.0):
     except WatchError as exc:
         raise WatchError(f"{name}: {exc}") from exc
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_catalogue(req, timeout=timeout) as resp:
             try:
                 raw = resp.read(MAX_CATALOGUE_BYTES + 1)
             except TypeError:
@@ -231,7 +259,7 @@ def fetch_source(name, env=None, timeout=25.0):
             f"{name}: catalogue exceeds {MAX_CATALOGUE_BYTES} bytes (refused)")
     try:
         return json.loads(raw)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise WatchError(f"{name}: catalogue is not JSON") from exc
 
 

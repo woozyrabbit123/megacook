@@ -120,6 +120,81 @@ LEDGER_DEFAULTS = {
 
 LEDGER_COLUMNS = ("provider",) + tuple(LEDGER_DEFAULTS)
 
+# Worker-node registry bounds (issue #374). Registration is authenticated by a
+# shared join token every worker holds, so row count and per-row payload must
+# be bounded in the store itself, not only at the HTTP edge; reads must also
+# fail closed on planted/corrupt rows instead of echoing them or 500ing.
+MAX_NODES = 128               # registered rows; fleet is a handful of machines
+MAX_LISTED_NODES = 512        # planted-DB defence for list/status reads
+NODE_PRUNE_AFTER_SECONDS = 3600.0   # unseen this long: prunable to make room
+NODE_CLOCK_SKEW_SECONDS = 300.0     # last_seen further ahead = corrupt, stale
+MAX_NODE_CAPABILITY_ENTRIES = 32    # top-level and per nested object
+MAX_NODE_CAPABILITIES_BYTES = 8192  # serialized, per node
+MAX_STALE_AFTER_SECONDS = 86400.0
+
+
+class NodeLimitError(RuntimeError):
+    """The node registry is full of recently-seen nodes."""
+
+
+def _clean_node_text(value, limit):
+    """Bounded printable text or None: no control chars, no surrogates."""
+    if not isinstance(value, str) or len(value) > limit:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or 0xD800 <= ord(c) <= 0xDFFF
+           for c in value):
+        return None
+    return value
+
+
+def _node_capability_scalar(value):
+    """JSON-safe capability scalar, or None to drop (existing drop policy)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _clean_node_text(value, 256)
+    if isinstance(value, int):
+        return value if -(2 ** 63) <= value < 2 ** 63 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def clean_node_capabilities(caps):
+    """Bounded, JSON-safe capabilities dict; unsafe entries are dropped.
+
+    One implementation for the HTTP edge, direct store writes and planted-row
+    reads, so a value refused on the way in cannot reappear on the way out.
+    """
+    if not isinstance(caps, dict):
+        return {}
+    clean = {}
+    for key, value in caps.items():
+        if len(clean) >= MAX_NODE_CAPABILITY_ENTRIES:
+            break
+        if _clean_node_text(key, 64) is None or not key:
+            continue
+        safe = _node_capability_scalar(value)
+        if safe is not None:
+            clean[key] = safe
+        elif isinstance(value, dict):
+            inner = {}
+            for ikey, ivalue in value.items():
+                if len(inner) >= MAX_NODE_CAPABILITY_ENTRIES:
+                    break
+                if _clean_node_text(ikey, 64) is None or not ikey:
+                    continue
+                isafe = _node_capability_scalar(ivalue)
+                if isafe is not None:
+                    inner[ikey] = isafe
+            if inner:
+                clean[key] = inner
+    while clean and len(json.dumps(
+            clean, ensure_ascii=False, allow_nan=False).encode("utf-8")) \
+            > MAX_NODE_CAPABILITIES_BYTES:
+        clean.popitem()
+    return clean
+
 
 class Store:
     def __init__(self, cfg, clock=time.time):
@@ -1150,28 +1225,88 @@ class Store:
         return hashlib.sha256(str(token).encode("utf-8", "surrogatepass")).hexdigest()
 
     @staticmethod
+    def _node_timestamp(value):
+        """Finite non-negative epoch float, or None for a corrupt/planted row.
+
+        SQLite type affinity lets TEXT (or a huge/negative REAL) sit in the
+        REAL timestamp columns; float() on those used to 500 /v1/nodes and
+        /v1/status, and a far-future last_seen read as active forever.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            ts = float(value)
+        except OverflowError:
+            return None
+        return ts if math.isfinite(ts) and ts >= 0 else None
+
+    @staticmethod
     def _node_row(row):
         caps = row["capabilities"]
-        try:
-            caps = json.loads(caps) if caps else {}
-        except (TypeError, ValueError):
+        # A planted capabilities blob is never parsed unbounded or echoed
+        # as-is: oversized/non-text/non-object becomes {}, and what remains
+        # goes through the same cleaner as registration (no NaN/Infinity,
+        # no control/surrogate strings, bounded count and size).
+        if not isinstance(caps, str) or len(caps) > MAX_NODE_CAPABILITIES_BYTES * 4:
             caps = {}
-        if not isinstance(caps, dict):
-            caps = {}
+        else:
+            try:
+                caps = json.loads(caps) if caps else {}
+            except ValueError:
+                caps = {}
+        name = _clean_node_text(row["name"], 64)
+        addr = _clean_node_text(row["addr"], 256)
+        node_id = _clean_node_text(row["node_id"], 128)
         return {
-            "node_id": row["node_id"],
-            "name": row["name"],
-            "addr": row["addr"],
-            "capabilities": caps,
-            "registered_at": row["registered_at"],
-            "last_seen": row["last_seen"],
+            "node_id": node_id if node_id is not None else "",
+            "name": name if name is not None else "",
+            "addr": addr,
+            "capabilities": clean_node_capabilities(caps),
+            "registered_at": Store._node_timestamp(row["registered_at"]) or 0.0,
+            "last_seen": Store._node_timestamp(row["last_seen"]) or 0.0,
         }
 
     def register_node(self, node_id, name, token, addr, capabilities):
+        if _clean_node_text(node_id, 128) is None or not node_id:
+            raise ValueError("node_id must be a short printable string")
+        if _clean_node_text(name, 64) is None or not name:
+            raise ValueError("name must be a short printable string")
+        if addr is not None and _clean_node_text(addr, 256) is None:
+            raise ValueError("addr must be a short printable string")
+        if not isinstance(token, str) or not token or len(token) > 512 \
+                or _clean_node_text(token, 512) is None:
+            raise ValueError("token must be a short printable string")
+        if capabilities is None:
+            capabilities = {}
+        if not isinstance(capabilities, dict):
+            raise ValueError("capabilities must be an object")
+        clean = clean_node_capabilities(capabilities)
+        if clean != capabilities:
+            # The HTTP edge pre-cleans (drop policy); a direct caller passing
+            # NaN/surrogate/oversized capabilities is a bug, not data to store.
+            raise ValueError("capabilities contain unsafe or oversized values")
+        caps = json.dumps(clean, ensure_ascii=False, sort_keys=True,
+                          allow_nan=False)
         now = self.clock()
-        caps = json.dumps(capabilities or {}, ensure_ascii=False, sort_keys=True)
         digest = self._token_digest(token)
         with self.tx() as db:
+            exists = db.execute("SELECT 1 FROM nodes WHERE node_id=?",
+                                (node_id,)).fetchone()
+            if exists is None:
+                count = db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+                if count >= MAX_NODES:
+                    # Make room only from rows unseen for over an hour (a
+                    # returning node then gets 404 and rejoins, fail-closed);
+                    # never evict a recently-seen node for a new registration.
+                    db.execute(
+                        "DELETE FROM nodes WHERE typeof(last_seen) IN "
+                        "('integer','real') AND last_seen < ?",
+                        (now - NODE_PRUNE_AFTER_SECONDS,))
+                    count = db.execute(
+                        "SELECT COUNT(*) FROM nodes").fetchone()[0]
+                    if count >= MAX_NODES:
+                        raise NodeLimitError(
+                            f"node registry is full ({MAX_NODES} nodes)")
             db.execute("""INSERT INTO nodes(node_id,name,token_digest,addr,capabilities,registered_at,last_seen)
                 VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(node_id) DO UPDATE SET
@@ -1181,28 +1316,55 @@ class Store:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         return self._node_row(row)
 
+    @staticmethod
+    def _node_token_ok(row, token):
+        digest = row["token_digest"]
+        if not isinstance(digest, str) or not isinstance(token, str) \
+                or not token or len(token) > 512:
+            return False
+        return hmac.compare_digest(digest, Store._token_digest(token))
+
     def heartbeat_node(self, node_id, token):
         now = self.clock()
         with self.tx() as db:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
             if row is None:
                 return None, "unknown"
-            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
+            if not self._node_token_ok(row, token):
                 return None, "forbidden"
             db.execute("UPDATE nodes SET last_seen=? WHERE node_id=?", (now, node_id))
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         return self._node_row(row), "ok"
 
     def list_nodes(self, stale_after=90):
+        # A NaN/inf/huge/text stale window must not disable staleness or 500:
+        # invalid falls back to the default, finite values clamp to a day.
+        try:
+            window = float(stale_after)
+        except (TypeError, ValueError, OverflowError):
+            window = 90.0
+        if not math.isfinite(window):
+            window = 90.0
+        window = min(max(window, 0.0), MAX_STALE_AFTER_SECONDS)
         now = self.clock()
         with self.tx() as db:
-            rows = db.execute("SELECT * FROM nodes ORDER BY registered_at, node_id").fetchall()
+            rows = db.execute(
+                "SELECT * FROM nodes ORDER BY registered_at, node_id "
+                "LIMIT ?", (MAX_LISTED_NODES,)).fetchall()
         out = []
         for row in rows:
             item = self._node_row(row)
-            age = max(0.0, now - float(row["last_seen"]))
-            item["age_seconds"] = round(age, 3)
-            item["stale"] = age > float(stale_after)
+            last_seen = self._node_timestamp(row["last_seen"])
+            if last_seen is None or last_seen > now + NODE_CLOCK_SKEW_SECONDS:
+                # Corrupt or far-future (planted / clock jumped): stale,
+                # never active-forever. Small skew still reads active and
+                # the next heartbeat rewrites last_seen with the new clock.
+                item["age_seconds"] = round(window + 1, 3)
+                item["stale"] = True
+            else:
+                age = max(0.0, now - last_seen)
+                item["age_seconds"] = round(age, 3)
+                item["stale"] = age > window
             out.append(item)
         return out
 
@@ -1211,7 +1373,7 @@ class Store:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
             if row is None:
                 return "unknown"
-            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
+            if not self._node_token_ok(row, token):
                 return "forbidden"
             db.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
         return "ok"

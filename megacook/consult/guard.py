@@ -165,6 +165,160 @@ def check_pack(text: str, limit: int = MAX_PACK_CHARS, source: str = "") -> None
     check_text(text, source)
 
 
+# -- offline explain ---------------------------------------------------------------------
+#
+# ``check_pack``/``check_text`` answer with an exception carrying at most five
+# findings, and the CLI ``check`` command reports findings *or* oversize, never
+# both.  ``explain`` is the missing read-only verdict for a sample: it groups
+# every finding by rule with counts, (bounded) line numbers and a remediation
+# hint, reports oversize at the same time, and never echoes matched text or
+# any other part of the sample.  It is a pure function of the text handed to
+# it -- it opens no paths (a path-like sample is scanned as text, so symlink /
+# FIFO tricks have nothing to act on), writes nothing, and sends nothing.  An
+# "allowed" verdict means only that this guard and the size cap pass; rate
+# limits and every other gate still apply, and explain approves no send.
+
+#: Hard ceiling on how much of a sample explain will scan.  Beyond it the
+#: verdict fails closed (refused, ``scan_complete`` False) rather than
+#: scanning unbounded input or claiming a clean result it did not check.
+EXPLAIN_SCAN_CAP = 200_000
+#: Line numbers listed per rule; the count itself stays exact.
+EXPLAIN_MAX_LINES_PER_RULE = 20
+_EXPLAIN_SOURCE_MAX = 80
+
+_REMEDIATION = {
+    "private-key": "remove the PEM block; never paste key material, reference it by name only",
+    "api-key": "remove the token literal; use an environment-variable placeholder instead",
+    "jwt": "remove the token; describe the auth flow without a live credential",
+    "bearer": "remove the Bearer token; use a placeholder such as Bearer $TOKEN",
+    "credential-assignment": "replace the literal value with an env-var / code reference",
+    "national-insurance": "remove the National Insurance number; it never goes to a chatbot",
+    "nhs-number": "remove the NHS-number-shaped ID; it never goes to a chatbot",
+    "id-number-labelled": "remove the labelled ID number; it never goes to a chatbot",
+    "date-of-birth": "remove the date of birth; it never goes to a chatbot",
+    "health-benefits-doc": "remove the health/benefits content; summarise without the document",
+    "private-store-path": "remove the private credential-store path from the sample",
+}
+_REMEDIATION_FALLBACK = "remove the flagged content; it never goes to a chatbot"
+
+
+@dataclass(frozen=True)
+class RuleSummary:
+    rule: str
+    label: str
+    count: int
+    lines: tuple[int, ...]
+    lines_truncated: bool
+    remediation: str
+
+    def to_dict(self) -> dict:
+        return {"rule": self.rule, "label": self.label, "count": self.count,
+                "lines": list(self.lines), "lines_truncated": self.lines_truncated,
+                "remediation": self.remediation}
+
+
+@dataclass(frozen=True)
+class GuardExplanation:
+    allowed: bool
+    source: str
+    chars: int
+    limit: int
+    over_by: int
+    scanned_chars: int
+    scan_complete: bool
+    finding_count: int
+    rules: tuple[RuleSummary, ...]
+    reasons: tuple[str, ...]
+    sends_nothing: bool = True
+
+    @property
+    def verdict(self) -> str:
+        return "allowed" if self.allowed else "refused"
+
+    def to_dict(self) -> dict:
+        return {"verdict": self.verdict, "allowed": self.allowed, "source": self.source,
+                "chars": self.chars, "limit": self.limit, "over_by": self.over_by,
+                "scanned_chars": self.scanned_chars, "scan_complete": self.scan_complete,
+                "finding_count": self.finding_count,
+                "rules": [r.to_dict() for r in self.rules],
+                "reasons": list(self.reasons), "sends_nothing": self.sends_nothing}
+
+    def render(self) -> str:
+        where = f" for {self.source}" if self.source else ""
+        lines = [f"guard verdict{where}: {self.verdict} "
+                 f"({self.chars} chars, limit {self.limit}"
+                 + (f", {self.over_by} over" if self.over_by else "") + ")"]
+        if not self.scan_complete:
+            lines.append(f"scan incomplete: only the first {self.scanned_chars} chars "
+                         "were scanned; finding counts are a lower bound")
+        for rule in self.rules:
+            shown = ", ".join(str(n) for n in rule.lines)
+            more = ", ..." if rule.lines_truncated else ""
+            lines.append(f"- {rule.label} (rule {rule.rule}): {rule.count} finding(s) "
+                         f"on line(s) {shown}{more}; fix: {rule.remediation}")
+        if self.allowed:
+            lines.append("no hard-limit findings and within the size cap; this is the "
+                         "guard verdict only -- rate limits and other gates still apply")
+        lines.append("offline explain: nothing was sent")
+        return "\n".join(lines)
+
+
+def _explain_source(source: object) -> str:
+    if not isinstance(source, str) or not source:
+        return ""
+    # A label carrying a finding (or a private-store path) is withheld whole:
+    # echoing part of it could echo the secret.  Control characters are
+    # stripped and the label bounded so it cannot forge extra output lines.
+    # Scan a window far wider than the shown prefix (so a finding overlapping
+    # it is still caught) without scanning an unbounded label.
+    if scan(source[:4096]):
+        return "[source withheld]"
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in source).strip()
+    return cleaned[:_EXPLAIN_SOURCE_MAX]
+
+
+def explain(text: str, *, limit: int = MAX_PACK_CHARS, source: str = "") -> GuardExplanation:
+    """Explain the guard verdict for ``text`` offline; sends and writes nothing.
+
+    Mirrors :func:`check_pack` (same scan, same size cap) but returns the
+    whole picture instead of raising on the first problem: oversize and
+    findings are reported together, grouped by rule.  Inputs past
+    :data:`EXPLAIN_SCAN_CAP` fail closed as refused with an incomplete scan.
+    """
+    if not isinstance(text, str):
+        raise UsageError("guard explain needs text (str); nothing was sent")
+    if (isinstance(limit, bool) or not isinstance(limit, int)
+            or not 0 < limit <= 100_000_000):
+        raise UsageError("context pack limit must be positive")
+    chars = len(text)
+    scan_complete = chars <= EXPLAIN_SCAN_CAP
+    scanned = text if scan_complete else text[:EXPLAIN_SCAN_CAP]
+    grouped: dict[str, dict] = {}
+    for finding in scan(scanned):
+        entry = grouped.setdefault(finding.rule, {"label": finding.label, "lines": []})
+        entry["lines"].append(finding.line)
+    rules = tuple(
+        RuleSummary(rule=rule, label=entry["label"], count=len(entry["lines"]),
+                    lines=tuple(entry["lines"][:EXPLAIN_MAX_LINES_PER_RULE]),
+                    lines_truncated=len(entry["lines"]) > EXPLAIN_MAX_LINES_PER_RULE,
+                    remediation=_REMEDIATION.get(rule, _REMEDIATION_FALLBACK))
+        for rule, entry in grouped.items())
+    over_by = max(0, chars - limit)
+    reasons: list[str] = []
+    if not scan_complete:
+        reasons.append(f"sample is {chars} chars, too large to explain safely "
+                       f"(scan cap {EXPLAIN_SCAN_CAP}); refused without a complete scan")
+    if over_by:
+        reasons.append(f"{chars} chars is {over_by} over the {limit}-char limit")
+    reasons.extend(f"{r.label} (rule {r.rule}): {r.count} finding(s)" for r in rules)
+    return GuardExplanation(
+        allowed=scan_complete and not over_by and not rules,
+        source=_explain_source(source), chars=chars, limit=limit, over_by=over_by,
+        scanned_chars=len(scanned), scan_complete=scan_complete,
+        finding_count=sum(r.count for r in rules), rules=rules,
+        reasons=tuple(reasons))
+
+
 def guard_path(path: str | Path) -> None:
     """Refuse a context path that names a private credential store.
 

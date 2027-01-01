@@ -124,26 +124,8 @@ def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
     return gpus
 
 
-def probe_apple(machine: str, run=subprocess.run) -> list:
-    """Apple Silicon GPU (unified memory: VRAM is derived from total RAM later)."""
-    if machine not in ("arm64", "aarch64"):
-        return []
-    try:
-        res = run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if getattr(res, "returncode", 1) != 0:
-        return []
-    brand = (getattr(res, "stdout", "") or "").strip()
-    if not brand.startswith("Apple"):
-        return []
-    return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
-
-
-def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
+def probe_gpu(which=shutil.which, run=subprocess.run) -> dict:
     gpus = probe_nvidia(which=which, run=run)
-    if not gpus and system == "Darwin":
-        gpus = probe_apple(machine, run=run)
     if not gpus:
         return {"vendor": None, "name": None, "count": 0, "vram_mb": None, "vram_source": None}
     first = gpus[0]
@@ -179,15 +161,13 @@ def detect_keys(env=None, env_file=None) -> dict:
 
 
 def detect(env=None, system=None, machine=None, which=shutil.which, run=subprocess.run,
-           read=read_text, exists=_exists, logical=None, env_file=None,
-           darwin_memory=None) -> dict:
+           read=read_text, exists=_exists, logical=None, env_file=None) -> dict:
     """Probe the machine.  Every probe is injectable; defaults read the host."""
     env = os.environ if env is None else env
     system = system or platform.system()
     machine = machine or platform.machine()
-    if system not in ("Linux", "Darwin"):
-        raise RuntimeError(f"unsupported OS {system!r}: megacook installs on Linux, "
-                           "macOS and WSL only")
+    if system != "Linux":
+        raise RuntimeError(f"unsupported OS {system!r}: megacook installs on Linux only")
     if logical is None:
         # Affinity-aware: a container pinned to 4 CPUs reports 4, not the host's count.
         try:
@@ -195,39 +175,24 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
         except (AttributeError, OSError):
             logical = os.cpu_count() or 1
 
-    proc_version = (read("/proc/version") or "").lower()
-    wsl = system == "Linux" and ("microsoft" in proc_version or bool(env.get("WSL_DISTRO_NAME")))
     container = exists("/.dockerenv") or exists("/run/.containerenv") or bool(env.get("container"))
-    if system == "Darwin":
-        init = "launchd"
-        flavor = "macos"
-    else:
-        init = "systemd" if (which("systemctl") and exists("/run/systemd/system")) else "none"
-        flavor = "wsl" if wsl else "linux"
-
-    if system == "Darwin":
-        if darwin_memory is None:
-            from .autoscaler import read_memory_darwin
-            darwin_memory = read_memory_darwin(run=run)
-        mem = darwin_memory
-    else:
-        text = read("/proc/meminfo")
-        if text is None:
-            raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
-        mem = parse_meminfo(text)
+    init = "systemd" if (which("systemctl") and exists("/run/systemd/system")) else "none"
+    text = read("/proc/meminfo")
+    if text is None:
+        raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
+    mem = parse_meminfo(text)
     cgroup_mb = read_cgroup_limit_mb(read=read)
     total_mb = int(mem.get("total_mb") or 0)
     effective_mb = min(total_mb, cgroup_mb) if cgroup_mb else total_mb
 
     cpuinfo = parse_cpuinfo(read("/proc/cpuinfo") or "")
-    gpu = probe_gpu(system, machine, which=which, run=run)
+    gpu = probe_gpu(which=which, run=run)
     return {
         "platform": system,
         "arch": machine,
-        "flavor": flavor,
+        "flavor": "linux",
         "init": init,
         "container": bool(container),
-        "wsl": wsl,
         "cpu": {"logical": int(logical), "physical": cpuinfo["physical"], "model": cpuinfo["model"]},
         "memory": {"total_mb": total_mb, "available_mb": int(mem.get("available_mb") or 0),
                    "swap_total_mb": int(mem.get("swap_total_mb") or 0),
@@ -241,12 +206,10 @@ def _round128(value: float) -> int:
     return int(round(value / 128.0) * 128)
 
 
-def local_model_plan(gpu: dict, ram_mb: int) -> dict:
-    """What local model (if any) this machine could host, from VRAM or Apple RAM."""
+def local_model_plan(gpu: dict) -> dict:
+    """What local model (if any) this machine could host from dedicated VRAM."""
     vram = gpu.get("vram_mb")
     source = gpu.get("vram_source")
-    if vram is None and source == "unified":
-        vram = int(ram_mb * 0.65)
     vram = int(vram) if vram else None
     if vram is None:
         tier, params, note = None, None, ("no GPU detected: cloud free tiers only; a CPU-only local "
@@ -259,8 +222,6 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
         tier, params, note = "small", 3.0, "about a 3B q4 local model fits"
     else:
         tier, params, note = None, None, "GPU has under 4 GB usable VRAM: no local model tier"
-    if source == "unified" and vram:
-        note += " (Apple unified memory: 65% of RAM counted as usable)"
     return {"recommended": tier is not None, "tier": tier, "max_params_b": params,
             "vram_mb": vram, "source": source, "note": note}
 
@@ -295,7 +256,7 @@ def plan(facts: dict) -> dict:
         "worker_mb": worker_mb,
         "reserve_mb": reserve_mb,
         "caps": {"cpu": cpu_cap, "ram": ram_cap},
-        "local_model": local_model_plan(facts.get("gpu") or {}, ram),
+        "local_model": local_model_plan(facts.get("gpu") or {}),
         "providers_ready": ready,
         "has_ready_provider": bool(ready),
         "notes": notes,

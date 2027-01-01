@@ -26,10 +26,7 @@ from ..private_fs import open_private_lock
 from . import SURFACES, resolve_surface, state_home
 from .errors import UsageError
 
-try:  # pragma: no cover - fcntl exists on Linux/macOS
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
+import fcntl
 
 HOUR = 3600.0
 DAY = 86400.0
@@ -124,9 +121,6 @@ class RateLimiter:
     @contextmanager
     def _locked(self):
         self.home.mkdir(parents=True, exist_ok=True)
-        if fcntl is None:  # pragma: no cover
-            yield
-            return
         with open_private_lock(self._lock_path) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:

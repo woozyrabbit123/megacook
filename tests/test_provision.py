@@ -2,11 +2,10 @@
 
 The full-flow test uses a real venv and a real check-config; the
 service-manager tests inject a recorder so the exact commands are asserted
-without touching this machine's systemd or launchd.
+without touching this machine's systemd user manager.
 """
 import copy
 import os
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -19,13 +18,13 @@ from megacook import provision, resources
 REPO = Path(__file__).resolve().parents[1]
 
 
-def facts(init="systemd", wsl=False, container=False, logical=8, total=16384,
+def facts(init="systemd", container=False, logical=8, total=16384,
           available=8000, cgroup=None):
     eff = min(total, cgroup) if cgroup else total
     return {
         "platform": "Linux", "arch": "x86_64",
-        "flavor": "wsl" if wsl else "linux", "init": init,
-        "container": container, "wsl": wsl,
+        "flavor": "linux", "init": init,
+        "container": container,
         "cpu": {"logical": logical, "physical": logical // 2, "model": "Test CPU"},
         "memory": {"total_mb": total, "available_mb": available, "swap_total_mb": 0,
                    "cgroup_limit_mb": cgroup, "effective_total_mb": eff},
@@ -99,19 +98,6 @@ def test_render_units_system_layout_is_the_shipped_units_untouched():
     for name in provision.UNITS:
         assert rendered["units"][name] == (REPO / "systemd" / name).read_text()
     assert rendered["dropins"] == {}
-
-
-def test_launchd_plist_roundtrips_through_plistlib(tmp_path):
-    text = provision.launchd_plist("com.megacook.router",
-                                   ["/home/u/.local/share/megacook/venv/bin/megacook",
-                                    "--config", "/home/u/.config/megacook/config.toml", "router"],
-                                   {"HOME": "/home/u", "MEGACOOK_DEV_CONFIG": "1"}, tmp_path / "logs")
-    plist = plistlib.loads(text.encode())
-    assert plist["Label"] == "com.megacook.router"
-    assert plist["ProgramArguments"][-1] == "router"
-    assert plist["EnvironmentVariables"]["MEGACOOK_DEV_CONFIG"] == "1"
-    assert plist["RunAtLoad"] is True and plist["KeepAlive"] is True
-    assert plist["StandardOutPath"] == str(tmp_path / "logs/com.megacook.router.out.log")
 
 
 def test_user_config_text_applies_plan_and_points_the_kill_switch_at_the_user_dir():
@@ -442,50 +428,20 @@ def test_systemd_linger_failure_only_warns(tmp_path):
     assert any("could not enable linger" in line for line in lines)
 
 
-def test_launchd_layout_writes_and_bootstraps_plists(tmp_path):
-    home = tmp_path / "home"
-    fake_venv(home)
-    site = home / ".local/share/megacook/venv/lib/site-packages"
-    site.mkdir(parents=True)
-    rec = Recorder(purelib=site)
-    mac = facts(init="launchd")
-    mac.update({"platform": "Darwin", "flavor": "macos", "arch": "arm64"})
-    installer, lines = make(tmp_path, run=rec, which=lambda n: None, facts=mac, no_start=False,
-                            uid=501)
-    assert installer.run_all() == 0
-
-    agents = home / "Library/LaunchAgents"
-    router = plistlib.loads((agents / "com.megacook.router.plist").read_bytes())
-    autoscaler = plistlib.loads((agents / "com.megacook.autoscaler.plist").read_bytes())
-    assert router["ProgramArguments"] == [
-        str(home / ".local/share/megacook/venv/bin/megacook"),
-        "--config", str(home / ".config/megacook/config.toml"), "router"]
-    assert autoscaler["ProgramArguments"][-1] == "autoscaler"
-    assert router["EnvironmentVariables"]["MEGACOOK_DEV_CONFIG"] == "1"
-    assert router["EnvironmentVariables"]["HOME"] == str(home)
-
-    cmds = rec.commands()
-    assert "launchctl bootstrap gui/501 " + str(agents / "com.megacook.router.plist") in cmds
-    assert "launchctl bootstrap gui/501 " + str(agents / "com.megacook.autoscaler.plist") in cmds
-    assert not any(c.startswith("systemctl") for c in cmds)
-    assert any("bootstrapped router + autoscaler" in line for line in lines)
-
-
-def test_no_service_manager_prints_manual_start_and_wsl_notes(tmp_path):
+def test_no_systemd_user_manager_prints_manual_start(tmp_path):
     home = tmp_path / "home"
     fake_venv(home)
     site = home / ".local/share/megacook/venv/lib/site-packages"
     site.mkdir(parents=True)
     rec = Recorder(purelib=site)
     installer, lines = make(tmp_path, run=rec, which=lambda n: None,
-                            facts=facts(init="none", wsl=True, container=True), no_start=False)
+                            facts=facts(init="none", container=True), no_start=False)
     assert installer.run_all() == 0
     text = "\n".join(lines)
     assert "start by hand" in text
     assert f"MEGACOOK_DEV_CONFIG=1 {home}/.local/share/megacook/venv/bin/megacook" in text
     assert "router" in text and "autoscaler" in text
-    assert "/etc/wsl.conf" in text and "wsl --shutdown" in text
-    assert not any(c[0] in ("systemctl", "launchctl") for c in rec.args())
+    assert not any(c[0] == "systemctl" for c in rec.args())
 
 
 def test_system_mode_installs_root_owned_config_via_sudo(tmp_path):

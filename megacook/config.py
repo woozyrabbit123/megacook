@@ -519,6 +519,10 @@ def validate(cfg: dict) -> dict:
                         raise ConfigError(f"{name}/{m['id']}: min_output_tokens must be <= max_output_tokens")
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+                if "context_tokens" in m:
+                    # Declared context window; auto routing skips models whose
+                    # window cannot hold the estimated request + reserved output.
+                    _int(m, "context_tokens", 1)
             if "allowed_classes" in p:
                 _string_list(p["allowed_classes"], f"{name}.allowed_classes")
             if name in ("cohere", "zai"):
@@ -704,6 +708,11 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("routing.enabled must be boolean")
         routing.setdefault("long_context_chars", 12000)
         _int(routing, "long_context_chars", 1)
+        routing.setdefault("compact_context", False)
+        if not isinstance(routing["compact_context"], bool):
+            raise ConfigError("routing.compact_context must be boolean")
+        routing.setdefault("context_learned_ttl_seconds", 3600)
+        _int(routing, "context_learned_ttl_seconds", 1)
         prefer = routing.setdefault("prefer", {})
         if not isinstance(prefer, dict):
             raise ConfigError("routing.prefer must be a table")

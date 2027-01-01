@@ -172,6 +172,19 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   discarded as misses) — manage it with `megacook cache stats` / `megacook cache clear`.
   `[cache] recover_streams = true` continues a text stream that ends prematurely once on
   another eligible free model, emitting only the new suffix and a single `[DONE]`.
+- **Context-aware routing.** Declare a model's window with `context_tokens` in its
+  `[[providers.<name>.models]]` table and `auto` skips models that cannot hold the
+  conservatively estimated request (messages, tools, tool calls/results, non-ASCII text)
+  plus the reserved output, before reserving quota. An upstream context-length rejection
+  fails `auto` over to the next eligible model and is remembered for that model for
+  `routing.context_learned_ttl_seconds` (default 3600). With the opt-in
+  `routing.compact_context = true`, the oldest conversation turns are dropped (system/
+  developer messages, the latest user turn and tool-call/result pairs are preserved, and
+  a counts-only `X-Megacook-Compaction` header reports the removal) when no eligible model
+  can hold the request; if the protected content itself cannot fit, the router returns
+  413 `context_length_exceeded` without an upstream call. Privacy classification runs on
+  the original request before any compaction. Models without `context_tokens` behave
+  exactly as before.
 - **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
   and latency for the whole provider. `auto` moves a provider behind healthy free ones
   after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over
@@ -194,6 +207,45 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   ledger as router calls, and can be driven by the autoscaler as a plugin adapter.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
+
+## Batch and document processing (`megacook batch`)
+
+Process many records or a long document through the local router, with
+progress checkpointed after every record so a crash or free-quota exhaustion
+resumes instead of restarting:
+
+```bash
+# one call per JSONL record (each record needs a stable id);
+# the template uses {field} placeholders only -- no code evaluation
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl --dry-run
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl   # skips completed records
+megacook batch cancel --out results.jsonl   # stop after in-flight calls
+
+# chunk a text/Markdown file or directory, map each chunk, reduce hierarchically
+megacook batch document ./notes --task summarise --out summary.json
+megacook batch document report.md --task extract --out items.json
+megacook batch document report.md --task translate --language French --out fr.json
+```
+
+Output is one JSON record per input (`id`, `status`, `model`, `result`) in
+input order. Calls run with bounded concurrency (`--concurrency`, default 4)
+through the loopback router only, so the kill switch, £0 wall, privacy and
+approval checks still apply; if the kill switch turns on mid-run the batch
+pauses without losing completed records. Quota responses are waited out up
+to `--max-wait-seconds` (default 3600), and `--max-calls` (default 1000) caps
+total calls including retries. `--dry-run` reports record/chunk counts and
+estimated calls without contacting a model.
+
+Checkpoints live beside the output in `<out>.megacook-batch/` (mode 0700,
+files 0600; override with `--state-dir`) and a lock stops two processes
+running the same batch. Resume refuses an input, template or document that
+changed since the batch started; pass `--new-batch` to deliberately start
+over. Symlinks are not followed out of a document directory, inputs are never
+overwritten, and an existing output symlink is refused. Extracted items keep
+their source file and chunk references. See
+[docs/cli-reference.md](docs/cli-reference.md) for all options.
 
 ## Run megacook for £0
 

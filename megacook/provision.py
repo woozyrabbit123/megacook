@@ -306,6 +306,7 @@ class Installer:
         self.home = Path(home or Path.home()).resolve()
         self.env = dict(os.environ if env is None else env)
         self._run = run or self._default_run
+        self._run_injected = run is not None
         self._which = which or shutil.which
         self.out = out or print
         self.dry_run = dry_run
@@ -357,7 +358,11 @@ class Installer:
         return res
 
     def _detect_kwargs(self):
-        kwargs = {"env": self.env, "which": self._which, "run": self._run,
+        # bounded_run selects resources' bounded-capture probe path;
+        # passing the default capture_output runner would buffer a
+        # flooding nvidia-smi whole.  An injected runner is honoured.
+        kwargs = {"env": self.env, "which": self._which,
+                  "run": self._run if self._run_injected else resources.bounded_run,
                   "env_file": self.env_file}
         if self.platform_info:
             kwargs.update(self.platform_info)

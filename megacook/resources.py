@@ -16,10 +16,12 @@ import json
 import math
 import os
 import platform
+import select
 import shutil
 import stat
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -184,18 +186,116 @@ def _probe_stdout(res):
     return out
 
 
-def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
-    """NVIDIA GPUs and their dedicated VRAM (MiB), via nvidia-smi."""
-    if not which("nvidia-smi"):
-        return []
+def _bounded_probe(argv, timeout=10.0):
+    """Run ``argv`` capturing at most ``MAX_PROBE_OUTPUT_CHARS`` of stdout.
+
+    ``subprocess.run(capture_output=True)`` buffers the child's whole
+    stdout *and* stderr before any length check can run, so a lying or
+    compromised probe binary could OOM the installer/doctor despite the
+    post-hoc cap in :func:`_probe_stdout`.  Here stderr is discarded,
+    stdout is streamed with a hard cap (cap + 1 byte proves overflow),
+    and the child is killed and reaped on overflow or timeout.  Returns
+    the decoded stdout, or None to fail closed on any failure: spawn
+    error, non-zero exit, overflow, timeout, or non-UTF-8 output.
+    """
     try:
-        res = run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-                  capture_output=True, text=True, timeout=10)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError):
+        return None
+    chunks = []
+    total = 0
+    overflow = False
+    deadline = time.monotonic() + timeout
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                overflow = True  # timed out: same fail-closed path
+                break
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                overflow = True
+                break
+            chunk = os.read(fd, min(65536, MAX_PROBE_OUTPUT_CHARS + 1 - total))
+            if not chunk:
+                break  # EOF
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_PROBE_OUTPUT_CHARS:
+                overflow = True
+                break
+    except OSError:
+        overflow = True
+    finally:
+        if not overflow:
+            # EOF: give the child the rest of its deadline to exit
+            # cleanly (it may close stdout before finishing), no more.
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                overflow = True
+        if overflow:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if overflow or proc.returncode != 0:
+        return None
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def bounded_run(argv, capture_output=True, text=True, timeout=10.0):
+    """``subprocess.run``-shaped runner backed by :func:`_bounded_probe`.
+
+    Callers that always pass a runner (the installer) pass this instead
+    of a ``capture_output`` runner so GPU probes stay capped; any
+    failure is a non-zero result with empty stdout, never an exception.
+    """
+    out = _bounded_probe(argv, timeout=timeout)
+    return subprocess.CompletedProcess(argv, 0 if out is not None else 1,
+                                       stdout=out or "", stderr="")
+
+
+def _probe_output(argv, run, timeout):
+    """Probe stdout via the bounded real capture, or an injected ``run``.
+
+    Injected runners (tests, embedders) keep the legacy
+    ``run(argv, capture_output=True, text=True, timeout=...)`` contract
+    and the post-hoc cap; the default path never buffers unboundedly.
+    """
+    if run is None or run is bounded_run:
+        return _bounded_probe(argv, timeout=timeout)
+    try:
+        res = run(argv, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if getattr(res, "returncode", 1) != 0:
+        return None
+    return _probe_stdout(res)
+
+
+def probe_nvidia(which=shutil.which, run=None, timeout=10.0) -> list:
+    """NVIDIA GPUs and their dedicated VRAM (MiB), via nvidia-smi."""
+    smi = which("nvidia-smi")
+    if not smi:
         return []
-    stdout = _probe_stdout(res)
+    # Exec the exact path `which` resolved, not a fresh PATH search.
+    # Injected runners keep seeing the bare name they were written for.
+    argv0 = smi if run is None or run is bounded_run else "nvidia-smi"
+    stdout = _probe_output(
+        [argv0, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+        run, timeout)
     if stdout is None:
         return []
     lines = [line for line in stdout.splitlines() if line.strip()]
@@ -219,17 +319,11 @@ def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
     return gpus
 
 
-def probe_apple(machine: str, run=subprocess.run) -> list:
+def probe_apple(machine: str, run=None, timeout=10.0) -> list:
     """Apple Silicon GPU (unified memory: VRAM is derived from total RAM later)."""
     if machine not in ("arm64", "aarch64"):
         return []
-    try:
-        res = run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if getattr(res, "returncode", 1) != 0:
-        return []
-    stdout = _probe_stdout(res)
+    stdout = _probe_output(["sysctl", "-n", "machdep.cpu.brand_string"], run, timeout)
     if stdout is None:
         return []
     brand = stdout.strip()
@@ -240,7 +334,7 @@ def probe_apple(machine: str, run=subprocess.run) -> list:
     return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
 
 
-def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
+def probe_gpu(system, machine, which=shutil.which, run=None) -> dict:
     gpus = probe_nvidia(which=which, run=run)
     if not gpus and system == "Darwin":
         gpus = probe_apple(machine, run=run)
@@ -282,7 +376,7 @@ def detect_keys(env=None, env_file=None) -> dict:
     return {"present": sorted(present), "ready_providers": ready, "waiting_providers": waiting}
 
 
-def detect(env=None, system=None, machine=None, which=shutil.which, run=subprocess.run,
+def detect(env=None, system=None, machine=None, which=shutil.which, run=None,
            read=read_text, exists=_exists, logical=None, env_file=None,
            darwin_memory=None) -> dict:
     """Probe the machine.  Every probe is injectable; defaults read the host."""
@@ -313,7 +407,8 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
     if system == "Darwin":
         if darwin_memory is None:
             from .autoscaler import read_memory_darwin
-            darwin_memory = read_memory_darwin(run=run)
+            darwin_memory = read_memory_darwin(
+                run=subprocess.run if run is None or run is bounded_run else run)
         mem = darwin_memory
     else:
         text = read("/proc/meminfo")

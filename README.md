@@ -283,9 +283,11 @@ The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
 or exported `MEGACOOK_CONFIG`, so plain `megacook doctor` works straight after
 install while an explicit config still goes through root-owned config checks.
 For other invocations, config discovery follows explicit `--config`,
-`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml`,
-`~/.config/megacook/config.toml`, then the packaged default. The `--system`
-layout keeps the `/etc/megacook/config.toml` default:
+`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml` (relative `XDG_CONFIG_HOME`
+is ignored per the XDG spec), `~/.config/megacook/config.toml`, then the packaged default.
+The `--system` layout keeps `/etc/megacook/config.toml` as its explicit config path; if
+that file is absent, `megacook doctor` reports built-in defaults (`source: built-in
+defaults`) rather than silently pretending the `/etc` file was read.
 
     megacook doctor                                      # user layout, no flags needed
     MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor

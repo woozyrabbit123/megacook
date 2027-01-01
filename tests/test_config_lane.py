@@ -173,6 +173,51 @@ class TestConfigPath:
         assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
                                 "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
 
+    def test_relative_xdg_config_home_is_ignored(self, tmp_path, monkeypatch):
+        # XDG spec: a relative XDG_CONFIG_HOME must be ignored, never CWD-relative.
+        monkeypatch.chdir(tmp_path)
+        rel = Path("relative-xdg") / "megacook" / "config.toml"
+        rel.parent.mkdir(parents=True, exist_ok=True)
+        rel.touch()
+        try:
+            assert config_path(env={"XDG_CONFIG_HOME": "relative-xdg",
+                                    "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
+        finally:
+            rel.unlink()
+
+    def test_dangling_config_symlink_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        (xdg / "config.toml").symlink_to(tmp_path / "does-not-exist.toml")
+        with pytest.raises(ConfigError, match="config symlink"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_non_regular_config_candidate_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        (xdg / "config.toml").mkdir()
+        with pytest.raises(ConfigError, match="not a regular file"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_unreadable_config_candidate_fails_closed(self, tmp_path, monkeypatch):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        target = xdg / "config.toml"
+        target.touch()
+        real_lstat = Path.lstat
+
+        def fake_lstat(self):
+            if self == target:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_lstat(self)
+
+        monkeypatch.setattr(Path, "lstat", fake_lstat)
+        with pytest.raises(ConfigError, match="cannot stat config candidate"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
 
 class TestEnvFilePath:
     def test_default_path(self):

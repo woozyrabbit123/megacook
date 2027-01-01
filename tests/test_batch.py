@@ -609,3 +609,48 @@ def test_resume_manifest_missing_identity_fails_cleanly(tmp_path):
         with pytest.raises(BatchError, match="corrupt|resumable"):
             batch.resume_batch(state, client)
         assert not client.calls
+
+
+# --- follow-up fail-closed schema gaps flagged in #341 review ---
+
+@pytest.mark.parametrize("row", [
+    {"status": "ok", "result": None},
+    {"status": "error", "error": None},
+])
+def test_manifest_result_and_error_must_be_strings_for_terminal_status(tmp_path, row):
+    state = _write_manifest(tmp_path, _valid_manifest(results={"a": row}))
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.batch_status(state)
+
+
+@pytest.mark.parametrize("raw", [
+    '{"version": 1, "pad": ' + '[' * 10000 + ']' * 10000 + '}',
+    '{"version": 1, "version": 1}',
+    '{"version": 1, "calls_made": 1, "calls_made": 2}',
+    '{"version": 1, "unknown": NaN}',
+    '{"version": 1, "unknown": Infinity}',
+])
+def test_manifest_strict_parse_rejects_deep_duplicate_and_constants(tmp_path, raw):
+    state = _write_manifest(tmp_path, raw)
+    for call in (batch.load_manifest, batch.batch_status, batch.cancel_batch):
+        with pytest.raises(BatchError, match="corrupt"):
+            call(state)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("max_calls", 0),
+    ("chunk_chars", 0),
+    ("reduce_group", 1),
+])
+def test_manifest_positive_bounds_checked_at_load(tmp_path, field, value):
+    state = _write_manifest(tmp_path, _valid_manifest(**{field: value}))
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)
+
+
+def test_manifest_rejects_lone_surrogate_strings(tmp_path):
+    state = _write_manifest(tmp_path, _valid_manifest(batch_id="\ud800"))
+    with pytest.raises(BatchError, match="corrupt"):
+        batch.load_manifest(state)

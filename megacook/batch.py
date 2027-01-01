@@ -302,6 +302,33 @@ def _is_nonneg_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _utf8_clean(obj) -> bool:
+    """Reject lone surrogates (which json.dumps writes but UTF-8 cannot encode)."""
+    if isinstance(obj, str):
+        try:
+            obj.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+    elif isinstance(obj, dict):
+        return all(_utf8_clean(k) and _utf8_clean(v) for k, v in obj.items())
+    elif isinstance(obj, list):
+        return all(_utf8_clean(v) for v in obj)
+    return True
+
+
+def _strict_json_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _reject_constant(value):
+    raise ValueError("non-finite constant")
+
+
 def _validate_manifest(manifest: dict, state_dir: Path) -> dict:
     """Fail closed on a corrupt checkpoint instead of crashing consumers.
 
@@ -314,6 +341,12 @@ def _validate_manifest(manifest: dict, state_dir: Path) -> dict:
         raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
                          f"{field} has an unexpected shape")
 
+    try:
+        utf8_clean = _utf8_clean(manifest)
+    except RecursionError:
+        utf8_clean = False
+    if not utf8_clean:
+        corrupt("string encoding")
     if "results" in manifest:
         results = manifest["results"]
         if not isinstance(results, dict):
@@ -325,6 +358,10 @@ def _validate_manifest(manifest: dict, state_dir: Path) -> dict:
                 if field in row and row[field] is not None \
                         and not isinstance(row[field], str):
                     corrupt(f"results row {field}")
+            status = row["status"]
+            required = "result" if status == "ok" else "error"
+            if not isinstance(row.get(required), str):
+                corrupt(f"results row {required}")
     if "order" in manifest and (not isinstance(manifest["order"], list)
                                 or not all(isinstance(k, str)
                                            for k in manifest["order"])):
@@ -332,6 +369,10 @@ def _validate_manifest(manifest: dict, state_dir: Path) -> dict:
     for field in ("calls_made", "max_calls", "chunk_chars", "reduce_group",
                   "estimated_calls", "skipped_symlinks"):
         if field in manifest and not _is_nonneg_int(manifest[field]):
+            corrupt(field)
+    for field, minimum in (("max_calls", 1), ("chunk_chars", 1),
+                           ("reduce_group", 2)):
+        if field in manifest and manifest[field] < minimum:
             corrupt(field)
     for field in ("kind", "status", "pause_reason", "out", "input",
                   "prompt_file", "source", "task", "batch_id", "created_at",
@@ -355,10 +396,14 @@ def load_manifest(state_dir) -> dict:
         if len(raw) > MAX_MANIFEST_BYTES:
             raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
                              f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
-        manifest = json.loads(raw.decode("utf-8"))
+        manifest = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_pairs,
+            parse_constant=_reject_constant,
+        )
     except BatchError:
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError, RecursionError):
         raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt") from None
     if not isinstance(manifest, dict) \
             or not _is_nonneg_int(manifest.get("version")) \

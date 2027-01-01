@@ -11,12 +11,14 @@ import re
 import sys
 from dataclasses import dataclass
 from typing import Iterable
+from urllib.parse import urlsplit
 
 from .config import OFFICIAL
 
 KEYLESS_LINE = (
     "No key yet? megacook installs and starts, but requests are refused until a "
-    "free key or local model exists; add one later to ~/.config/megacook/env."
+    "free key is configured for an enabled provider (MEGACOOK_ENV_FILE overrides "
+    "the default ~/.config/megacook/env key file; exported env vars are read first)."
 )
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
@@ -70,33 +72,46 @@ def env_var_names() -> tuple[str, ...]:
 
 
 def validate_guide() -> None:
-    """Cheap invariant check: guide covers OFFICIAL exactly and names are sane."""
+    """Cheap invariant check: guide covers OFFICIAL exactly and entries are sane."""
     names = [item.provider for item in FREE_KEY_GUIDE]
     if len(names) != len(set(names)) or set(names) != set(OFFICIAL):
         raise ValueError("free-key guide does not match the OFFICIAL provider allowlist")
     for item in FREE_KEY_GUIDE:
-        for value in (item.env, item.account_env):
-            if value and not ENV_NAME_RE.fullmatch(value):
-                raise ValueError(f"{item.provider}: invalid env var name {value!r}")
+        if not item.env or not ENV_NAME_RE.fullmatch(item.env):
+            raise ValueError(f"{item.provider}: invalid env var name {item.env!r}")
+        if item.account_env and not ENV_NAME_RE.fullmatch(item.account_env):
+            raise ValueError(f"{item.provider}: invalid env var name {item.account_env!r}")
+        if not item.label or not item.label.strip():
+            raise ValueError(f"{item.provider}: empty signup label")
+        url = urlsplit(item.signup)
+        if (url.scheme != "https" or not url.netloc or " " in item.signup
+                or any(c.isspace() for c in item.signup)):
+            raise ValueError(f"{item.provider}: invalid signup URL {item.signup!r}")
 
 
 def render_guide() -> str:
     """Plain-text signup list: provider, env var name only, constant label/URL."""
     validate_guide()
-    lines = ["Free keys (optional; values go only in ~/.config/megacook/env):"]
+    lines = ["Free keys (optional; values go only in the key file or exported env vars):"]
     for item in FREE_KEY_GUIDE:
         env = item.env if not item.account_env else f"{item.env} + {item.account_env}"
-        lines.append(f"  {item.provider}: {env}  —  {item.label}  —  {item.signup}")
+        lines.append(f"  {item.provider}: {env}  -  {item.label}  -  {item.signup}")
     lines.append(KEYLESS_LINE)
     return "\n".join(lines)
 
 
 def should_show_guide(stream, dry_run: bool = False, no_start: bool = False) -> bool:
     """Show the guide only on an interactive install, never in dry/no-start runs."""
-    if dry_run or no_start:
+    if dry_run or no_start or stream is None:
         return False
     isatty = getattr(stream, "isatty", None)
-    return bool(isatty and isatty())
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except (ValueError, OSError):
+        # A closed stream raises ValueError on isatty(); never abort the installer.
+        return False
 
 
 def render_install_hint(stream=None, dry_run: bool = False, no_start: bool = False) -> Iterable[str]:

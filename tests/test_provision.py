@@ -131,6 +131,29 @@ def test_launcher_text_is_a_shebang_on_the_interpreter():
     assert "from megacook.cli import main" in text
 
 
+def test_launcher_text_bakes_env_defaults_with_setdefault():
+    text = provision.launcher_text(
+        "/x/venv/bin/python", ("-I",),
+        env_defaults={"MEGACOOK_CONFIG": "/home/u/.config/megacook/config.toml",
+                      "MEGACOOK_DEV_CONFIG": "1"})
+    assert text.splitlines()[0] == "#!/x/venv/bin/python -I"
+    assert "os.environ.setdefault('MEGACOOK_CONFIG', '/home/u/.config/megacook/config.toml')" in text
+    assert "os.environ.setdefault('MEGACOOK_DEV_CONFIG', '1')" in text
+    assert text.index("setdefault") < text.index("from megacook.cli import main")
+
+
+def test_launcher_text_without_env_defaults_has_no_setdefault():
+    text = provision.launcher_text("/x/venv/bin/python", ("-I",))
+    assert "setdefault" not in text
+    assert text == "#!/x/venv/bin/python -I\nfrom megacook.cli import main\nraise SystemExit(main())\n"
+
+
+def test_runner_text_bakes_env_defaults_after_sys_path():
+    text = provision.runner_text("/s/site", env_defaults={"MEGACOOK_CONFIG": "/c.toml"})
+    assert "os.environ.setdefault('MEGACOOK_CONFIG', '/c.toml')" in text
+    assert text.index("sys.path.insert") < text.index("setdefault") < text.index("from megacook.cli import main")
+
+
 def test_shell_launcher_text_quotes_both_paths():
     text = provision.shell_launcher_text("/usr/bin/python3", "/home/u/.local/share/megacook/lib/run_megacook.py")
     assert text.splitlines()[0] == "#!/bin/sh"
@@ -188,6 +211,81 @@ def test_install_user_layout_end_to_end_without_starting_services(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "configuration OK" in res.stdout
 
+
+
+def test_user_layout_launcher_finds_its_own_config_with_no_flags_or_env(tmp_path):
+    """The one-command install leaves `megacook doctor`/`check-config` working
+    in a fresh shell: the launcher carries MEGACOOK_CONFIG (user config path) as
+    a setdefault, but MEGACOOK_DEV_CONFIG=1 is only set when no config was
+    explicitly requested (--config or MEGACOOK_CONFIG) — otherwise an explicit
+    --config or MEGACOOK_CONFIG would also bypass root-owned config checks."""
+    installer, lines = make(tmp_path, python=sys.executable)
+    assert installer.run_all() == 0
+    home = installer.home
+    cfg = home / ".config/megacook/config.toml"
+    launcher = home / ".local/share/megacook/venv/bin/megacook"
+    text = launcher.read_text()
+    assert f"os.environ.setdefault('MEGACOOK_CONFIG', {str(cfg)!r})" in text
+    assert "_explicit_config = 'MEGACOOK_CONFIG' in os.environ" in text
+    assert "os.environ.setdefault('MEGACOOK_DEV_CONFIG', '1')" in text
+
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    res = subprocess.run([str(home / ".local/bin/megacook"), "check-config"],
+                         capture_output=True, text=True, env=env, cwd="/", timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert "configuration OK" in res.stdout
+
+    # An explicit environment value still wins over the baked default.
+    env2 = dict(env, MEGACOOK_CONFIG=str(tmp_path / "elsewhere.toml"))
+    res2 = subprocess.run([str(home / ".local/bin/megacook"), "check-config"],
+                          capture_output=True, text=True, env=env2, cwd="/", timeout=60)
+    assert res2.returncode != 0
+    assert "elsewhere.toml" in (res2.stderr + res2.stdout)
+
+
+def test_user_layout_explicit_config_keeps_root_owned_checks(tmp_path):
+    """An explicit non-root-owned config must be refused even through the
+    installed user-layout launcher (MEGACOOK_DEV_CONFIG=1 is not baked in)."""
+    installer, lines = make(tmp_path, python=sys.executable)
+    assert installer.run_all() == 0
+    home = installer.home
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    custom = custom_dir / "config.toml"
+    custom.write_text((home / ".config/megacook/config.toml").read_text())
+    os.chmod(custom, 0o444)
+    os.chmod(custom_dir, 0o555)
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    for argv in ([str(home / ".local/bin/megacook"), "check-config", "--config", str(custom)],
+                 [str(home / ".local/bin/megacook"), "--config", str(custom), "check-config"]):
+        res = subprocess.run(argv, capture_output=True, text=True, env=env, cwd="/", timeout=60)
+        assert res.returncode == 2, (argv, res.stdout, res.stderr)
+        assert "must be owned by root" in (res.stderr + res.stdout)
+    # Abbreviations must be rejected by argparse, never silently accepted by
+    # the launcher/argparse mismatch (which used to bypass the dev-config guard).
+    for argv in ([str(home / ".local/bin/megacook"), "--conf", str(custom), "check-config"],
+                 [str(home / ".local/bin/megacook"), "--co", str(custom), "check-config"],
+                 [str(home / ".local/bin/megacook"), f"--conf={custom}", "check-config"]):
+        res = subprocess.run(argv, capture_output=True, text=True, env=env, cwd="/", timeout=60)
+        assert res.returncode == 2, (argv, res.stdout, res.stderr)
+        assert "configuration OK" not in (res.stderr + res.stdout)
+    # An explicitly exported (even empty) MEGACOOK_CONFIG also keeps the checks.
+    res3 = subprocess.run([str(home / ".local/bin/megacook"), "check-config", "--config", str(custom)],
+                          capture_output=True, text=True, env=dict(env, MEGACOOK_CONFIG=""), cwd="/", timeout=60)
+    assert res3.returncode == 2
+
+
+def test_system_layout_launcher_keeps_the_etc_config_default(tmp_path):
+    home = tmp_path / "home"
+    fake_venv(home)
+    site = home / ".local/share/megacook/venv/lib/python3.12/site-packages"
+    site.mkdir(parents=True)
+    rec = Recorder(purelib=site)
+    installer, lines = make(tmp_path, run=rec, system_mode=True)
+    installer.step_runtime()
+    text = (home / ".local/share/megacook/venv/bin/megacook").read_text()
+    assert "setdefault" not in text
+    assert "from megacook.cli import main" in text
 
 
 def test_second_run_keeps_the_existing_config(tmp_path):

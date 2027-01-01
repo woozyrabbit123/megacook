@@ -118,6 +118,26 @@ Operator personal data (health, benefits, identity details) must never be placed
 repository or sent in prompts to outside model providers. Keep such data off disk in
 this project, out of issues and pull requests, and out of requests to free tiers.
 
+## Worker node registry (additive scaling)
+
+`/v1/nodes/*` is a **registration and heartbeat registry only**. It does **not**
+execute commands on nodes and does **not** dispatch jobs to remote nodes.
+
+- Registration requires `nodes.join_token` from config (or the same value via
+  `Authorization: Bearer <token>`). If `join_token` is empty, registration is
+  disabled (`403 nodes_disabled`).
+- The join response returns a per-node `node_token`; heartbeat and leave require
+  both the join token and that node token. Only a SHA-256 digest of the node
+  token is stored (compared in constant time); the raw token is shown once, in
+  the join response, and is never logged.
+- A node is considered stale when its last heartbeat is older than
+  `nodes.stale_after_seconds` (default 90s). Stale nodes remain listed but are
+  reported as stale; they do not brick status/routing.
+- Node capabilities (CPU/RAM/GPU) are self-reported by the joining machine for
+  visibility/planning only; treat them as untrusted metadata.
+- The router still binds loopback only; exposing it beyond localhost is an operator
+  choice and outside this trust model.
+
 ## Reporting a vulnerability
 
 Report security problems privately. Do **not** open a public issue, pull request, discussion

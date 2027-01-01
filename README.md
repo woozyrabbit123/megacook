@@ -39,6 +39,27 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
+## Worker node join (registry slice)
+
+Register this machine with a running router (one command). This is registry/heartbeat only; it does **not** dispatch jobs to remote nodes.
+
+```bash
+# on the router: set a join token in config
+# [nodes] join_token = "..."   (keep config read-only; restart/reload as usual)
+
+# on the worker machine (router binds 127.0.0.1 by default; use an SSH tunnel
+# for remote workers: ssh -L 8787:127.0.0.1:8787 <router-host>, then use the
+# forwarded loopback URL below; do not expose the router on the LAN)
+export MEGACOOK_NODE_JOIN_TOKEN="..."
+megacook node join http://127.0.0.1:8787 --name "$(hostname)" --once   # register + one heartbeat (test/script)
+megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # register + heartbeat loop
+
+# leave
+megacook node leave http://127.0.0.1:8787 <node_id> --node-token <node_token>
+```
+
+`GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused. The join token comes from `--token`, else `MEGACOOK_NODE_JOIN_TOKEN`, else `[nodes] join_token` in the local config. Re-joining after a restart registers a new `node_id`; the old entry stays listed (stale) until removed with `node leave`.
+
 ## Quickstart
 
 Requires Python 3.11+ and `git`. There are no runtime dependencies. On Debian/Ubuntu
@@ -250,10 +271,14 @@ calls a provider, never writes state, and never prints a credential value — ke
 reported `present`/`absent` with their source (`environment` or `env-file`), and the
 rendered text/JSON gets a final redaction sweep of every known credential value.
 
-The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`,
-which needs the development override on the command line; `/etc/megacook/config.toml` is
-the `--system` layout:
+The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`.
+The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
+`MEGACOOK_DEV_CONFIG=1` only for a bare invocation with no explicit `--config`
+or exported `MEGACOOK_CONFIG`, so plain `megacook doctor` works straight after
+install while an explicit config still goes through root-owned config checks.
+The `--system` layout keeps the `/etc/megacook/config.toml` default:
 
+    megacook doctor                                      # user layout, no flags needed
     MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor
     megacook --config /etc/megacook/config.toml doctor --json

@@ -142,3 +142,60 @@ def test_cli_freekeys_prints_the_guide_without_a_config(capsys, monkeypatch):
         assert item.provider in out
         assert item.env in out
     assert freekeys.KEYLESS_LINE in out
+    assert "«redacted:sk-…»" not in out
+    assert "refused until a free key" in freekeys.KEYLESS_LINE
+
+
+# -- Sentinel 04:27Z blockers: closed streams, validation, ASCII/env wording --
+
+def test_closed_or_broken_stream_never_raises():
+    closed = io.StringIO()
+    closed.close()
+    assert freekeys.should_show_guide(closed) is False
+    assert freekeys.render_install_hint(closed) == ()
+    assert freekeys.should_show_guide(None) is False
+    assert freekeys.render_install_hint(None) == ()
+
+    class BrokenTTY:
+        def isatty(self):
+            raise ValueError("I/O operation on closed file")
+
+    assert freekeys.should_show_guide(BrokenTTY()) is False
+    assert freekeys.render_install_hint(BrokenTTY()) == ()
+
+
+def test_installer_step_survives_closed_stdin(tmp_path, monkeypatch):
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stdin", closed)
+    out = []
+    installer = _installer(tmp_path, out, no_start=False, dry_run=False)
+    assert installer.step_free_keys() == ()
+    assert out == []
+
+
+@pytest.mark.parametrize("change", [
+    {"env": ""},
+    {"env": "lowercase_key"},
+    {"account_env": "123_BAD"},
+    {"label": ""},
+    {"signup": "not-a-url"},
+    {"signup": "http://example.com/keys"},
+    {"signup": "https://"},
+    {"signup": "https://bad host/keys"},
+])
+def test_validate_guide_rejects_malformed_entries(monkeypatch, change):
+    item = freekeys.FREE_KEY_GUIDE[0]
+    tampered = (freekeys.FreeKeyGuide(**{**item.__dict__, **change}),) + freekeys.FREE_KEY_GUIDE[1:]
+    monkeypatch.setattr(freekeys, "FREE_KEY_GUIDE", tampered)
+    with pytest.raises(ValueError):
+        freekeys.validate_guide()
+    with pytest.raises(ValueError):
+        freekeys.render_guide()
+
+
+def test_render_guide_is_ascii_safe_and_names_env_override():
+    text = freekeys.render_guide()
+    text.encode("ascii")
+    assert "MEGACOOK_ENV_FILE" in freekeys.KEYLESS_LINE
+    assert "local model exists" not in freekeys.KEYLESS_LINE

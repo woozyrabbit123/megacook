@@ -85,7 +85,7 @@ Never commit or upload this file. megacook reads it at startup for values not al
 megacook freekeys
 ```
 
-The same guide is shown once at the end of an interactive `bash install.sh`; it is never shown in `--dry-run`, `--no-start` or when stdin is not a terminal. You can stay keyless: megacook installs and starts, and refuses requests with a clear message until a free key exists (`megacook doctor` reports `zero_cost.mode` WARN and `providers.routable` fail in that state). One free key is enough to leave £0 mode.
+The same guide is shown once at the end of an interactive `bash install.sh`; it is never shown in `--dry-run`, `--no-start` or when stdin is not a terminal. You can stay keyless: megacook installs and starts, but refuses requests with a clear message until a free key is configured for a provider that is **enabled** in `config.toml` (`megacook doctor` reports `zero_cost.mode` WARN and `providers.routable` fail in that state). A key for a provider shipped with `enabled = false` (nvidia, cohere, zai, opencode-go) does not by itself make £0 mode READY — enable that provider first; paid lanes stay refused. Megacook does not start a local model server itself, so a detected GPU alone does not make requests routable.
 
 ## 4. Service managers
 

@@ -138,22 +138,54 @@ def system_config_text(template_text: str, pl: dict) -> str:
     })
 
 
-def launcher_text(python: str, extra_args=()) -> str:
-    """Executable script that runs megacook.cli with an isolated interpreter."""
+def launcher_text(python: str, extra_args=(), env_defaults=None) -> str:
+    """Executable script that runs megacook.cli with an isolated interpreter.
+
+    ``env_defaults`` are applied with ``os.environ.setdefault`` before the CLI
+    starts, so the installed user layout finds its own config without the
+    operator prefixing every command with MEGACOOK_CONFIG/--config and
+    MEGACOOK_DEV_CONFIG. Anything the caller already set wins.
+    """
     head = f"#!{python}"
     if extra_args:
         head += " " + " ".join(extra_args)
-    return head + "\nfrom megacook.cli import main\nraise SystemExit(main())\n"
+    lines = [head]
+    if env_defaults:
+        lines.append("import os, sys")
+        lines.append("_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+                     "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])")
+        for key, value in env_defaults.items():
+            if key == "MEGACOOK_DEV_CONFIG":
+                # Only a bare user-layout invocation (no explicit --config or
+                # MEGACOOK_CONFIG, even an empty one) gets the dev override.
+                lines.append("if not _explicit_config:")
+                lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+            else:
+                lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+    lines.append("from megacook.cli import main")
+    lines.append("raise SystemExit(main())")
+    return "\n".join(lines) + "\n"
 
 
-def runner_text(site_dir) -> str:
+def runner_text(site_dir, env_defaults=None) -> str:
     """Standalone runner for the no-venv fallback (isolated mode drops sys.path[0])."""
-    return (
-        "import os, sys\n"
-        f"sys.path.insert(0, {str(site_dir)!r})\n"
-        "from megacook.cli import main\n"
-        "raise SystemExit(main())\n"
-    )
+    lines = [
+        "import os, sys",
+        f"sys.path.insert(0, {str(site_dir)!r})",
+        "_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+        "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])",
+    ]
+    for key, value in (env_defaults or {}).items():
+        if key == "MEGACOOK_DEV_CONFIG":
+            lines.append("if not _explicit_config:")
+            lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+        else:
+            lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+    lines += [
+        "from megacook.cli import main",
+        "raise SystemExit(main())",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def shell_launcher_text(python: str, runner) -> str:
@@ -300,6 +332,17 @@ class Installer:
             shutil.copy2(uninstall, self.share / "uninstall.sh")
             os.chmod(self.share / "uninstall.sh", 0o755)
         python = self._python or sys.executable
+        # User layout: the config lives at ~/.config/megacook/config.toml and the
+        # services run with MEGACOOK_DEV_CONFIG=1 (systemd drop-in). Bake both
+        # defaults into the launcher so `megacook doctor` works straight after
+        # install without --config/prefixes, but only enable the dev override
+        # when no explicit --config or MEGACOOK_CONFIG was supplied (see
+        # launcher_text/runner_text) so explicit configs keep root-owned checks.
+        # --system keeps the /etc/megacook/config.toml default: no defaults baked.
+        env_defaults = None
+        if not self.system_mode:
+            env_defaults = {"MEGACOOK_CONFIG": str(self.user_config),
+                            "MEGACOOK_DEV_CONFIG": "1"}
         use_venv = (self.venv / "bin/python").exists()
         if not use_venv:
             res = self._run([python, "-m", "venv", "--without-pip", str(self.venv)])
@@ -312,7 +355,7 @@ class Installer:
             site.mkdir(parents=True, exist_ok=True)
             copy_package(self.src / "megacook", site)
             launcher = self.venv / "bin/megacook"
-            launcher.write_text(launcher_text(venv_python, ("-I",)), encoding="utf-8")
+            launcher.write_text(launcher_text(venv_python, ("-I",), env_defaults=env_defaults), encoding="utf-8")
             os.chmod(launcher, 0o755)
             self.python = venv_python
             self.launcher = launcher
@@ -322,7 +365,7 @@ class Installer:
             site.mkdir(parents=True, exist_ok=True)
             copy_package(self.src / "megacook", site)
             runner = site / "run_megacook.py"
-            runner.write_text(runner_text(site), encoding="utf-8")
+            runner.write_text(runner_text(site, env_defaults=env_defaults), encoding="utf-8")
             launcher = self.share / "megacook-runner"
             launcher.write_text(shell_launcher_text(python, runner), encoding="utf-8")
             os.chmod(launcher, 0o755)

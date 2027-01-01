@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import math
 import os
 import re
+import secrets
 import signal
 import socket
 import stat
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -19,6 +23,7 @@ log = logging.getLogger("megacook")
 # Client-supplied task correlation headers (X-Megacook-Task-Id / X-Megacook-Task).
 TASK_ID_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
 ROLE_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+NODE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 
 
 # Upper bound on simultaneously open client connections (each is a thread).
@@ -190,9 +195,16 @@ def make_server(router, port=None):
             self.wfile.write(data)
 
         def guard(self):
-            port = self.server.server_address[1]
-            host = (self.headers.get("Host") or "").lower()
-            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            host = (self.headers.get("Host") or "").lower().strip()
+            # Accept loopback on any local port (SSH tunnels forward a remote
+            # port such as 8787 to a different local port), but keep rejecting
+            # non-loopback Host headers and browser Origins.
+            try:
+                parsed = urlsplit("//" + host)
+                hostname, hostport = (parsed.hostname or ""), parsed.port
+            except ValueError:
+                hostname, hostport = "", None
+            if hostname not in ("127.0.0.1", "localhost", "::1") or hostport is None:
                 raise RequestError(403, "invalid Host header", "forbidden")
             if self.headers.get("Origin") is not None:
                 raise RequestError(403, "browser origins are not allowed", "forbidden")
@@ -243,6 +255,13 @@ def make_server(router, port=None):
                     self.send_json(200, router.stats())
                 elif path == "/v1/status":
                     self.send_json(200, router.status_report())
+                elif path == "/v1/nodes":
+                    self._node_join_token()  # fails closed on cfg_error
+                    stale_after = (router.cfg.get("nodes") or {}).get("stale_after_seconds", 90)
+                    nodes = router.store.list_nodes(stale_after=stale_after)
+                    self.send_json(200, {"object": "megacook.nodes", "stale_after_seconds": stale_after,
+                                         "nodes": nodes, "count": len(nodes),
+                                         "active_count": sum(1 for n in nodes if not n["stale"])})
                 elif path == "/dashboard":
                     self.send_dashboard()
                 else:
@@ -274,16 +293,174 @@ def make_server(router, port=None):
             router.store.record_task(task_id, success, role)
             self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
 
+        def _node_join_token(self):
+            if router.cfg_error:
+                raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
+            nodes = router.cfg.get("nodes") or {}
+            token = nodes.get("join_token")
+            if not isinstance(token, str) or not token.strip():
+                return None
+            return token
+
+        def _require_node_auth(self, body):
+            want = self._node_join_token()
+            if not want:
+                raise RequestError(403, "node registration is disabled (nodes.join_token not set)", "nodes_disabled")
+            auth = (self.headers.get("Authorization") or "").strip()
+            supplied = None
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+            if supplied is None and isinstance(body, dict):
+                t = body.get("token")
+                if isinstance(t, str) and t:
+                    supplied = t
+            if not supplied:
+                raise RequestError(403, "invalid node join token", "forbidden")
+            try:
+                ok = hmac.compare_digest(supplied.encode("utf-8"), want.encode("utf-8"))
+            except (UnicodeEncodeError, AttributeError):
+                ok = False
+            if not ok:
+                raise RequestError(403, "invalid node join token", "forbidden")
+
+        @staticmethod
+        def _json_safe_value(v):
+            """JSON-safe scalar: reject NaN/Infinity and oversized strings."""
+            if v is None or isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                return v if len(v) <= 256 else None
+            if isinstance(v, int):
+                return v if -(2 ** 63) <= v < 2 ** 63 else None
+            if isinstance(v, float):
+                return v if math.isfinite(v) else None
+            return None
+
+        def _register_node(self, body):
+            if not isinstance(body, dict):
+                raise RequestError(400, "request body must be a JSON object")
+            self._require_node_auth(body)
+            name = body.get("name")
+            if not isinstance(name, str) or not NODE_NAME_RE.fullmatch(name):
+                raise RequestError(400, "name must match [A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+            addr = body.get("addr")
+            if addr is not None and (not isinstance(addr, str) or len(addr) > 256):
+                raise RequestError(400, "addr must be a short string")
+            caps = body.get("capabilities")
+            if caps is None:
+                caps = {}
+            if not isinstance(caps, dict):
+                raise RequestError(400, "capabilities must be an object")
+            # Keep capabilities small and JSON-safe; drop non-finite numbers,
+            # NaN/Inf, nested objects and unknown keys instead of coercing them.
+            clean = {}
+            for k, v in caps.items():
+                if not isinstance(k, str) or len(k) > 64:
+                    continue
+                safe = self._json_safe_value(v)
+                if safe is not None:
+                    clean[k] = safe
+                elif isinstance(v, dict):
+                    inner = {}
+                    for ik, iv in v.items():
+                        if isinstance(ik, str) and len(ik) <= 64:
+                            isafe = self._json_safe_value(iv)
+                            if isafe is not None:
+                                inner[ik] = isafe
+                    if inner:
+                        clean[k] = inner
+            node_id = str(uuid.uuid4())
+            token = secrets.token_urlsafe(24)
+            node = router.store.register_node(node_id, name, token, addr, clean)
+            node["token"] = token
+            self.send_json(200, {"ok": True, "node": node})
+
+        @staticmethod
+        def _node_token(body):
+            if not isinstance(body, dict):
+                raise RequestError(400, "request body must be a JSON object")
+            token = body.get("node_token")
+            if not isinstance(token, str) or not token:
+                raise RequestError(400, "node_token is required")
+            try:
+                token.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RequestError(403, "invalid node token", "forbidden") from None
+            return token
+
+        def _heartbeat_node(self, node_id, body):
+            self._require_node_auth(body)
+            token = self._node_token(body)
+            node, status = router.store.heartbeat_node(node_id, token)
+            if status == "unknown":
+                raise RequestError(404, "node not found", "not_found")
+            if status == "forbidden":
+                raise RequestError(403, "invalid node token", "forbidden")
+            self.send_json(200, {"ok": True, "node": node})
+
+        def _delete_node(self, node_id, body):
+            if not isinstance(body, dict):
+                body = {}
+            self._require_node_auth(body)
+            token = self._node_token(body)
+            status = router.store.delete_node(node_id, token)
+            if status == "unknown":
+                raise RequestError(404, "node not found", "not_found")
+            if status == "forbidden":
+                raise RequestError(403, "invalid node token", "forbidden")
+            self.send_json(200, {"ok": True, "deleted": node_id})
+
+        def do_DELETE(self):
+            try:
+                self.guard()
+                path = urlsplit(self.path).path
+                if not path.startswith("/v1/nodes/"):
+                    raise RequestError(404, "not found", "not_found")
+                node_id = path[len("/v1/nodes/"):]
+                if not node_id or "/" in node_id:
+                    raise RequestError(404, "not found", "not_found")
+                body = {}
+                length = self.headers.get("Content-Length")
+                if length:
+                    try:
+                        n = int(length)
+                    except ValueError:
+                        raise RequestError(400, "bad Content-Length") from None
+                    if n > router.cfg["server"]["max_body_bytes"]:
+                        raise RequestError(413, "request body too large")
+                    if n > 0:
+                        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        if ctype and ctype != "application/json":
+                            raise RequestError(415, "Content-Type must be application/json")
+                        try:
+                            body = json.loads(self.rfile.read(n))
+                        except (ValueError, UnicodeDecodeError):
+                            raise RequestError(400, "invalid JSON") from None
+                if not isinstance(body, dict):
+                    body = {}
+                self._delete_node(node_id, body)
+            except RequestError as e:
+                self.error(e)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log.error("DELETE failed (%s)", type(e).__name__)
+                self.error(RequestError(500, "internal error", "internal_error"))
+
         def do_POST(self):
             stream = None
             started = False
             try:
                 self.guard()
                 path = urlsplit(self.path).path
-                # Only chat completions is routed. Non-chat endpoints (embeddings,
-                # rerank, audio, images, ...) have no handler and are refused
-                # outright here — never forwarded to a provider under public trust.
-                if path not in ("/v1/chat/completions", "/v1/megacook/task"):
+                # Only chat completions is routed, plus the task-outcome and
+                # worker-node endpoints. Anything else (embeddings, rerank,
+                # audio, images, ...) has no handler and is refused outright
+                # here, before the body is read — never forwarded to a
+                # provider under public trust.
+                node_heartbeat = path.startswith("/v1/nodes/") and path.endswith("/heartbeat")
+                if path not in ("/v1/chat/completions", "/v1/megacook/task",
+                                "/v1/nodes/register") and not node_heartbeat:
                     raise RequestError(404, "not found", "not_found")
                 if router.cfg_error and path == "/v1/chat/completions":
                     raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
@@ -304,9 +481,23 @@ def make_server(router, port=None):
                     body = json.loads(self.rfile.read(length))
                 except (ValueError, UnicodeDecodeError):
                     raise RequestError(400, "invalid JSON") from None
+
                 if path == "/v1/megacook/task":
                     self.task_outcome(body)
                     return
+                if path == "/v1/nodes/register":
+                    self._register_node(body)
+                    return
+                if path.startswith("/v1/nodes/") and path.endswith("/heartbeat"):
+                    node_id = path[len("/v1/nodes/"):-len("/heartbeat")]
+                    self._heartbeat_node(node_id, body)
+                    return
+
+                # Only chat completions is routed. Non-chat endpoints (embeddings,
+                # rerank, audio, images, ...) have no handler and are refused
+                # outright above — never forwarded to a provider under public trust.
+                if path != "/v1/chat/completions":
+                    raise RequestError(404, "not found", "not_found")
                 selected, result = router.complete(
                     body,
                     headers=self.headers,

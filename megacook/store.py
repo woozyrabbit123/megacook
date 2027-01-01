@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import json
 import logging
@@ -171,6 +173,10 @@ class Store:
                 recent_rate_limits REAL NOT NULL DEFAULT 0,
                 recent_latency_sum REAL NOT NULL DEFAULT 0,
                 rl_streak INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS nodes (
+                node_id TEXT PRIMARY KEY, name TEXT NOT NULL, token_digest TEXT NOT NULL,
+                addr TEXT, capabilities TEXT NOT NULL, registered_at REAL NOT NULL,
+                last_seen REAL NOT NULL)""")
         if not initialised:
             self._write_marker(marker)
 
@@ -801,3 +807,77 @@ class Store:
             return True
         self.set_state(key, "")
         return False
+
+    # -- worker-node registry (additive scaling; registry only, no remote dispatch) --
+
+    @staticmethod
+    def _token_digest(token):
+        """Node tokens are bearer credentials: only their SHA-256 is stored."""
+        return hashlib.sha256(str(token).encode("utf-8", "surrogatepass")).hexdigest()
+
+    @staticmethod
+    def _node_row(row):
+        caps = row["capabilities"]
+        try:
+            caps = json.loads(caps) if caps else {}
+        except (TypeError, ValueError):
+            caps = {}
+        if not isinstance(caps, dict):
+            caps = {}
+        return {
+            "node_id": row["node_id"],
+            "name": row["name"],
+            "addr": row["addr"],
+            "capabilities": caps,
+            "registered_at": row["registered_at"],
+            "last_seen": row["last_seen"],
+        }
+
+    def register_node(self, node_id, name, token, addr, capabilities):
+        now = self.clock()
+        caps = json.dumps(capabilities or {}, ensure_ascii=False, sort_keys=True)
+        digest = self._token_digest(token)
+        with self.tx() as db:
+            db.execute("""INSERT INTO nodes(node_id,name,token_digest,addr,capabilities,registered_at,last_seen)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    name=excluded.name, token_digest=excluded.token_digest, addr=excluded.addr,
+                    capabilities=excluded.capabilities, last_seen=excluded.last_seen""",
+                       (node_id, name, digest, addr, caps, now, now))
+            row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        return self._node_row(row)
+
+    def heartbeat_node(self, node_id, token):
+        now = self.clock()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+            if row is None:
+                return None, "unknown"
+            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
+                return None, "forbidden"
+            db.execute("UPDATE nodes SET last_seen=? WHERE node_id=?", (now, node_id))
+            row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        return self._node_row(row), "ok"
+
+    def list_nodes(self, stale_after=90):
+        now = self.clock()
+        with self.tx() as db:
+            rows = db.execute("SELECT * FROM nodes ORDER BY registered_at, node_id").fetchall()
+        out = []
+        for row in rows:
+            item = self._node_row(row)
+            age = max(0.0, now - float(row["last_seen"]))
+            item["age_seconds"] = round(age, 3)
+            item["stale"] = age > float(stale_after)
+            out.append(item)
+        return out
+
+    def delete_node(self, node_id, token):
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+            if row is None:
+                return "unknown"
+            if not hmac.compare_digest(row["token_digest"], self._token_digest(token)):
+                return "forbidden"
+            db.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
+        return "ok"

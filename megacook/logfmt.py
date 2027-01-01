@@ -22,10 +22,13 @@ terminal, and a huge value writes an unbounded record.
   tail, so the exception line survives), escapes their control characters,
   and indents every continuation line so exception text cannot forge a
   column-0 record;
-- never raises: a hostile ``__str__``, bad ``%`` arguments or a malformed
-  record timestamp degrade to a fixed placeholder naming only the
-  exception type, instead of crashing the handler (which would dump an
-  unbounded ``handleError`` traceback to stderr).
+- never raises: a hostile ``__str__`` (message, level name, stack info
+  or a str subclass with a hostile ``__iter__``), bad ``%`` arguments, a
+  malformed ``exc_info`` or a malformed record timestamp degrade to a
+  fixed placeholder naming only the exception type, instead of crashing
+  the handler (which would dump an unbounded ``handleError`` traceback
+  to stderr).  The timestamp and level name are escaped and bounded
+  like the message, so no record field can forge a line.
 """
 from __future__ import annotations
 
@@ -35,7 +38,13 @@ import re
 _TRUNCATED = "...[truncated]"
 # A truncation cut can land inside an escape token ("\x1", "\u202"); drop
 # the partial token rather than emitting a misleading half-escape.
-_PARTIAL_ESCAPE = re.compile(r"\\(?:x[0-9a-f]?|u[0-9a-f]{0,3})?$")
+_PARTIAL_ESCAPE = re.compile(
+    r"\\(?:x[0-9a-f]?|u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?$")
+# Printable per str.isprintable() yet invisible: combining grapheme
+# joiner, Hangul fillers, braille blank, halfwidth filler and the object
+# replacement character.  Left live they let a value hide or pad text
+# invisibly in the journal, so escape them like format characters.
+_INVISIBLE = frozenset("\u034f\u115f\u1160\u2800\uffa0\ufffc")
 
 
 def _token(char: str, keep_newlines: bool) -> str:
@@ -48,11 +57,13 @@ def _token(char: str, keep_newlines: bool) -> str:
     code = ord(char)
     if 0x20 <= code <= 0x7E:
         return char
-    if code > 0xA0 and char.isprintable():
+    if code > 0xA0 and char not in _INVISIBLE and char.isprintable():
         return char
     if code <= 0xFF:
         return f"\\x{code:02x}"
-    return f"\\u{code:04x}"
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
 
 
 def _escape_bounded(text: str, max_chars: int,
@@ -73,6 +84,46 @@ def _escape_bounded(text: str, max_chars: int,
         parts.append(token)
         size += len(token)
     return "".join(parts), False
+
+
+def _plain_str(value) -> str:
+    """``str(value)`` as an exact ``str``, bypassing hostile overrides.
+
+    A str subclass may override ``__iter__``/``__getitem__`` to raise or
+    yield non-characters when the escaper walks it, and ``__str__`` may
+    return such a subclass.  Round-tripping through the unbound
+    ``str.encode`` (surrogatepass keeps lone surrogates for the escaper
+    to render) yields a plain str whose contents are exactly the
+    subclass's characters.
+    """
+    if type(value) is str:
+        return value
+    if isinstance(value, str):
+        return str.encode(value, "utf-8", "surrogatepass").decode(
+            "utf-8", "surrogatepass")
+    result = str(value)
+    if type(result) is not str:
+        result = str.encode(result, "utf-8", "surrogatepass").decode(
+            "utf-8", "surrogatepass")
+    return result
+
+
+def _safe_str(value, what: str) -> str:
+    """Plain-str rendering of ``value``; placeholder if it fights back."""
+    try:
+        return _plain_str(value)
+    except Exception as e:  # hostile __str__ must not crash the handler
+        return f"<unformattable {what}: {type(e).__name__}>"
+
+
+def _field(record, name: str):
+    """Record field or a placeholder; missing/hostile attrs never raise."""
+    try:
+        return getattr(record, name)
+    except AttributeError:
+        return None
+    except Exception as e:
+        return f"<unformattable {name}: {type(e).__name__}>"
 
 
 class SafeLogFormatter(logging.Formatter):
@@ -100,29 +151,64 @@ class SafeLogFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         try:
-            stamp = self.formatTime(record)
+            return self._format(record)
+        except Exception as e:  # last resort: the handler must not crash
+            rendered, _ = _escape_bounded(
+                f"unknown-time ERROR <unformattable log record: "
+                f"{type(e).__name__}>", 128)
+            return rendered
+
+    def _format(self, record: logging.LogRecord) -> str:
+        try:
+            raw_stamp = self.formatTime(record)
         except Exception:  # malformed record timestamp must not lose the line
-            stamp = "unknown-time"
-        level, _ = _escape_bounded(str(record.levelname), 32)
+            raw_stamp = "unknown-time"
+        # The stamp is record-derived too (converter/datefmt/tzname):
+        # escape and bound it like every other field.
+        if raw_stamp is None:
+            raw_stamp = "unknown-time"
+        stamp, _ = _escape_bounded(_safe_str(raw_stamp, "timestamp"), 64)
+        raw_level = _field(record, "levelname")
+        if raw_level is None:
+            raw_level = "?"
+        level, _ = _escape_bounded(_safe_str(raw_level, "level"), 64)
         try:
             message = record.getMessage()
         except Exception as e:  # hostile __str__ / bad % args
             message = f"<unformattable log message: {type(e).__name__}>"
-        if not isinstance(message, str):
-            message = str(message)
-        rendered, _ = _escape_bounded(message, self.MAX_MESSAGE_CHARS)
+        rendered, _ = _escape_bounded(
+            _safe_str(message, "log message"), self.MAX_MESSAGE_CHARS)
         line = f"{stamp} {level} {rendered}"
         blocks = []
-        if record.exc_info and record.exc_info[0] is not None:
+        exc_info = _field(record, "exc_info")
+        if exc_info is not None:
+            # logging's contract is a 3-tuple (type, value, tb); anything
+            # else is malformed input, not a traceback to guess at.
             try:
-                blocks.append(self.formatException(record.exc_info))
+                well_formed = (
+                    isinstance(exc_info, (tuple, list))
+                    and len(exc_info) == 3)
+                if isinstance(exc_info, (tuple, list)) and not exc_info:
+                    pass  # empty means "no exception", like None
+                elif well_formed and exc_info[0] is not None:
+                    blocks.append(self.formatException(tuple(exc_info)))
+                elif not well_formed:
+                    blocks.append(
+                        f"<unformattable traceback: "
+                        f"{type(exc_info).__name__}>")
             except Exception as e:
                 blocks.append(
                     f"<unformattable traceback: {type(e).__name__}>")
-        if record.stack_info:
-            blocks.append(str(record.stack_info))
+        stack_info = _field(record, "stack_info")
+        if stack_info is not None:
+            # Render first, then test emptiness: a hostile __bool__ on
+            # the raw value must not get a vote.
+            stack_text = _safe_str(stack_info, "stack info")
+            if stack_text:
+                blocks.append(stack_text)
         for block in blocks:
-            bounded = self._bounded_exception(block)
+            bounded = self._bounded_exception(
+                _safe_str(block, "traceback"))
             # Indent every continuation line: exception/stack text can
             # contain newlines, and none of them may look like a fresh
             # column-0 log record.

@@ -507,7 +507,10 @@ def _read_denylist_file(path: str) -> str:
         raise OSError(errno.EFBIG,
                       f"denylist file {p} exceeds the {MAX_DENYLIST_BYTES}-byte cap")
     try:
-        return raw.decode("utf-8")
+        # utf-8-sig: a BOM (several editors' default) must not corrupt the
+        # first term/comment; identical to utf-8 for BOM-less files and
+        # still strict on invalid bytes.
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise OSError(errno.EINVAL,
                       f"denylist file {p} is not valid UTF-8") from e
@@ -684,7 +687,11 @@ def redaction_patterns(custom) -> list[str]:
 
 
 def content_private(body, cfg) -> bool:
-    sec = cfg.get("security") or {}
+    if not isinstance(cfg, dict):
+        return True  # malformed config: fail closed, never crash raw
+    sec = cfg.get("security")
+    if not isinstance(sec, dict):
+        sec = {}
     if non_text_content_private(body):
         return True
     # Every outbound part counts, not just messages and tools: a value in stop,

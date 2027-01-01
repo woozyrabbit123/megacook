@@ -143,3 +143,19 @@ def test_well_formed_denylist_unchanged(tmp_path):
     assert load_denylist({"security": None}) == []
     assert load_denylist({"security": {}}) == []
     assert load_denylist(_cfg(terms=("tuple-term",))) == ["tuple-term"]
+
+
+def test_bom_denylist_first_term_and_comment(tmp_path):
+    # Milk review #379: utf-8 decode left U+FEFF on the first line, so the
+    # first term never redacted and a BOM comment became a bogus term.
+    path = tmp_path / "deny.txt"
+    path.write_bytes(b"\xef\xbb\xbfsecretterm\nsecond\n")
+    assert load_denylist(_cfg(path)) == ["secretterm", "second"]
+    path.write_bytes(b"\xef\xbb\xbf# note\nsecretterm\n")
+    assert load_denylist(_cfg(path)) == ["secretterm"]
+
+
+@pytest.mark.parametrize("cfg", [None, [], "cfg"])
+def test_content_private_malformed_cfg_fails_closed(cfg):
+    body = {"messages": [{"role": "user", "content": "hello"}]}
+    assert content_private(body, cfg) is True

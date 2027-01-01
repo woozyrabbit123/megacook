@@ -15,6 +15,25 @@
           ["var hay = (note.title + \" \" + note.body + \" \" + (note.tags || []).join(\" \")).toLowerCase();", "var hay = note.title.toLowerCase(); /* mutant: title-only search */"]
         ],
         "expect_fail": ["a03-markdown-notes-search-filters-notes"]
+      },
+      {
+        "id": "no-html-escaping",
+        "file": "index.html",
+        "replace": [
+          ["var lines = esc(src).split(/\\r?\\n/);", "var lines = String(src).split(/\\r?\\n/); /* mutant: no HTML escaping */"]
+        ],
+        "expect_fail": ["a03-markdown-notes-preview-escapes-html-and-wraps-p-ul"]
+      },
+      {
+        "id": "bare-li-no-p",
+        "file": "index.html",
+        "replace": [
+          ["if (!inList) { html.push(\"<ul>\"); inList = true; }", "if (!inList) { inList = true; } /* mutant: no <ul> */"],
+          ["if (inList) { html.push(\"</ul>\"); inList = false; }", "if (inList) { inList = false; }"],
+          ["if (inList) html.push(\"</ul>\");", "/* mutant: no </ul> */"],
+          ["html.push(\"<p>\" + inline(line) + \"</p>\");", "html.push(inline(line)); /* mutant: no <p> */"]
+        ],
+        "expect_fail": ["a03-markdown-notes-preview-escapes-html-and-wraps-p-ul"]
       }
     ]
   }

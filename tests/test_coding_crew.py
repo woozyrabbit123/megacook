@@ -5,11 +5,13 @@ Run from the repo root:  env -u PYTHONPATH .venv/bin/python -m pytest -q tests/t
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +90,149 @@ def test_netbridge_refuses_target_not_in_allowlist():
     finally:
         p.terminate()
         p.wait(timeout=5)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _start_netbridge(extra_args):
+    d = Path(tempfile.mkdtemp(prefix="nb-", dir="/tmp"))
+    sock = d / "b.sock"
+    log = d / "b.log"
+    p = subprocess.Popen(
+        [sys.executable, str(CREW / "netbridge.py"), "--sock", str(sock),
+         "--log", str(log), *extra_args],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 5
+    while time.time() < deadline and not sock.exists() and p.poll() is None:
+        time.sleep(0.05)
+    return d, sock, log, p
+
+
+def _bridge_request(sock, payload):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(str(sock))
+    s.sendall(payload)
+    return s
+
+
+def test_netbridge_sanitises_log_and_rejects_non_int_ports():
+    d, sock, log, p = _start_netbridge(["--allow", "127.0.0.1:9"])
+    try:
+        assert sock.exists(), "netbridge did not create its socket"
+        s = _bridge_request(sock, b'{"host": "evil\\nFORGED ALLOW 127.0.0.1:9", "port": 9}\n')
+        assert json.loads(s.recv(512).decode().splitlines()[0])["ok"] is False
+        s.close()
+        assert "FORGED" not in log.read_text(encoding="utf-8")
+        for payload in (
+            b'{"host": "127.0.0.1", "port": true}\n',
+            b'{"host": "127.0.0.1", "port": 9.0}\n',
+            b'{"host": "127.0.0.1", "port": "9"}\n',
+            b'{"host": 123, "port": 9}\n',
+            b'["127.0.0.1", 9]\n',
+        ):
+            s = _bridge_request(sock, payload)
+            resp = json.loads(s.recv(512).decode().splitlines()[0])
+            s.close()
+            assert resp == {"ok": False, "error": "not allowed"}
+        text = log.read_text(encoding="utf-8")
+        assert not any(line.split(" ", 1)[-1].startswith("FORGED")
+                       for line in text.splitlines())
+        assert text.count("DENY ") == 6
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_netbridge_refuses_to_unlink_non_socket_path():
+    tmp_path = Path(tempfile.mkdtemp(prefix="nb-", dir="/tmp"))
+    for name, make_link in (("regular", False), ("link", True)):
+        target = tmp_path / f"{name}-target"
+        target.write_text("keep me", encoding="utf-8")
+        sock = tmp_path / f"{name}.sock"
+        if make_link:
+            sock.symlink_to(target)
+        else:
+            sock.write_text("keep me", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(CREW / "netbridge.py"), "--sock", str(sock),
+             "--allow", "127.0.0.1:9"],
+            capture_output=True, text=True, timeout=10)
+        assert proc.returncode != 0
+        assert target.read_text(encoding="utf-8") == "keep me"
+        if make_link:
+            assert sock.is_symlink()
+        else:
+            assert sock.read_text(encoding="utf-8") == "keep me"
+    shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def test_netbridge_caps_connections_and_reaps_idle():
+    upstream = socket.socket()
+    upstream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(8)
+    upstream_port = upstream.getsockname()[1]
+    accepted = []
+
+    def echo_server():
+        while True:
+            try:
+                c, _ = upstream.accept()
+            except OSError:
+                return
+            accepted.append(c)
+
+            def echo(conn=c):
+                try:
+                    while True:
+                        data = conn.recv(4096)
+                        if not data:
+                            return
+                        conn.sendall(data)
+                except OSError:
+                    return
+                finally:
+                    conn.close()
+            threading.Thread(target=echo, daemon=True).start()
+
+    threading.Thread(target=echo_server, daemon=True).start()
+    d, sock, _log, p = _start_netbridge([
+        "--allow", f"127.0.0.1:{upstream_port}",
+        "--max-connections", "2", "--idle-timeout", "0.6"])
+    clients = []
+    try:
+        assert sock.exists(), "netbridge did not create its socket"
+        assert os.stat(sock).st_mode & 0o777 == 0o600
+        req = json.dumps({"host": "127.0.0.1", "port": upstream_port}).encode() + b"\n"
+        for _ in range(2):
+            s = _bridge_request(sock, req + b"ping")
+            assert s.recv(4) == b"ping"  # legitimate allow flow still works
+            clients.append(s)
+        # Third concurrent connection is refused/closed, not queued forever.
+        try:
+            excess = _bridge_request(sock, req)
+        except (BrokenPipeError, ConnectionResetError):
+            excess = None  # closed before we could even send: refused
+        if excess is not None:
+            excess.settimeout(3)
+            try:
+                assert excess.recv(512) == b""
+            except ConnectionResetError:
+                pass  # closed with our request unread: also a refusal
+            excess.close()
+        # Idle allowed connections are reaped within the deadline.
+        for s in clients:
+            s.settimeout(3)
+            assert s.recv(512) == b""
+    finally:
+        for s in clients:
+            s.close()
+        p.terminate()
+        p.wait(timeout=5)
+        upstream.close()
+        for c in accepted:
+            c.close()
         shutil.rmtree(d, ignore_errors=True)
 
 

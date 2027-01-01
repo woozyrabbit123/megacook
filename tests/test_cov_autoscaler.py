@@ -4,11 +4,9 @@ import json
 import logging
 import signal
 import subprocess
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -17,11 +15,9 @@ from megacook.autoscaler import (
     AdapterNotConfigured,
     Autoscaler,
     GenericAdapter,
-    _parse_size_mb,
     make_adapter,
     parse_count,
     read_memory,
-    read_memory_darwin,
 )
 
 
@@ -239,76 +235,6 @@ def test_make_adapter_rejects_plugin_without_module_and_name(cfg):
 
 
 # --------------------------------------------------------------------- memory helpers
-
-def test_macos_run_delegates_to_subprocess(monkeypatch):
-    seen = []
-
-    def fake_run(args, **kwargs):
-        seen.append((args, kwargs))
-        return "sentinel"
-
-    monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    assert mod._macos_run(["sysctl", "-n", "hw.memsize"]) == "sentinel"
-    assert seen[0][0] == ["sysctl", "-n", "hw.memsize"]
-    assert seen[0][1]["capture_output"] is True and seen[0][1]["text"] is True
-
-
-def test_parse_size_mb_units_and_bad_values():
-    assert _parse_size_mb("2048.00M") == 2048.0
-    assert _parse_size_mb("1024K") == 1.0
-    assert _parse_size_mb("2G") == 2048.0
-    assert _parse_size_mb("1048576") == 1.0
-    assert _parse_size_mb("abcM") is None
-    assert _parse_size_mb("12X") is None
-
-
-def test_read_memory_darwin_falls_back_when_swap_and_vm_stat_fail():
-    responses = [
-        SimpleNamespace(returncode=0, stdout="4294967296\n"),
-        OSError("swap unavailable"),
-        OSError("vm_stat unavailable"),
-    ]
-    calls = []
-
-    def run(args):
-        calls.append(args)
-        item = responses.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    result = read_memory_darwin(run=run)
-    assert result == {"available_mb": 2048.0, "total_mb": 4096.0,
-                      "swap_total_mb": 0.0, "swap_free_mb": 0.0}
-    assert calls == [["sysctl", "-n", "hw.memsize"],
-                     ["sysctl", "-n", "vm.swapusage"], ["vm_stat"]]
-
-
-def test_read_memory_darwin_total_failure_raises_runtime_error():
-    calls = []
-
-    def run(args):
-        calls.append(args)
-        raise OSError("sysctl not available")
-
-    with pytest.raises(RuntimeError, match="cannot read macOS memory"):
-        read_memory_darwin(run=run)
-    assert calls == [["sysctl", "-n", "hw.memsize"]]
-
-
-def test_read_memory_darwin_total_nonzero_status_raises():
-    with pytest.raises(RuntimeError, match="sysctl hw.memsize failed"):
-        read_memory_darwin(run=lambda args: SimpleNamespace(returncode=1, stdout=""))
-
-
-def test_read_memory_uses_darwin_reader_when_proc_meminfo_absent(monkeypatch):
-    sentinel = {"available_mb": 123.0, "total_mb": 456.0,
-                "swap_total_mb": 0.0, "swap_free_mb": 0.0}
-    monkeypatch.setattr(mod.sys, "platform", "darwin")
-    monkeypatch.setattr(mod.Path, "exists", lambda self: False)
-    monkeypatch.setattr(mod, "read_memory_darwin", lambda: sentinel)
-    assert read_memory() == sentinel
-
 
 def test_read_memory_requires_mem_available(tmp_path):
     p = tmp_path / "meminfo"

@@ -18,15 +18,14 @@ permissions:
 
 jobs:
   test:
-    name: python ${{ matrix.python-version }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: python ${{ matrix.python-version }} on Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # pyproject.toml declares requires-python >= 3.11 (megacook.config imports
         # tomllib), so 3.10 is not a supported interpreter and is not in the matrix.
-        os: [ubuntu-latest]
         python-version: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +37,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install bubblewrap sandbox (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap

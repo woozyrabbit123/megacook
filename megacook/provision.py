@@ -15,9 +15,8 @@ What it does, in order:
    ``~/.local/bin/megacook`` launcher;
 3. writes the config from the shipped template with the detected
    ``max_workers`` / ``min_workers`` / ``worker_mb`` / ``reserve_mb``;
-4. wires the service manager it found: systemd user units (Linux, WSL with
-   systemd), launchd LaunchAgents (macOS), or no services at all (containers,
-   WSL without systemd) where it prints the two commands to run by hand.
+4. wires systemd user units, or prints the two commands to run by hand when
+   systemd --user is unavailable (for example, in a container).
 
 Two layouts:
 
@@ -31,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -53,8 +51,6 @@ UNITS = ("megacook-router.service", "megacook-autoscaler.service",
 CONFIG_UNITS = ("megacook-router.service", "megacook-autoscaler.service",
                 "megacook-heartbeat.service", "megacook-backup.service",
                 "megacook-alert@.service")
-LAUNCHD_LABELS = {"router": "com.megacook.router", "autoscaler": "com.megacook.autoscaler"}
-
 ENV_TEMPLATE = """\
 # megacook provider keys. Keep this file chmod 600.
 # Use one existing account per provider. Leave unused providers empty.
@@ -104,21 +100,6 @@ def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
         if dev_override and name in CONFIG_UNITS:
             dropins[f"{name}.d/override.conf"] = DEV_DROPIN
     return {"units": units, "dropins": dropins}
-
-
-def launchd_plist(label: str, args, env: dict, log_dir) -> str:
-    """A LaunchAgent that keeps the service alive, as a plist XML string."""
-    log_dir = Path(log_dir)
-    body = {
-        "Label": label,
-        "ProgramArguments": [str(a) for a in args],
-        "EnvironmentVariables": {str(k): str(v) for k, v in env.items()},
-        "RunAtLoad": True,
-        "KeepAlive": True,
-        "StandardOutPath": str(log_dir / f"{label}.out.log"),
-        "StandardErrorPath": str(log_dir / f"{label}.err.log"),
-    }
-    return plistlib.dumps(body, fmt=plistlib.FMT_XML).decode("utf-8")
 
 
 def user_config_text(template_text: str, pl: dict) -> str:
@@ -205,7 +186,7 @@ class Installer:
     def __init__(self, src, home=None, env=None, run=None, which=None, out=None,
                  facts=None, dry_run=False, no_start=False, system_mode=False,
                  force_config=False, env_file=None, config_template=None,
-                 platform_info=None, probes=None, pid=None, uid=None, python=None):
+                 platform_info=None, probes=None, python=None):
         self.src = Path(src).resolve()
         self.home = Path(home or Path.home()).resolve()
         self.env = dict(os.environ if env is None else env)
@@ -219,12 +200,9 @@ class Installer:
         self.env_file = env_file
         self.config_template = config_template
         self.platform_info = platform_info
-        # Extra/injected resources.detect() keyword arguments (read, exists,
-        # logical, darwin_memory, ...).  Tests use this seam to simulate any
-        # machine class without touching the host.
+        # Injected resources.detect() keyword arguments let tests simulate
+        # Linux machine classes without touching the host.
         self.probes = dict(probes or {})
-        self.pid = pid
-        self.uid = uid
         self._python = python
 
         self.share = self.home / ".local/share/megacook"
@@ -234,7 +212,6 @@ class Installer:
         self.bin_dir = self.home / ".local/bin"
         self.bin = self.bin_dir / "megacook"
         self.units_dir = self.home / ".config/systemd/user"
-        self.agents_dir = self.home / "Library/LaunchAgents"
         self.user_config = self.conf / "config.toml"
         self.resources_report = self.state / "resources.json"
 
@@ -273,6 +250,8 @@ class Installer:
     def step_detect(self):
         if self.facts is None:
             self.facts = resources.detect(**self._detect_kwargs())
+        if self.facts.get("platform") != "Linux":
+            raise RuntimeError("unsupported platform: megacook installs on Linux only")
         self.pl = resources.plan(self.facts)
         self.out(resources.report(self.facts, self.pl).rstrip("\n"))
         return self.pl
@@ -419,8 +398,6 @@ class Installer:
         init = self.facts.get("init")
         if init == "systemd":
             self._install_systemd()
-        elif init == "launchd":
-            self._install_launchd()
         else:
             self._print_manual_start()
         return init
@@ -457,44 +434,12 @@ class Installer:
     def _user_name(self):
         return self.env.get("USER") or os.environ.get("USER") or ""
 
-    def _macos_env(self):
-        env = {"HOME": str(self.home),
-               "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
-        if not self.system_mode:
-            env["MEGACOOK_DEV_CONFIG"] = "1"
-        return env
-
-    def _install_launchd(self):
-        logs = self.state / "logs"
-        logs.mkdir(parents=True, exist_ok=True)
-        self.agents_dir.mkdir(parents=True, exist_ok=True)
-        plists = {}
-        for name, sub in (("router", "router"), ("autoscaler", "autoscaler")):
-            label = LAUNCHD_LABELS[name]
-            text = launchd_plist(label, [str(self.launcher), "--config", str(self.config_path), sub],
-                                 self._macos_env(), logs)
-            path = self.agents_dir / f"{label}.plist"
-            path.write_text(text, encoding="utf-8")
-            plists[name] = path
-        self.out(f"launchd: wrote LaunchAgents to {self.agents_dir}")
-        if self.no_start:
-            self.out("launchd: --no-start given; plists written but not bootstrapped")
-            return
-        uid = self.uid if self.uid is not None else os.getuid()
-        for path in plists.values():
-            self.run(["launchctl", "bootout", f"gui/{uid}/{path.stem}"], check=False)
-            self.run(["launchctl", "bootstrap", f"gui/{uid}", str(path)])
-        self.out("launchd: bootstrapped router + autoscaler")
-
     def _print_manual_start(self):
         cmd = (f"MEGACOOK_DEV_CONFIG=1 {self.launcher} --config {self.config_path} router")
         auto = (f"MEGACOOK_DEV_CONFIG=1 {self.launcher} --config {self.config_path} autoscaler")
-        self.out("services: no systemd user session or launchd here; start by hand:")
+        self.out("services: no systemd user session here; start by hand:")
         self.out(f"  {cmd}")
         self.out(f"  {auto}")
-        if self.facts.get("wsl"):
-            self.out("WSL: enable systemd for the user services — put [boot] systemd=true in "
-                     "/etc/wsl.conf, run `wsl --shutdown` from Windows, then re-run bash install.sh")
 
     def step_verify(self):
         cfg = str(self.config_path)
@@ -552,7 +497,7 @@ class Installer:
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="install.sh",
-        description="Install megacook on this machine (Linux, macOS, WSL).")
+        description="Install megacook on Linux.")
     parser.add_argument("--src", default=str(ROOT.parent), help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true",
                         help="detect and print the plan, write nothing")

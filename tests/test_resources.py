@@ -1,4 +1,4 @@
-"""Resource detection, sizing plan, and the macOS memory reader.
+"""Resource detection, sizing plan, and the Linux memory reader.
 
 Every probe is injected, so nothing here reads the test host or runs a real
 GPU tool — the expected numbers are literal.
@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from megacook import resources
-from megacook.autoscaler import _parse_size_mb, read_memory_darwin
 from megacook.config import DEFAULT_TEMPLATE
 
 MEMINFO = """\
@@ -131,17 +130,8 @@ def test_probe_nvidia_absent_binary_or_failure_is_no_gpu():
     assert resources.probe_nvidia(which=lambda name: "/usr/bin/nvidia-smi", run=run) == []
 
 
-def test_probe_apple_only_on_arm_macs():
-    run = fake_run({"sysctl -n machdep.cpu.brand_string": "Apple M2\n"})
-    assert resources.probe_apple("arm64", run=run) == [
-        {"vendor": "apple", "name": "Apple M2", "vram_mb": None, "vram_source": "unified"}]
-    assert resources.probe_apple("x86_64", run=run) == []
-    run = fake_run({"sysctl -n machdep.cpu.brand_string": "Intel(R) Xeon\n"})
-    assert resources.probe_apple("arm64", run=run) == []
-
-
 def test_probe_gpu_none():
-    gpu = resources.probe_gpu("Linux", "x86_64", which=lambda name: None, run=fake_run({}))
+    gpu = resources.probe_gpu(which=lambda name: None, run=fake_run({}))
     assert gpu["vendor"] is None and gpu["count"] == 0 and gpu["vram_mb"] is None
 
 
@@ -186,7 +176,7 @@ def test_detect_linux_with_systemd_and_gpu():
                              read=linux_read(), exists=lambda p: p == "/run/systemd/system",
                              env_file="/nonexistent/megacook-env")
     assert facts["flavor"] == "linux" and facts["init"] == "systemd"
-    assert facts["container"] is False and facts["wsl"] is False
+    assert facts["container"] is False
     assert facts["cpu"] == {"logical": 12, "physical": 6,
                             "model": "Intel(R) Core(TM) i5-11600KF @ 3.90GHz"}
     assert facts["memory"]["total_mb"] == 15933
@@ -206,38 +196,6 @@ def test_detect_container_without_systemd_and_cgroup_limit():
     assert facts["gpu"]["vendor"] is None
 
 
-def test_detect_wsl_from_env_without_systemd():
-    facts = resources.detect(env={"WSL_DISTRO_NAME": "Ubuntu"}, system="Linux", machine="x86_64",
-                             logical=8, which=lambda name: None, run=fake_run({}),
-                             read=linux_read(), exists=lambda p: False,
-                             env_file="/nonexistent/megacook-env")
-    assert facts["flavor"] == "wsl" and facts["init"] == "none"
-    assert facts["wsl"] is True
-
-
-def test_detect_wsl_from_proc_version_with_systemd():
-    facts = resources.detect(env={}, system="Linux", machine="x86_64", logical=8,
-                             which=lambda name: "/usr/bin/systemctl", run=fake_run({}),
-                             read=linux_read({"/proc/version": "Linux version 5.15 (microsoft-standard-WSL2)\n"}),
-                             exists=lambda p: p == "/run/systemd/system",
-                             env_file="/nonexistent/megacook-env")
-    assert facts["flavor"] == "wsl" and facts["init"] == "systemd"
-
-
-def test_detect_darwin_apple_silicon():
-    facts = resources.detect(env={}, system="Darwin", machine="arm64", logical=10,
-                             which=lambda name: None,
-                             run=fake_run({"sysctl -n machdep.cpu.brand_string": "Apple M2 Pro\n"}),
-                             read=fake_read({}), exists=lambda p: False,
-                             darwin_memory={"total_mb": 32768.0, "available_mb": 20000.0,
-                                            "swap_total_mb": 0.0, "swap_free_mb": 0.0},
-                             env_file="/nonexistent/megacook-env")
-    assert facts["flavor"] == "macos" and facts["init"] == "launchd"
-    assert facts["memory"]["total_mb"] == 32768
-    assert facts["memory"]["effective_total_mb"] == 32768
-    assert facts["gpu"]["vendor"] == "apple" and facts["gpu"]["vram_source"] == "unified"
-
-
 def test_detect_raises_when_meminfo_missing_on_linux():
     with pytest.raises(RuntimeError, match="/proc/meminfo is not readable on Linux"):
         resources.detect(env={}, system="Linux", machine="x86_64", which=lambda n: None,
@@ -246,8 +204,8 @@ def test_detect_raises_when_meminfo_missing_on_linux():
 
 
 def test_detect_refuses_an_unsupported_os():
-    with pytest.raises(RuntimeError, match=r"unsupported OS 'FreeBSD'.*Linux"):
-        resources.detect(env={}, system="FreeBSD", machine="amd64", which=lambda n: None,
+    with pytest.raises(RuntimeError, match=r"unsupported OS 'Plan9'.*Linux only"):
+        resources.detect(env={}, system="Plan9", machine="amd64", which=lambda n: None,
                          run=fake_run({}), read=fake_read({"/proc/meminfo": MEMINFO}),
                          exists=lambda p: False, env_file="/nonexistent/megacook-env")
 
@@ -258,7 +216,7 @@ def facts_for(total_mb, logical, gpu=None, cgroup=None, physical=None):
     eff = min(total_mb, cgroup) if cgroup else total_mb
     return {
         "platform": "Linux", "arch": "x86_64", "flavor": "linux", "init": "systemd",
-        "container": bool(cgroup), "wsl": False,
+        "container": bool(cgroup),
         "cpu": {"logical": logical, "physical": physical, "model": None},
         "memory": {"total_mb": total_mb, "available_mb": total_mb // 2,
                    "swap_total_mb": 0, "cgroup_limit_mb": cgroup, "effective_total_mb": eff},
@@ -311,18 +269,9 @@ def test_plan_without_keys_says_so():
 def test_local_model_tiers(vram, tier, params):
     gpu = {"vendor": "nvidia" if vram else None, "name": None, "count": 1 if vram else 0,
            "vram_mb": vram, "vram_source": "dedicated" if vram else None}
-    lm = resources.local_model_plan(gpu, 16384)
+    lm = resources.local_model_plan(gpu)
     assert lm["tier"] == tier and lm["max_params_b"] == params
     assert lm["recommended"] is (tier is not None)
-
-
-def test_local_model_apple_unified_uses_65_percent():
-    # 16 GB unified: 0.65 * 16384 = 10649 MB -> medium (8B) tier.
-    gpu = {"vendor": "apple", "name": "Apple M2", "count": 1, "vram_mb": None, "vram_source": "unified"}
-    lm = resources.local_model_plan(gpu, 16384)
-    assert lm["vram_mb"] == int(16384 * 0.65)
-    assert lm["tier"] == "medium"
-    assert "unified" in lm["note"]
 
 
 # -- config editing --------------------------------------------------------
@@ -384,56 +333,6 @@ def test_cli_json_is_machine_readable(monkeypatch, capsys):
     import json
     out = json.loads(capsys.readouterr().out)
     assert out["plan"]["max_workers"] == 2 and out["facts"]["memory"]["total_mb"] == 8192
-
-
-# -- macOS memory reader ---------------------------------------------------
-
-VM_STAT = """\
-Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               10000.
-Pages active:                            200000.
-Pages inactive:                          120000.
-Pages speculative:                         5000.
-Pages wired down:                         60000.
-Pages purgeable:                           2000.
-"""
-
-
-@pytest.mark.parametrize("raw,expected", [
-    ("2048.00M", 2048.0), ("512K", 0.5), ("2G", 2048.0), ("nonsense", None)])
-def test_parse_size_mb(raw, expected):
-    assert _parse_size_mb(raw) == expected
-
-
-def test_read_memory_darwin_uses_vm_stat_and_sysctl():
-    run = fake_run({
-        "sysctl -n hw.memsize": "17179869184\n",
-        "sysctl -n vm.swapusage": "total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)\n",
-        "vm_stat": VM_STAT,
-    })
-    mem = read_memory_darwin(run=run)
-    # (10000 + 120000 + 5000 + 2000) pages * 16384 bytes = 137000 pages = 2140.625 MiB
-    assert mem["total_mb"] == 16384.0
-    assert round(mem["available_mb"], 3) == round(137000 * 16384 / (1024 * 1024), 3)
-    assert mem["swap_total_mb"] == 2048.0 and mem["swap_free_mb"] == 1948.0
-
-
-def test_read_memory_darwin_falls_back_when_vm_stat_fails():
-    run = fake_run({
-        "sysctl -n hw.memsize": "8589934592\n",
-        "sysctl -n vm.swapusage": (1, ""),
-        "vm_stat": (1, ""),
-    })
-    mem = read_memory_darwin(run=run)
-    assert mem["total_mb"] == 8192.0
-    assert mem["available_mb"] == 8192.0 - 2048.0
-    assert mem["swap_total_mb"] == 0.0
-
-
-def test_read_memory_darwin_raises_without_hw_memsize():
-    run = fake_run({"sysctl -n hw.memsize": (1, "")})
-    with pytest.raises(RuntimeError):
-        read_memory_darwin(run=run)
 
 
 def test_read_memory_still_reads_proc_meminfo_when_present(tmp_path):

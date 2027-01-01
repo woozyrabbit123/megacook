@@ -11,20 +11,10 @@ fi
 SHARE="$HOME/.local/share/megacook"
 UNITS="$HOME/.config/systemd/user"
 BIN="$HOME/.local/bin/megacook"
-AGENTS="$HOME/Library/LaunchAgents"
 
-# systemd (Linux, WSL with systemd)
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user disable --now megacook-backup.timer megacook-heartbeat.service \
     megacook-autoscaler.service megacook-router.service 2>/dev/null || true
-fi
-
-# launchd (macOS)
-if [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1; then
-  for label in com.megacook.router com.megacook.autoscaler; do
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-    rm -f "$AGENTS/$label.plist"
-  done
 fi
 
 for unit in megacook-router.service megacook-autoscaler.service megacook-heartbeat.service \

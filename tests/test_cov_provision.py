@@ -1,6 +1,5 @@
 """Behavioural coverage for megacook.provision edge paths."""
 import os
-import plistlib
 import pytest
 
 from megacook import provision, resources
@@ -11,7 +10,7 @@ REPO = __import__("pathlib").Path(__file__).resolve().parents[1]
 def facts(init="systemd"):
     return {
         "platform": "Linux", "arch": "x86_64", "flavor": "linux", "init": init,
-        "container": False, "wsl": False,
+        "container": False,
         "cpu": {"logical": 8, "physical": 4, "model": "Test CPU"},
         "memory": {"total_mb": 16384, "available_mb": 8000, "swap_total_mb": 0,
                    "cgroup_limit_mb": None, "effective_total_mb": 16384},
@@ -140,6 +139,15 @@ def test_detect_merges_platform_info_and_probes(tmp_path, monkeypatch):
     assert any("max_workers=" in line for line in lines)
 
 
+def test_installer_rejects_non_linux_facts_before_installing(tmp_path):
+    installer, lines = make(tmp_path)
+    installer.facts["platform"] = "Other"
+
+    with pytest.raises(RuntimeError, match="installs on Linux only"):
+        installer.step_detect()
+    assert lines == []
+
+
 def test_link_launcher_keeps_existing_file_and_other_symlink(tmp_path):
     installer, lines = make(tmp_path)
     launcher = installer.share / "real-launcher"
@@ -168,25 +176,6 @@ def test_link_launcher_keeps_existing_file_and_other_symlink(tmp_path):
     installer._link_launcher(launcher)
     assert installer.bin.resolve() == launcher.resolve()
     assert lines == []
-
-
-def test_launchd_no_start_writes_plists_without_bootstrapping(tmp_path):
-    home = tmp_path / "home"
-    fake_venv(home)
-    site = home / ".local/share/megacook/venv/lib/site-packages"
-    site.mkdir(parents=True)
-    rec = Recorder(purelib=site)
-    mac = facts(init="launchd")
-    mac.update({"platform": "Darwin", "flavor": "macos", "arch": "arm64"})
-    installer, lines = make(tmp_path, run=rec, which=lambda n: None, facts=mac,
-                            no_start=True, uid=501)
-    assert installer.run_all() == 0
-    agents = home / "Library/LaunchAgents"
-    assert (agents / "com.megacook.router.plist").exists()
-    plist = plistlib.loads((agents / "com.megacook.autoscaler.plist").read_bytes())
-    assert plist["Label"] == "com.megacook.autoscaler"
-    assert any("launchd: --no-start given" in line for line in lines)
-    assert not any(c["args"][0] == "launchctl" for c in rec.calls)
 
 
 def test_system_mode_keeps_existing_config_without_force(tmp_path, monkeypatch):

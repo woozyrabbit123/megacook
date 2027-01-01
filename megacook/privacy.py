@@ -1131,3 +1131,70 @@ def kill_switch_on(cfg) -> bool:
     # whatever security.kill_switch_path points at (e.g. the user-layout path
     # ~/.config/megacook/kill-switch), by creating /etc/megacook/kill-switch.
     return kill_switch_active(SYSTEM_KILL_SWITCH)
+
+
+# ------------------------------------------------------------------ offline preview
+MAX_PREVIEW_CHARS = 200_000
+
+def preview_redaction(text, terms=()):
+    """What the outbound guard would do to *text*, without sending anything.
+
+    Returns the private/local-only verdicts and the redacted text exactly as
+    redact_text+redaction_patterns would mask it. The original text is never
+    echoed back beyond the redacted form.
+    """
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    if len(text) > MAX_PREVIEW_CHARS:
+        raise ValueError("text too large for preview (max %d chars)" % MAX_PREVIEW_CHARS)
+    clean_terms = [t for t in (terms or ()) if isinstance(t, str) and t]
+    cfg = {"security": {"redact_denylist": clean_terms}}
+    body = {"messages": [{"role": "user", "content": text}]}
+    patterns = redaction_patterns(None)
+    redacted = redact_patterns(redact_text(text, clean_terms), patterns)
+    return {
+        "private": bool(content_private(body, cfg)),
+        "local_only": bool(local_only_private(body, cfg)),
+        "redacted": redacted,
+        "redactions": redacted.count("[REDACTED]"),
+        "changed": redacted != text,
+        "chars": len(text),
+    }
+
+def main(argv=None):
+    """python3 -m megacook.privacy [--term T]... [--file F] [--json] [TEXT...]
+
+    Exit 1 when the text classifies private, 0 when it does not, 2 on error.
+    """
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook privacy-preview",
+        description="Offline: show how text would be classified and redacted")
+    parser.add_argument("text", nargs="*", help="text to preview (default: stdin)")
+    parser.add_argument("--term", action="append", default=[],
+                        help="extra denylist term to redact (repeatable)")
+    parser.add_argument("--file", help="read text from this file instead")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.file:
+            text = Path(args.file).expanduser().read_text(encoding="utf-8")
+        elif args.text:
+            text = " ".join(args.text)
+        else:
+            text = sys.stdin.read(MAX_PREVIEW_CHARS + 1)
+        result = preview_redaction(text, terms=args.term)
+    except (OSError, ValueError) as exc:
+        print("privacy-preview: %s" % exc, file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["redacted"])
+        print("private=%s local_only=%s redactions=%d" % (
+            result["private"], result["local_only"], result["redactions"]),
+            file=sys.stderr)
+    return 1 if result["private"] else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

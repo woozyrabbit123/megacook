@@ -29,13 +29,15 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..private_fs import atomic_write_text, open_private_lock
-from .checkpoint import CheckpointError, JobStore, job_id_for, utc_now
+from .checkpoint import STAGES, STATUSES, CheckpointError, JobStore, job_id_for, utc_now
 from .runner import BuildConfig, run_job
 
 # Claim-command bounds: only the tail is ever reported, so retain no more.
@@ -461,4 +463,373 @@ def read_status(store: JobStore) -> dict:
             }
             for j in jobs
         ],
+    }
+
+
+# -- offline status / plan report ---------------------------------------
+# Bounds for the read-only report below: a planted state tree must not make
+# a status check read unbounded input or scan unbounded directories.
+_REPORT_MAX_DIR_ENTRIES = 1000
+_REPORT_MAX_JOB_ITEMS = 200
+_REPORT_MAX_ACTIONS = 20
+_REPORT_MAX_REQUEST_BYTES = 256 * 1024
+_REPORT_MAX_PLAN_BYTES = 4 * 1024 * 1024
+_REPORT_MAX_SMALL_BYTES = 256
+_REPORT_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+
+def _report_timestamp_epoch(value) -> float | None:
+    """Epoch for a strict ``utc_now()`` timestamp, else None."""
+    if not isinstance(value, str) or not _REPORT_TIMESTAMP_RE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc).timestamp()
+
+
+def _read_small_state_file(path: Path) -> tuple[str, str | None]:
+    """Bounded, no-follow read of heartbeat/lock: (missing|invalid|present, text).
+
+    A symlink, FIFO, hardlink or oversized file is invalid and is never
+    opened for content (O_NONBLOCK + fstat, so a FIFO cannot hang us).
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size > _REPORT_MAX_SMALL_BYTES):
+            return "invalid", None
+        raw = os.read(fd, _REPORT_MAX_SMALL_BYTES + 1)
+        if len(raw) > _REPORT_MAX_SMALL_BYTES:
+            return "invalid", None
+    except OSError:
+        return "invalid", None
+    finally:
+        os.close(fd)
+    try:
+        return "present", raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "invalid", None
+
+
+def _open_report_dir(path: Path) -> tuple[str, int | None]:
+    """Open a queue/jobs directory without following a planted symlink.
+
+    Holding the fd (and opening entries relative to it) also closes the
+    swap-the-directory race between checking and scanning.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+    return "present", fd
+
+
+def _scan_report_dir(fd: int, suffix: str):
+    """Count ``*suffix`` entries in an open directory, bounded.
+
+    Returns (matching entries [(mtime, name, stat)], matching, ignored,
+    truncated).  Counts are exact only when ``truncated`` is False.
+    """
+    entries = []
+    matching = ignored = seen = 0
+    truncated = False
+    try:
+        with os.scandir(fd) as scan:
+            for entry in scan:
+                seen += 1
+                if seen > _REPORT_MAX_DIR_ENTRIES:
+                    truncated = True
+                    break
+                if not entry.name.endswith(suffix):
+                    ignored += 1
+                    continue
+                matching += 1
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue  # vanished mid-scan; the count still stands
+                entries.append((info.st_mtime, entry.name, info))
+    except OSError:
+        truncated = True
+    return entries, matching, ignored, truncated
+
+
+def _queue_summary(path: Path):
+    """(summary, inbox entries or None, open fd or None) for one queue dir."""
+    state, fd = _open_report_dir(path)
+    if fd is None:
+        summary = {"state": state,
+                   "requests": 0 if state == "missing" else None,
+                   "ignored": 0 if state == "missing" else None,
+                   "truncated": False}
+        return summary, [], None
+    entries, matching, ignored, truncated = _scan_report_dir(fd, ".request")
+    summary = {"state": "present",
+               "requests": None if truncated else matching,
+               "ignored": None if truncated else ignored,
+               "truncated": truncated}
+    return summary, entries, fd
+
+
+def _plan_action_for_request(fd: int, name: str, info, jobs_by_id: dict,
+                             budget: list) -> dict:
+    """Classify one inbox request the way ``next_job`` would treat it.
+
+    Only the derived job id ever leaves this function: request text (the
+    prompt) is read solely to hash it, never reported.  Anything the live
+    service would unsafely follow or block on (symlink, FIFO, hardlink,
+    oversized) blocks the plan instead of being predicted.
+    """
+    if stat.S_ISLNK(info.st_mode):
+        return {"kind": "blocked", "reason": "symlink_request"}
+    if not stat.S_ISREG(info.st_mode):
+        return {"kind": "blocked", "reason": "non_regular_request"}
+    if info.st_nlink != 1:
+        return {"kind": "blocked", "reason": "hardlinked_request"}
+    if info.st_size > _REPORT_MAX_REQUEST_BYTES:
+        return {"kind": "blocked", "reason": "oversized_request"}
+    if budget[0] < info.st_size:
+        return {"kind": "blocked", "reason": "plan_budget_exceeded"}
+    budget[0] -= info.st_size
+    try:
+        req_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+    except FileNotFoundError:
+        return {"kind": "skip_request", "reason": "vanished"}
+    except OSError:
+        return {"kind": "skip_request", "reason": "unreadable"}
+    try:
+        opened = os.fstat(req_fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
+            return {"kind": "blocked", "reason": "request_changed"}
+        if opened.st_size > _REPORT_MAX_REQUEST_BYTES:
+            return {"kind": "blocked", "reason": "oversized_request"}
+        chunks, total = [], 0
+        while total <= _REPORT_MAX_REQUEST_BYTES:
+            chunk = os.read(req_fd, min(65536, _REPORT_MAX_REQUEST_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _REPORT_MAX_REQUEST_BYTES:
+            return {"kind": "blocked", "reason": "oversized_request"}
+        raw = b"".join(chunks)
+    except OSError:
+        return {"kind": "skip_request", "reason": "unreadable"}
+    finally:
+        os.close(req_fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"kind": "park_request", "reason": "invalid_utf8"}
+    try:
+        job_id = job_id_for(text)
+    except CheckpointError:
+        return {"kind": "park_request", "reason": "empty_request"}
+    existing = jobs_by_id.get(job_id)
+    if existing is not None and existing.get("status") != "active":
+        return {"kind": "move_duplicate_to_done", "job_id": job_id,
+                "status": existing.get("status")}
+    if existing is not None:  # defensive: resume normally wins earlier
+        return {"kind": "resume", "job_id": job_id,
+                "stage": existing.get("stage")}
+    # The optional external claim is never run by a status report.
+    return {"kind": "pickup", "job_id": job_id, "claim_check": "not_run"}
+
+
+def service_status_report(store: JobStore, *, inbox=None, now_epoch=None,
+                          stale_after_seconds: float = 60.0) -> dict:
+    """Offline service status and next-action plan; starts/stops nothing.
+
+    Unlike :func:`read_status` (job checkpoints only, titles included),
+    this answers the operator questions ``read_status`` cannot: is there
+    a recent heartbeat, what is queued in inbox/active/done/parked, how
+    many checkpoints are unreadable, and what would the service do on its
+    next poll (resume, park poison, move a duplicate, pick up, idle)?
+
+    Strictly read-only: it creates no directories, moves no requests,
+    runs no claim command, takes no lock (probing ``service.lock`` with
+    flock could make a starting service see the lock held and exit, so
+    ``running`` is honestly ``"unknown"`` and liveness is heartbeat
+    evidence only), and sends no signal.  Request text, titles, parked
+    reasons, branches, PR URLs and filenames are never echoed -- jobs
+    and pickups are identified by id alone.  Symlinked/non-directory
+    queues, symlink/FIFO/hardlinked/oversized requests and corrupt
+    checkpoints fail closed as ``blocked``/counted, never followed.
+    """
+    if (isinstance(stale_after_seconds, bool)
+            or not isinstance(stale_after_seconds, (int, float))
+            or not math.isfinite(stale_after_seconds)
+            or not 0 < stale_after_seconds <= 86400):
+        raise ValueError("stale_after_seconds must be a finite number in (0, 86400]")
+    if now_epoch is None:
+        now = time.time()
+    elif (isinstance(now_epoch, bool)
+            or not isinstance(now_epoch, (int, float))
+            or not math.isfinite(now_epoch)
+            or not 0 <= now_epoch <= 4102444800):  # 1970..2100
+        raise ValueError("now_epoch must be a finite epoch in [0, 4102444800]")
+    else:
+        now = float(now_epoch)
+    try:
+        inbox_path = Path(inbox).expanduser() if inbox else store.root / "inbox"
+    except TypeError as e:
+        raise ValueError("inbox must be a path") from e
+
+    # Heartbeat / lock evidence (bounded, no-follow; never probed further).
+    beat_state, beat_text = _read_small_state_file(store.root / "service.heartbeat")
+    beat_at = beat_text.strip() if beat_text is not None else None
+    beat_epoch = _report_timestamp_epoch(beat_at)
+    if beat_state == "present" and beat_epoch is None:
+        beat_state = "invalid"
+    if beat_state != "present":
+        heartbeat = {"state": beat_state, "last_beat_at": None,
+                     "age_seconds": None, "stale": None}
+        liveness = "no_heartbeat" if beat_state == "missing" else "invalid_heartbeat"
+    else:
+        age = now - beat_epoch
+        if age < -60:  # heartbeat from the future: clock or file is wrong
+            heartbeat = {"state": "present", "last_beat_at": beat_at,
+                         "age_seconds": round(age, 3), "stale": None}
+            liveness = "invalid_heartbeat"
+        else:
+            age = max(0.0, age)
+            stale = age > stale_after_seconds
+            heartbeat = {"state": "present", "last_beat_at": beat_at,
+                         "age_seconds": round(age, 3), "stale": stale}
+            liveness = "stale_heartbeat" if stale else "recent_heartbeat"
+    lock_state, lock_text = _read_small_state_file(store.root / "service.lock")
+    lock_pid, lock_at = None, None
+    if lock_state == "present" and lock_text:
+        parts = lock_text.split()
+        if parts and parts[0].isascii() and parts[0].isdigit() \
+                and 1 <= int(parts[0]) <= 4194304:
+            lock_pid = int(parts[0])
+        if len(parts) > 1 and _report_timestamp_epoch(parts[1]) is not None:
+            lock_at = parts[1]
+
+    # Jobs: readable checkpoints plus an honest unreadable count.
+    jobs_state, jobs_fd = _open_report_dir(store.jobs_dir)
+    checkpoint_stems: set = set()
+    checkpoints_truncated = False
+    if jobs_fd is not None:
+        try:
+            entries, _m, _i, checkpoints_truncated = _scan_report_dir(jobs_fd, ".json")
+            checkpoint_stems = {name[:-len(".json")] for _t, name, _s in entries}
+        finally:
+            os.close(jobs_fd)
+    jobs: list = []
+    if jobs_state == "present":
+        try:
+            jobs = store.all()
+        except CheckpointError:
+            jobs_state, jobs = "invalid", []
+    jobs_by_id = {j.get("id"): j for j in jobs}
+    if jobs_state == "invalid" or checkpoints_truncated:
+        unreadable = None
+    else:
+        unreadable = len(checkpoint_stems - set(jobs_by_id))
+    by_status = {status: 0 for status in STATUSES}
+    by_stage = {stage: 0 for stage in STAGES}
+    for job in jobs:
+        if job.get("status") in by_status:
+            by_status[job["status"]] += 1
+        if job.get("stage") in by_stage:
+            by_stage[job["stage"]] += 1
+    items = []
+    for job in jobs[:_REPORT_MAX_JOB_ITEMS]:
+        rounds = job.get("rounds")
+        updated = job.get("updated_at")
+        items.append({
+            "id": job.get("id"), "status": job.get("status"),
+            "stage": job.get("stage"),
+            "rounds": rounds if type(rounds) is int and 0 <= rounds <= 100000 else None,
+            "updated_at": updated if _report_timestamp_epoch(updated) is not None else None,
+        })
+
+    # Queues and the plan.  The inbox fd stays open while planning so
+    # requests are opened relative to the checked directory.
+    queues = {}
+    inbox_summary, inbox_entries, inbox_fd = _queue_summary(inbox_path)
+    queues["inbox"] = inbox_summary
+    try:
+        for name in ("active", "done", "parked"):
+            summary, _entries, fd = _queue_summary(store.root / name)
+            queues[name] = summary
+            if fd is not None:
+                os.close(fd)
+
+        actions: list = []
+        active = [j for j in jobs if j.get("status") == "active"]
+        if jobs_state == "invalid":
+            actions = [{"kind": "blocked", "reason": "jobs_not_directory"}]
+        elif active:
+            actions = [{"kind": "resume", "job_id": active[0].get("id"),
+                        "stage": active[0].get("stage")}]
+        elif inbox_summary["state"] == "invalid":
+            actions = [{"kind": "blocked", "reason": "inbox_not_directory"}]
+        elif inbox_summary["truncated"]:
+            actions = [{"kind": "blocked", "reason": "queue_too_large"}]
+        elif inbox_fd is not None:
+            budget = [_REPORT_MAX_PLAN_BYTES]
+            for _mtime, name, info in sorted(inbox_entries,
+                                             key=lambda row: (row[0], row[1])):
+                action = _plan_action_for_request(
+                    inbox_fd, name, info, jobs_by_id, budget)
+                actions.append(action)
+                if action["kind"] in ("pickup", "resume", "blocked"):
+                    break
+            else:
+                actions.append({"kind": "idle",
+                                "reason": "no_active_job_or_inbox_request"})
+        else:  # inbox missing: the service would create it, then idle
+            actions = [{"kind": "idle",
+                        "reason": "no_active_job_or_inbox_request"}]
+    finally:
+        if inbox_fd is not None:
+            os.close(inbox_fd)
+
+    return {
+        "schema": 1,
+        "state": str(store.root),
+        "generated_at": datetime.fromtimestamp(
+            now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "read_only": True,
+        "service": {
+            "running": "unknown",
+            "liveness": liveness,
+            "heartbeat": heartbeat,
+            "lock": {"state": lock_state, "pid": lock_pid,
+                     "recorded_at": lock_at},
+        },
+        "jobs": {
+            "state": jobs_state,
+            "total": None if jobs_state == "invalid" else len(jobs),
+            "by_status": by_status,
+            "by_stage": by_stage,
+            "unreadable_checkpoints": unreadable,
+            "items": items,
+            "items_truncated": len(jobs) > _REPORT_MAX_JOB_ITEMS,
+        },
+        "queues": queues,
+        "plan": {
+            "next_action": actions[0],
+            "actions": actions[:_REPORT_MAX_ACTIONS],
+            "actions_truncated": len(actions) > _REPORT_MAX_ACTIONS,
+            "claim_check": "not_run",
+        },
     }

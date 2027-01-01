@@ -135,14 +135,19 @@ def test_next_job_skips_unreadable_request(tmp_path, monkeypatch):
     good = svc.inbox / "b.request"
     bad.write_text(REQUEST, encoding="utf-8")
     good.write_text("Different request that is readable.", encoding="utf-8")
-    original = Path.read_text
+    # Requests are read via service._read_request_file (bounded, no-follow),
+    # not Path.read_text.  raising=False so this also runs against main.
+    original = getattr(service_mod, "_read_request_file", None)
 
-    def flaky(self, *args, **kwargs):
-        if self.name == "a.request":
+    def flaky(path):
+        if Path(path).name == "a.request":
             raise OSError("permission denied")
-        return original(self, *args, **kwargs)
+        if original is not None:
+            return original(path)
+        return Path(path).read_text(encoding="utf-8")
 
-    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(service_mod, "_read_request_file", flaky,
+                        raising=False)
     job = svc.next_job()
     assert job is not None and job["id"] == job_id_for("Different request that is readable.")
     assert bad.exists() and not good.exists()

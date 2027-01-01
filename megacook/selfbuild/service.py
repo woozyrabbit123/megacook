@@ -20,24 +20,35 @@ of truth and ``megacook selfbuild status`` reads them directly.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
 import os
 import re
 import shlex
-import shutil
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
 
 from ..private_fs import atomic_write_text, open_private_lock
-from .checkpoint import CheckpointError, JobStore, job_id_for, utc_now
+from .checkpoint import (
+    MAX_CHECKPOINT_BYTES,
+    CheckpointError,
+    JobStore,
+    job_id_for,
+    utc_now,
+)
 from .runner import BuildConfig, run_job
 
+# A request is one plain sentence/paragraph and must fit inside its
+# checkpoint, so anything larger could never become a job: refuse it at
+# read time instead of buffering it unbounded first.
+MAX_REQUEST_BYTES = MAX_CHECKPOINT_BYTES
 # Claim-command bounds: only the tail is ever reported, so retain no more.
 _CLAIM_TAIL_BYTES = 64 * 1024
 _CLAIM_REAP_SECONDS = 5.0
@@ -61,6 +72,65 @@ def _claim_env() -> dict:
             if name not in _CLAIM_ENV_DROP
             and not name.startswith(_CLAIM_ENV_PREFIXES)
             and not _CLAIM_SECRET_RE.search(name.upper())}
+
+
+class _BadRequest(Exception):
+    """A planted/oversize inbox request: park it, never read or take it."""
+
+
+def _open_request(path: Path) -> int:
+    """Open a request file without trusting what is planted there.
+
+    ``O_NOFOLLOW`` refuses symlinks (whose target text would otherwise
+    become a job request), ``O_NONBLOCK`` keeps a planted FIFO from
+    wedging the main loop forever -- the watchdog thread keeps beating,
+    so systemd would never restart the hung service -- and the fstat
+    requires a regular single-link file within ``MAX_REQUEST_BYTES``
+    (a hardlink or a symlink to ``/dev/zero``/a huge file must not be
+    read into memory).  Raises ``_BadRequest`` for a planted/oversize
+    file; ``FileNotFoundError``/other ``OSError`` propagate so a request
+    that merely vanished or is transiently unreadable is skipped, as
+    before.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        # ELOOP is how O_NOFOLLOW reports a symlink on Linux.
+        if e.errno == errno.ELOOP:
+            raise _BadRequest("request is a symlink, not a regular file") \
+                from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise _BadRequest("request is not a regular single-link file")
+        if info.st_size > MAX_REQUEST_BYTES:
+            raise _BadRequest(
+                f"request exceeds the {MAX_REQUEST_BYTES}-byte cap")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_request_file(path: Path) -> str:
+    """Bounded strict-UTF-8 text of one inbox request (see _open_request)."""
+    fd = _open_request(path)
+    try:
+        chunks, total = [], 0
+        while total <= MAX_REQUEST_BYTES:
+            chunk = os.read(fd, min(65536, MAX_REQUEST_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    if total > MAX_REQUEST_BYTES:  # grew between fstat and read
+        raise _BadRequest(f"request exceeds the {MAX_REQUEST_BYTES}-byte cap")
+    return b"".join(chunks).decode("utf-8")
 
 
 def _kill_claim_group(proc: subprocess.Popen) -> None:
@@ -203,13 +273,38 @@ class SelfbuildService:
             except FileExistsError:
                 continue
             except OSError:
+                # Copy fallback: open the source the same fail-closed way
+                # as the request read, so parking a planted FIFO/symlink/
+                # oversize file from a cross-filesystem inbox cannot hang
+                # on it, copy its target's text, or fill the disk.  A
+                # refused source raises OSError, the request stays in the
+                # inbox (logged by the caller) and later requests proceed.
+                try:
+                    src_fd = _open_request(src)
+                except _BadRequest as e:
+                    raise OSError(str(e)) from None
                 try:
                     fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 except FileExistsError:
+                    os.close(src_fd)
                     continue
+                except BaseException:
+                    os.close(src_fd)
+                    raise
                 try:
-                    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
-                        shutil.copyfileobj(inp, out)
+                    with os.fdopen(src_fd, "rb") as inp, \
+                            os.fdopen(fd, "wb") as out:
+                        total = 0
+                        while True:
+                            chunk = inp.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > MAX_REQUEST_BYTES:
+                                raise OSError(
+                                    "request exceeds the "
+                                    f"{MAX_REQUEST_BYTES}-byte cap")
+                            out.write(chunk)
                         out.flush()
                         os.fsync(out.fileno())
                 except BaseException:
@@ -310,15 +405,30 @@ class SelfbuildService:
         stamped: list[tuple[float, str, Path]] = []
         for p in self.inbox.glob("*.request"):
             try:
-                stamped.append((p.stat().st_mtime, p.name, p))
+                # A symlink is ordered (and then parked) by its own mtime:
+                # stat() would follow it to the target, and a dangling
+                # link would raise and be skipped on every poll forever.
+                info = p.lstat() if p.is_symlink() else p.stat()
             except OSError:
-                # The request vanished between glob and stat; skip it.
-                continue
+                try:
+                    info = p.lstat()
+                except OSError:
+                    # The request vanished between glob and stat; skip it.
+                    continue
+                if not stat.S_ISLNK(info.st_mode):
+                    continue
+            stamped.append((info.st_mtime, p.name, p))
         stamped.sort(key=lambda item: (item[0], item[1]))
         requests = [p for _mtime, _name, p in stamped]
         for req in requests:
             try:
-                text = req.read_text(encoding="utf-8")
+                text = _read_request_file(req)
+            except _BadRequest as e:
+                # Planted FIFO/symlink/hardlink/oversize request: park it
+                # unread like any other poison file, never block on it,
+                # take its target's text as a job, or buffer it unbounded.
+                self._park_request_file(req, str(e))
+                continue
             except UnicodeDecodeError as e:
                 # Poison file: letting this escape crash-loops the service
                 # (systemd Restart=always) on the same file forever, blocking

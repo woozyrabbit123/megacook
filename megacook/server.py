@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -194,9 +195,16 @@ def make_server(router, port=None):
             self.wfile.write(data)
 
         def guard(self):
-            port = self.server.server_address[1]
-            host = (self.headers.get("Host") or "").lower()
-            if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            host = (self.headers.get("Host") or "").lower().strip()
+            # Accept loopback on any local port (SSH tunnels forward a remote
+            # port such as 8787 to a different local port), but keep rejecting
+            # non-loopback Host headers and browser Origins.
+            try:
+                parsed = urlsplit("//" + host)
+                hostname, hostport = (parsed.hostname or ""), parsed.port
+            except ValueError:
+                hostname, hostport = "", None
+            if hostname not in ("127.0.0.1", "localhost", "::1") or hostport is None:
                 raise RequestError(403, "invalid Host header", "forbidden")
             if self.headers.get("Origin") is not None:
                 raise RequestError(403, "browser origins are not allowed", "forbidden")
@@ -248,6 +256,7 @@ def make_server(router, port=None):
                 elif path == "/v1/status":
                     self.send_json(200, router.status_report())
                 elif path == "/v1/nodes":
+                    self._node_join_token()  # fails closed on cfg_error
                     stale_after = (router.cfg.get("nodes") or {}).get("stale_after_seconds", 90)
                     nodes = router.store.list_nodes(stale_after=stale_after)
                     self.send_json(200, {"object": "megacook.nodes", "stale_after_seconds": stale_after,
@@ -285,9 +294,13 @@ def make_server(router, port=None):
             self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
 
         def _node_join_token(self):
+            if router.cfg_error:
+                raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
             nodes = router.cfg.get("nodes") or {}
             token = nodes.get("join_token")
-            return token if isinstance(token, str) and token else None
+            if not isinstance(token, str) or not token.strip():
+                return None
+            return token
 
         def _require_node_auth(self, body):
             want = self._node_join_token()
@@ -310,6 +323,17 @@ def make_server(router, port=None):
             if not ok:
                 raise RequestError(403, "invalid node join token", "forbidden")
 
+        @staticmethod
+        def _json_safe_value(v):
+            """JSON-safe scalar: reject NaN/Infinity and oversized strings."""
+            if v is None or isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                return v if len(v) <= 256 else None
+            if isinstance(v, (int, float)):
+                return v if math.isfinite(v) else None
+            return None
+
         def _register_node(self, body):
             if not isinstance(body, dict):
                 raise RequestError(400, "request body must be a JSON object")
@@ -323,29 +347,46 @@ def make_server(router, port=None):
             caps = body.get("capabilities") or {}
             if not isinstance(caps, dict):
                 raise RequestError(400, "capabilities must be an object")
-            # Keep capabilities small and JSON-safe; drop unknown nested objects by coercion.
+            # Keep capabilities small and JSON-safe; drop non-finite numbers,
+            # NaN/Inf, nested objects and unknown keys instead of coercing them.
             clean = {}
             for k, v in caps.items():
                 if not isinstance(k, str) or len(k) > 64:
                     continue
-                if isinstance(v, (str, int, float, bool)) or v is None:
-                    clean[k] = v
+                safe = self._json_safe_value(v)
+                if safe is not None:
+                    clean[k] = safe
                 elif isinstance(v, dict):
-                    inner = {ik: iv for ik, iv in v.items() if isinstance(ik, str) and isinstance(iv, (str, int, float, bool))}
-                    clean[k] = inner
+                    inner = {}
+                    for ik, iv in v.items():
+                        if isinstance(ik, str) and len(ik) <= 64:
+                            isafe = self._json_safe_value(iv)
+                            if isafe is not None:
+                                inner[ik] = isafe
+                    if inner:
+                        clean[k] = inner
             node_id = str(uuid.uuid4())
             token = secrets.token_urlsafe(24)
             node = router.store.register_node(node_id, name, token, addr, clean)
             node["token"] = token
             self.send_json(200, {"ok": True, "node": node})
 
-        def _heartbeat_node(self, node_id, body):
+        @staticmethod
+        def _node_token(body):
             if not isinstance(body, dict):
                 raise RequestError(400, "request body must be a JSON object")
-            self._require_node_auth(body)
             token = body.get("node_token")
             if not isinstance(token, str) or not token:
                 raise RequestError(400, "node_token is required")
+            try:
+                token.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RequestError(403, "invalid node token", "forbidden") from None
+            return token
+
+        def _heartbeat_node(self, node_id, body):
+            self._require_node_auth(body)
+            token = self._node_token(body)
             node, status = router.store.heartbeat_node(node_id, token)
             if status == "unknown":
                 raise RequestError(404, "node not found", "not_found")
@@ -357,9 +398,7 @@ def make_server(router, port=None):
             if not isinstance(body, dict):
                 body = {}
             self._require_node_auth(body)
-            token = body.get("node_token")
-            if not isinstance(token, str) or not token:
-                raise RequestError(400, "node_token is required")
+            token = self._node_token(body)
             status = router.store.delete_node(node_id, token)
             if status == "unknown":
                 raise RequestError(404, "node not found", "not_found")

@@ -1531,6 +1531,7 @@ class Router:
             }
         stale_after = (self.cfg.get("nodes") or {}).get("stale_after_seconds", 90)
         nodes = self.store.list_nodes(stale_after=stale_after)
+        active_nodes = [n for n in nodes if not n["stale"]]
         return {
             "object": "megacook.status",
             "time": now,
@@ -1545,10 +1546,11 @@ class Router:
             "dead_letter": dead_letter,
             "paid": paid,
             "tokens": self.tokens_split(),
-            "nodes": {"count": len(nodes),
-                      "active_count": sum(1 for n in nodes if not n["stale"]),
+            "nodes": {"count": len(active_nodes),
+                      "active_count": len(active_nodes),
+                      "stale_count": len(nodes) - len(active_nodes),
                       "stale_after_seconds": stale_after,
-                      "items": nodes},
+                      "items": active_nodes},
         }
 
     def tokens_split(self):

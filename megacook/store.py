@@ -813,7 +813,7 @@ class Store:
     @staticmethod
     def _token_digest(token):
         """Node tokens are bearer credentials: only their SHA-256 is stored."""
-        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+        return hashlib.sha256(str(token).encode("utf-8", "surrogatepass")).hexdigest()
 
     @staticmethod
     def _node_row(row):

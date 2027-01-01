@@ -643,6 +643,8 @@ def validate(cfg: dict) -> dict:
         nodes.setdefault("stale_after_seconds", 90)
         if not isinstance(nodes.get("join_token"), str):
             raise ConfigError("nodes.join_token must be a string")
+        if nodes["join_token"] and not nodes["join_token"].strip():
+            raise ConfigError("nodes.join_token must not be whitespace-only")
         _num(nodes, "stale_after_seconds", 0, True)
 
 

@@ -358,3 +358,86 @@ def test_node_http_status_parses_codes():
 
     assert cli._node_http_status(RuntimeError('HTTP 503: {"error":"x"}')) == 503
     assert cli._node_http_status(OSError("connection refused")) is None
+
+
+def test_node_routes_fail_closed_on_cfg_error(cfg, router, local_server):
+    """A broken config must not leave the old join_token accepting node routes."""
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    router.cfg_error = "config invalid: typo in revocation edit"
+    hdrs = {"Authorization": "Bearer secret-join"}
+    status, body = call(local_server, "/v1/nodes/register",
+                        {"name": "box", "capabilities": {}}, headers=hdrs)
+    assert status == 503 and body["error"]["code"] == "config_error"
+    status, body = call(local_server, "/v1/nodes", headers=hdrs)
+    assert status == 503 and body["error"]["code"] == "config_error"
+
+
+def test_node_surrogate_token_is_403_not_500(cfg, router, local_server):
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    hdrs = {"Authorization": "Bearer secret-join"}
+    bad = '{"node_token": "\\ud800"}'
+    req = urllib.request.Request(
+        local_server + "/v1/nodes/n-1/heartbeat", data=bad.encode("ascii"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer secret-join"},
+        method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        opener.open(req, timeout=5)
+        status = 200
+    except urllib.error.HTTPError as e:
+        status = e.code
+    assert status == 403
+
+
+def test_node_capabilities_drop_nan_and_inf(cfg, router, local_server):
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    hdrs = {"Authorization": "Bearer secret-join"}
+    status, body = call(local_server, "/v1/nodes/register", {
+        "name": "box",
+        "capabilities": {"cpu": 4, "nan": float("nan"), "inf": float("inf"),
+                         "nested": {"vram": 8192, "bad": float("nan")},
+                         "junk": [1, 2]},
+    }, headers=hdrs)
+    assert status == 200
+    caps = body["node"]["capabilities"]
+    assert caps == {"cpu": 4, "nested": {"vram": 8192}}
+    assert json.dumps(caps, allow_nan=False)  # strictly valid JSON
+
+
+def test_node_whitespace_only_join_token_refused(cfg, router, local_server):
+    from megacook.config import ConfigError, validate
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "   "
+    with pytest.raises(ConfigError, match="whitespace-only"):
+        validate(cfg)
+
+
+def test_node_ssh_tunnel_host_on_other_loopback_port_accepted(cfg, router, local_server):
+    only(cfg, "openrouter")
+    status, _ = call(local_server, "/health", headers={"Host": "127.0.0.1:8787"})
+    assert status == 200
+    status, _ = call(local_server, "/health", headers={"Host": "example.com:8787"})
+    assert status == 403
+    status, _ = call(local_server, "/health", headers={"Origin": "http://localhost"})
+    assert status == 403
+
+
+def test_status_nodes_summary_excludes_stale_rows(cfg, router, store, local_server, clock):
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    cfg["nodes"]["stale_after_seconds"] = 30
+    call(local_server, "/v1/nodes/register", {"name": "n1", "capabilities": {}},
+         headers={"Authorization": "Bearer secret-join"})
+    clock.advance(31)
+    status, body = call(local_server, "/v1/status")
+    assert status == 200
+    assert body["nodes"]["count"] == 0
+    assert body["nodes"]["active_count"] == 0
+    assert body["nodes"]["stale_count"] == 1
+    assert body["nodes"]["items"] == []
+    # /v1/nodes still lists the stale row for explicit operator visibility
+    status, body = call(local_server, "/v1/nodes")
+    assert body["count"] == 1 and body["nodes"][0]["stale"] is True

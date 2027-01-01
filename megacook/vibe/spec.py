@@ -319,3 +319,319 @@ def check_spec_md(text: str) -> list[str]:
             if not is_test_ref(t):
                 errs.append(f"{row['id']}: spec.md test {t!r} is not a concrete test id")
     return list(dict.fromkeys(errs))
+
+
+# ---------------------------------------------------------------------------
+# Offline spec summary / coverage report (no payload dump)
+# ---------------------------------------------------------------------------
+
+# A summary is a pure, read-only projection: counts, ids and coverage only.
+# Free text from the spec/tasks (title, summary, statements, purposes, goals,
+# task titles...) is never copied in, and any identifier that does not match
+# its strict format (AC-n, task id, repo-relative path, concrete test id) is
+# counted as a gap instead of being echoed -- so a poisoned spec cannot leak
+# secrets/prompts through the report.  Collections are capped so a huge or
+# corrupt artifact is refused rather than scanned without bound.
+MAX_SUMMARY_ITEMS = 1000
+# DAG task ids are T-1, T-2, ...; anything else is a gap, never echoed, so a
+# secret-shaped string parked in an id field cannot ride out in the report.
+_TASK_ID_RE = re.compile(r"^T-\d+$")
+
+
+def _bounded(value, what: str) -> list:
+    if not isinstance(value, list):
+        return []
+    if len(value) > MAX_SUMMARY_ITEMS:
+        raise VibeError(f"spec summary input too large: {what} has more than "
+                        f"{MAX_SUMMARY_ITEMS} entries")
+    return value
+
+
+def spec_summary(spec: dict, tasks: list[dict] | None = None) -> dict:
+    """Offline coverage report for a spec and, optionally, its DAG tasks.
+
+    Returns counts, per-check test/task coverage, uncovered files and coded
+    gaps.  No free-text payload is included.  ``complete`` is only True when
+    tasks were supplied and every acceptance check, mapped test and spec file
+    is covered with no gaps; without tasks coverage is unknown (``None``),
+    never assumed.  Malformed nested state becomes gaps (fail closed);
+    wrong top-level types and oversized collections raise ``VibeError``.
+    """
+    if not isinstance(spec, dict):
+        raise VibeError("spec summary needs a spec object")
+    if tasks is not None and not isinstance(tasks, list):
+        raise VibeError("spec summary tasks must be a list or None")
+    gaps: list[dict] = []
+
+    def gap(kind: str, ident=None, ref=None) -> None:
+        gaps.append({"kind": kind, "id": ident, "ref": ref})
+
+    def section_count(name: str, value) -> int:
+        if not isinstance(value, list):
+            gap("invalid_section", name)
+            return 0
+        return len(_bounded(value, name))
+
+    counts = {name: section_count(name, spec.get(name))
+              for name in ("goals", "non_goals", "requirements",
+                           "plan_steps", "converge")}
+
+    impl = spec.get("implementation")
+    if not isinstance(impl, dict):
+        gap("invalid_section", "implementation")
+        impl = {}
+    counts["conventions"] = section_count("conventions", impl.get("conventions"))
+
+    files: list[str] = []
+    seen_files: set[str] = set()
+    raw_files = impl.get("files")
+    if not isinstance(raw_files, list):
+        gap("invalid_section", "files")
+        raw_files = []
+    for entry in _bounded(raw_files, "implementation.files"):
+        raw = entry.get("path") if isinstance(entry, dict) else None
+        path = clean_path(raw) if isinstance(raw, str) else None
+        if not valid_file_pattern(path):
+            gap("invalid_file_path")
+        elif path in seen_files:
+            gap("duplicate_file", path)
+        else:
+            seen_files.add(path)
+            files.append(path)
+    if not files:
+        gap("no_files")
+
+    acceptance: list[dict] = []
+    by_id: dict[str, dict] = {}
+    raw_acc = spec.get("acceptance")
+    if not isinstance(raw_acc, list):
+        gap("invalid_section", "acceptance")
+        raw_acc = []
+    for entry in _bounded(raw_acc, "acceptance"):
+        if not isinstance(entry, dict):
+            gap("invalid_acceptance_id")
+            continue
+        cid = entry.get("id")
+        cid = cid.strip().upper() if isinstance(cid, str) else ""
+        if not AC_ID_RE.match(cid):
+            gap("invalid_acceptance_id")
+            continue
+        if cid in by_id:
+            gap("duplicate_acceptance", cid)
+            continue
+        tests: list[str] = []
+        raw_tests = entry.get("tests")
+        if not isinstance(raw_tests, list):
+            gap("acceptance_without_tests", cid)
+            raw_tests = []
+        for t in _bounded(raw_tests, f"{cid} tests"):
+            if not is_test_ref(t):
+                gap("invalid_test_id", cid)
+            elif t not in tests:
+                tests.append(t)
+        if not tests and isinstance(entry.get("tests"), list):
+            gap("acceptance_without_tests", cid)
+        row = {"id": cid, "tests": tests, "covered_by": [],
+               "uncovered_tests": list(tests)}
+        by_id[cid] = row
+        acceptance.append(row)
+    if not acceptance:
+        gap("no_acceptance_checks")
+
+    mapped = {t for row in acceptance for t in row["tests"]}
+    counts.update({
+        "files": len(files),
+        "acceptance_checks": len(acceptance),
+        "mapped_tests": len(mapped),
+        "test_mappings": sum(len(r["tests"]) for r in acceptance),
+        "tasks": 0, "hard_tasks": 0,
+    })
+
+    tasks_provided = tasks is not None
+    touched: set[str] = set()
+    if tasks_provided:
+        task_ids: set[str] = set()
+        parsed: list[dict] = []
+        for entry in _bounded(tasks, "tasks"):
+            if not isinstance(entry, dict):
+                gap("invalid_task")
+                continue
+            tid = entry.get("id")
+            if not isinstance(tid, str) or not _TASK_ID_RE.match(tid):
+                gap("invalid_task")
+                continue
+            if tid in task_ids:
+                gap("duplicate_task", tid)
+                continue
+            task_ids.add(tid)
+            parsed.append(entry)
+        counts["tasks"] = len(parsed)
+        counts["hard_tasks"] = sum(1 for t in parsed if t.get("hard") is True)
+
+        for task in parsed:
+            tid = task["id"]
+
+            def str_list(name: str) -> list:
+                value = task.get(name)
+                if not isinstance(value, list):
+                    gap("invalid_task_field", tid, name)
+                    return []
+                return _bounded(value, f"task {name}")
+
+            for raw in str_list("files"):
+                path = clean_path(raw) if isinstance(raw, str) else None
+                if not valid_file_pattern(path):
+                    gap("invalid_task_field", tid, "files")
+                elif path not in seen_files:
+                    gap("task_file_not_in_spec", tid, path)
+                else:
+                    touched.add(path)
+            for dep in str_list("depends_on"):
+                if not isinstance(dep, str) or not _TASK_ID_RE.match(dep):
+                    gap("invalid_task_field", tid, "depends_on")
+                elif dep == tid:
+                    gap("task_self_dependency", tid, dep)
+                elif dep not in task_ids:
+                    gap("task_unknown_dependency", tid, dep)
+            test = task.get("test")
+            test_ok = is_test_ref(test)
+            if not test_ok:
+                gap("invalid_task_field", tid, "test")
+            claims = str_list("acceptance")
+            if not claims:
+                gap("task_without_acceptance", tid)
+            for raw in claims:
+                cid = raw.strip().upper() if isinstance(raw, str) else ""
+                if not AC_ID_RE.match(cid):
+                    gap("invalid_task_field", tid, "acceptance")
+                    continue
+                row = by_id.get(cid)
+                if row is None:
+                    gap("task_unknown_acceptance", tid, cid)
+                    continue
+                if tid not in row["covered_by"]:
+                    row["covered_by"].append(tid)
+                if test_ok:
+                    if test in row["tests"]:
+                        if test in row["uncovered_tests"]:
+                            row["uncovered_tests"].remove(test)
+                    else:
+                        gap("task_test_not_mapped", tid, cid)
+        for row in acceptance:
+            if not row["covered_by"]:
+                gap("acceptance_not_covered", row["id"])
+            for t in row["uncovered_tests"]:
+                gap("test_not_covered", row["id"], t)
+
+    uncovered_files = [f for f in files if f not in touched] if tasks_provided else []
+    for f in uncovered_files:
+        gap("file_not_touched", f)
+
+    def pct(done: int, total: int):
+        if not tasks_provided or not total:
+            return None
+        return round(100.0 * done / total, 1)
+
+    acc_pct = pct(sum(1 for r in acceptance if r["covered_by"]), len(acceptance))
+    test_pct = pct(sum(len(r["tests"]) - len(r["uncovered_tests"]) for r in acceptance),
+                   counts["test_mappings"])
+    coverage_complete = None
+    if tasks_provided:
+        coverage_complete = bool(acceptance) and acc_pct == 100.0 \
+            and test_pct == 100.0 and not uncovered_files
+    gaps.sort(key=lambda g: (g["kind"], g["id"] or "", g["ref"] or ""))
+    return {
+        "counts": counts,
+        "files": files,
+        "uncovered_files": uncovered_files,
+        "acceptance": acceptance,
+        "tasks_provided": tasks_provided,
+        "coverage_complete": coverage_complete,
+        "acceptance_covered_pct": acc_pct,
+        "tests_covered_pct": test_pct,
+        "gaps": gaps,
+        "complete": bool(tasks_provided and coverage_complete and not gaps),
+    }
+
+
+def render_spec_summary(summary: dict) -> str:
+    """Compact markdown for a ``spec_summary`` dict (ids/counts only).
+
+    Defensive on hand-built input: only strictly formatted ids, paths and
+    test refs are rendered; anything else is shown as ``(invalid)`` and the
+    listing is capped, so this cannot become a payload dump either.
+    """
+    if not isinstance(summary, dict):
+        raise VibeError("spec summary render needs a summary object")
+
+    def safe(value, kind: str) -> str:
+        if kind == "ac" and isinstance(value, str) and AC_ID_RE.match(value):
+            return value.upper()
+        if kind == "task" and isinstance(value, str) and _TASK_ID_RE.match(value):
+            return value
+        if kind == "path" and valid_file_pattern(value):
+            return value
+        if kind == "test" and is_test_ref(value):
+            return value
+        if kind == "word" and isinstance(value, str) \
+                and re.fullmatch(r"[a-z_]{1,64}", value):
+            return value
+        return "(invalid)"
+
+    def num(value) -> str:
+        return str(value) if isinstance(value, int) and not isinstance(value, bool) \
+            and 0 <= value <= 10 ** 9 else "?"
+
+    def pct(value) -> str:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and 0 <= value <= 100:
+            return f"{value:.1f}%"
+        return "unknown"
+
+    counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+    lines = [
+        "# Spec summary",
+        "",
+        f"- Acceptance checks: {num(counts.get('acceptance_checks'))} "
+        f"(covered {pct(summary.get('acceptance_covered_pct'))})",
+        f"- Mapped tests: {num(counts.get('mapped_tests'))} "
+        f"(covered {pct(summary.get('tests_covered_pct'))})",
+        f"- Files: {num(counts.get('files'))}  Tasks: {num(counts.get('tasks'))} "
+        f"(hard {num(counts.get('hard_tasks'))})",
+        f"- Complete: {'yes' if summary.get('complete') is True and not summary.get('gaps') else 'no'}",
+        "",
+        "| Check | Tests | Covered by | Uncovered tests |",
+        "|---|---|---|---|",
+    ]
+    rows = summary.get("acceptance")
+    rows = rows[:MAX_SUMMARY_ITEMS] if isinstance(rows, list) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        tests = row.get("tests") if isinstance(row.get("tests"), list) else []
+        covered = row.get("covered_by") if isinstance(row.get("covered_by"), list) else []
+        uncovered = row.get("uncovered_tests") \
+            if isinstance(row.get("uncovered_tests"), list) else []
+        lines.append(
+            f"| {safe(row.get('id'), 'ac')} "
+            f"| {', '.join(safe(t, 'test') for t in tests[:MAX_SUMMARY_ITEMS]) or '—'} "
+            f"| {', '.join(safe(t, 'task') for t in covered[:MAX_SUMMARY_ITEMS]) or '—'} "
+            f"| {', '.join(safe(t, 'test') for t in uncovered[:MAX_SUMMARY_ITEMS]) or '—'} |")
+    gaps = summary.get("gaps")
+    gaps = gaps[:MAX_SUMMARY_ITEMS] if isinstance(gaps, list) else []
+    lines += ["", f"## Gaps ({len(gaps)})", ""]
+    if gaps:
+        for g in gaps:
+            if not isinstance(g, dict):
+                continue
+            ident = g.get("id")
+            shown = next((safe(ident, k) for k in ("ac", "task", "path", "word")
+                          if safe(ident, k) != "(invalid)"), "—")
+            ref = g.get("ref")
+            shown_ref = next((safe(ref, k) for k in ("ac", "task", "path", "test", "word")
+                              if safe(ref, k) != "(invalid)"), None)
+            suffix = f" ({shown_ref})" if shown_ref else ""
+            lines.append(f"- {safe(g.get('kind'), 'word')}: {shown}{suffix}")
+    else:
+        lines.append("- None.")
+    return "\n".join(lines) + "\n"

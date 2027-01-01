@@ -29,6 +29,7 @@ effectively a code path):
   second (failed) run.
 """
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -337,6 +338,45 @@ def _render_result(out):
     return safe_repr(out)[:300]
 
 
+def _validate_inputs(name, mod, inputs):
+    """Refuse inputs the recipe does not declare/accept, before it runs.
+
+    A typo'd input must be a runner error (nothing recorded), not a
+    TypeError recorded as a fake recipe failure -- and for a
+    ``run(**inputs)`` recipe it must not silently run with defaults,
+    doing the wrong GUI job. The declared INPUTS (when present) and
+    the run() signature (when it has no **kwargs) both bound the
+    accepted names. An empty INPUTS with ``run(**inputs)`` stays
+    free-form, as existing recipes/tests rely on.
+    """
+    if not inputs:
+        return
+    allowed = None
+    declared = getattr(mod, 'INPUTS', None)
+    if isinstance(declared, dict) and declared:
+        allowed = set(declared)
+    try:
+        params = inspect.signature(mod.run).parameters.values()
+    except (TypeError, ValueError):
+        params = None
+    if params is not None and not any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        accepted = {p.name for p in params
+                    if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.KEYWORD_ONLY)}
+        allowed = accepted if allowed is None else allowed & accepted
+    if allowed is None:
+        return
+    unknown = sorted(set(inputs) - allowed)
+    if unknown:
+        def _names(names):
+            shown = ', '.join(n[:40] for n in names[:5])
+            return shown + (', ...' if len(names) > 5 else '')
+        raise RecipeError(
+            f'recipe {name}: unknown input {_names(unknown)} '
+            f'(valid inputs: {_names(sorted(allowed)) or "none"})')
+
+
 def run(name, **inputs):
     try:
         _require_name(name)
@@ -346,6 +386,7 @@ def run(name, **inputs):
         load_index()
         _check_state_file(RUNS, 'runs.jsonl')
         mod = load_mod(name)
+        _validate_inputs(name, mod, inputs)
     except RecipeError as e:
         _print(f'ERROR {e}')
         return 1

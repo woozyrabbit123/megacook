@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import shutil
@@ -28,6 +29,39 @@ MAX_WORKERS_LIMIT = 32
 # cgroup v1 reports "no limit" as a huge page-rounded number.
 _NO_LIMIT = 1 << 60
 _CGROUP_LIMIT_FILES = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
+# Generous sanity bounds for probe figures: beyond these the probe is lying,
+# so the figure is reported unknown/ignored instead of sizing against it.
+_MAX_PHYSICAL_CORES = 1 << 20
+_MAX_VRAM_MB = 1 << 20  # 1 TiB of VRAM
+
+
+def _figure(name, value, minimum=0) -> int:
+    """A sizing figure as an int, failing closed on anything untrustworthy.
+
+    Bool, strings, non-finite, fractional and below-minimum figures used to
+    crash int() raw (OverflowError/ValueError/TypeError) or silently
+    mis-size the plan (True counts as 1, 8.5 truncates to 8, negative RAM
+    still produced a plan).  Integral floats keep working.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite integer >= {minimum}, got {value!r}")
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(f"{name} must be a finite integer >= {minimum}, got {value!r}")
+    value = int(value)
+    if value < minimum:
+        raise ValueError(f"{name} must be a finite integer >= {minimum}, got {value!r}")
+    return value
+
+
+def _memory_figure(name, value):
+    """A memory figure in MiB (fractional is fine), failing closed as above."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite, non-negative figure, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite, non-negative figure, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be a finite, non-negative figure, got {value!r}")
+    return value
 
 
 def read_text(path):
@@ -58,6 +92,11 @@ def parse_meminfo(text: str) -> dict:
         raise ValueError("MemTotal missing from meminfo")
     names = (("total_mb", "MemTotal"), ("available_mb", "MemAvailable"),
              ("swap_total_mb", "SwapTotal"), ("swap_free_mb", "SwapFree"))
+    for _out, key in names:
+        if key in values:
+            # Unparseable text already defaulted above; a figure that parsed
+            # but is nan/inf/negative/overflowing must not reach the plan.
+            _memory_figure(f"{key} in meminfo", values[key])
     return {out: round(values.get(key, 0.0) / 1024.0, 1) for out, key in names}
 
 
@@ -95,9 +134,11 @@ def parse_cpuinfo(text: str) -> dict:
             model = rest
         elif key.lower() == "cpu cores":
             try:
-                physical = max(physical or 0, int(rest))
+                cores = int(rest)
             except ValueError:
-                pass
+                continue
+            if 0 < cores <= _MAX_PHYSICAL_CORES:
+                physical = max(physical or 0, cores)
     return {"physical": physical, "model": model}
 
 
@@ -116,9 +157,13 @@ def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
     for line in (getattr(res, "stdout", "") or "").splitlines():
         name, _, mem = line.partition(",")
         try:
-            vram = int(float(mem.strip()))
+            parsed = float(mem.strip())
         except ValueError:
-            vram = None
+            parsed = None
+        # inf/nan/negative/absurd VRAM is unknown (None), like unparseable
+        # output -- never an OverflowError out of int(float(...)).
+        vram = int(parsed) if parsed is not None and math.isfinite(parsed) \
+            and 0 <= parsed <= _MAX_VRAM_MB else None
         gpus.append({"vendor": "nvidia", "name": name.strip() or "NVIDIA GPU",
                      "vram_mb": vram, "vram_source": "dedicated"})
     return gpus
@@ -194,6 +239,7 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
             logical = len(os.sched_getaffinity(0))
         except (AttributeError, OSError):
             logical = os.cpu_count() or 1
+    logical = _figure("logical", logical, minimum=1)
 
     proc_version = (read("/proc/version") or "").lower()
     wsl = system == "Linux" and ("microsoft" in proc_version or bool(env.get("WSL_DISTRO_NAME")))
@@ -216,7 +262,12 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
             raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
         mem = parse_meminfo(text)
     cgroup_mb = read_cgroup_limit_mb(read=read)
-    total_mb = int(mem.get("total_mb") or 0)
+
+    def mem_mb(key):
+        value = mem.get(key)
+        return 0 if value is None else int(_memory_figure(key, value))
+
+    total_mb = mem_mb("total_mb")
     effective_mb = min(total_mb, cgroup_mb) if cgroup_mb else total_mb
 
     cpuinfo = parse_cpuinfo(read("/proc/cpuinfo") or "")
@@ -228,26 +279,25 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
         "init": init,
         "container": bool(container),
         "wsl": wsl,
-        "cpu": {"logical": int(logical), "physical": cpuinfo["physical"], "model": cpuinfo["model"]},
-        "memory": {"total_mb": total_mb, "available_mb": int(mem.get("available_mb") or 0),
-                   "swap_total_mb": int(mem.get("swap_total_mb") or 0),
+        "cpu": {"logical": logical, "physical": cpuinfo["physical"], "model": cpuinfo["model"]},
+        "memory": {"total_mb": total_mb, "available_mb": mem_mb("available_mb"),
+                   "swap_total_mb": mem_mb("swap_total_mb"),
                    "cgroup_limit_mb": cgroup_mb, "effective_total_mb": int(effective_mb)},
         "gpu": gpu,
         "keys": detect_keys(env=env, env_file=env_file),
     }
 
 
-def _round128(value: float) -> int:
-    return int(round(value / 128.0) * 128)
-
-
 def local_model_plan(gpu: dict, ram_mb: int) -> dict:
     """What local model (if any) this machine could host, from VRAM or Apple RAM."""
+    ram_mb = _figure("ram_mb", ram_mb)
     vram = gpu.get("vram_mb")
     source = gpu.get("vram_source")
     if vram is None and source == "unified":
-        vram = int(ram_mb * 0.65)
-    vram = int(vram) if vram else None
+        vram = ram_mb * 65 // 100  # 65% of RAM, exact for huge figures too
+    elif vram is not None:
+        vram = _figure("vram_mb", vram)
+    vram = vram or None
     if vram is None:
         tier, params, note = None, None, ("no GPU detected: cloud free tiers only; a CPU-only local "
                                           "model is too slow to size workers against")
@@ -268,12 +318,23 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
 def plan(facts: dict) -> dict:
     """Autoscaler numbers for these facts.  Deterministic and documented in INSTALL.md."""
     mem = facts["memory"]
-    ram = int(mem.get("effective_total_mb") or mem.get("total_mb") or 0)
-    logical = max(1, int(facts["cpu"].get("logical") or 1))
+    figures = {key: _figure(key, mem[key]) for key in ("effective_total_mb", "total_mb")
+               if mem.get(key) is not None}
+    ram = figures.get("effective_total_mb") or figures.get("total_mb") or 0
+    logical_raw = facts["cpu"].get("logical")
+    logical = 1 if logical_raw is None else max(1, _figure("logical", logical_raw))
+    cgroup_mb = mem.get("cgroup_limit_mb")
+    if cgroup_mb is not None:
+        cgroup_mb = _figure("cgroup_limit_mb", cgroup_mb)
 
     # One worker per two logical CPUs, and one worker_mb of RAM each after reserve.
     worker_mb = 256 if 0 < ram < 4096 else 512
-    reserve_mb = min(4096, max(384, _round128(ram * 0.125)))
+    # Reserve is 12.5% of RAM rounded to 128 MiB (half-to-even), computed in
+    # integers so a huge-but-finite RAM figure cannot overflow float.
+    blocks, rem = divmod(ram, 1024)
+    if rem > 512 or (rem == 512 and blocks % 2):
+        blocks += 1
+    reserve_mb = min(4096, max(384, blocks * 128))
     cpu_cap = max(1, logical // 2)
     ram_cap = max(0, (ram - reserve_mb) // worker_mb) if ram else 0
     max_workers = max(1, min(cpu_cap, ram_cap or 1, MAX_WORKERS_LIMIT))
@@ -282,8 +343,8 @@ def plan(facts: dict) -> dict:
     if ram and ram_cap == 0:
         notes.append(f"RAM {ram} MB is below reserve {reserve_mb} + one worker of {worker_mb} MB; "
                      "the autoscaler will hold at its RAM safety cap")
-    if facts.get("container") and mem.get("cgroup_limit_mb"):
-        notes.append(f"container memory limit {mem['cgroup_limit_mb']} MB used instead of host RAM")
+    if facts.get("container") and cgroup_mb:
+        notes.append(f"container memory limit {cgroup_mb} MB used instead of host RAM")
     ready = list(facts["keys"]["ready_providers"])
     if ready:
         notes.append("provider keys ready: " + ", ".join(ready))

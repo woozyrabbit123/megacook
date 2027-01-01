@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -470,7 +471,204 @@ def _local_command(args):
     return 0
 
 
-def main(argv=None):
+def _subparsers_action(parser):
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action
+    return None
+
+
+def command_inventory(parser=None):
+    """Every command in the argparse tree: path, help, arguments.
+
+    Passthrough wrappers (``remote-queue``, ``selfbuild``, ``consult``)
+    delegate to their own parsers via ``argparse.REMAINDER``; they are
+    leaves here, flagged ``passthrough``, since their subcommands are not
+    part of this tree.
+    """
+    rows = []
+
+    def walk(node, path, help_text):
+        sub = _subparsers_action(node)
+        arguments = []
+        passthrough = False
+        for action in node._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                continue
+            if action.nargs == argparse.REMAINDER:
+                passthrough = True
+                continue
+            if action.option_strings:
+                if set(action.option_strings) <= {"-h", "--help"}:
+                    continue
+                name = action.option_strings[-1]
+                required = bool(action.required)
+            else:
+                name = action.dest
+                required = action.nargs not in ("?", "*")
+            arguments.append({
+                "name": name, "required": required,
+                "help": action.help if isinstance(action.help, str) else None})
+        if path:
+            rows.append({"path": list(path), "help": help_text,
+                         "leaf": sub is None or passthrough,
+                         "passthrough": passthrough, "arguments": arguments})
+        if sub is not None and not passthrough:
+            helps = {c.dest: c.help for c in sub._choices_actions}
+            for name, child in sub.choices.items():
+                walk(child, path + (name,), helps.get(name))
+
+    walk(parser if parser is not None else build_parser(), (), None)
+    return rows
+
+
+# A reference doc is prose; anything bigger is not one.  Bound the read so a
+# stray --path at a huge file cannot balloon memory.
+_MAX_CLI_REFERENCE_BYTES = 2_000_000
+
+
+def check_cli_reference(path):
+    """Compare docs/cli-reference.md against the live command tree.
+
+    A leaf command counts as documented when a heading, backtick span or
+    fenced code line names it (``megacook batch run ...``); extra tokens
+    after a leaf are its arguments.  A plain word where a subcommand is
+    expected -- or as the first word after ``megacook`` -- that matches no
+    command is reported as unknown (documented but removed/renamed).
+    Raises OSError/ValueError for an unreadable reference file.
+    """
+    import re
+
+    reference = Path(path)
+    # Bounded fd read, not stat-then-read: a FIFO/device/racing file must
+    # neither hang the check nor balloon memory past the cap.  Symlinks are
+    # followed (the operator named the path), non-regular files are not.
+    fd = os.open(reference, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{reference} is not a regular file; "
+                             "not a CLI reference")
+        if info.st_size > _MAX_CLI_REFERENCE_BYTES:
+            raise ValueError(f"{reference} is larger than "
+                             f"{_MAX_CLI_REFERENCE_BYTES} bytes; "
+                             "not a CLI reference")
+        chunks, remaining = [], _MAX_CLI_REFERENCE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_CLI_REFERENCE_BYTES:
+        raise ValueError(f"{reference} is larger than "
+                         f"{_MAX_CLI_REFERENCE_BYTES} bytes; not a CLI reference")
+    text = raw.decode("utf-8")
+
+    inventory = command_inventory()
+    leaves = {" ".join(row["path"]) for row in inventory if row["leaf"]}
+    tree = {}
+    for row in inventory:
+        node = tree
+        for part in row["path"]:
+            node = node.setdefault(part, {})
+
+    snippets = []  # (text, is_heading)
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        elif in_fence:
+            snippets.append((line, False))
+        elif line.startswith("#"):
+            snippets.append((line.lstrip("# "), True))
+        else:
+            snippets.extend((span, False)
+                            for span in re.findall(r"`([^`]+)`", line))
+
+    documented, unknown = set(), set()
+    for snippet, is_heading in snippets:
+        for match in re.finditer(r"(?<![\w/-])megacook(?=\s|$)", snippet):
+            tokens = snippet[match.end():].split()
+            # The global --config may precede the command; its value is a
+            # path, never a command name.
+            while tokens and (tokens[0] == "--config"
+                              or tokens[0].startswith("--config=")):
+                tokens = tokens[2:] if tokens[0] == "--config" else tokens[1:]
+            node, found, rest = tree, [], []
+            for index, token in enumerate(tokens):
+                word = token.strip(".,;:()[]")
+                if word in node:
+                    found.append(word)
+                    node = node[word]
+                    continue
+                # Stopped before a leaf: a plain word here was meant as a
+                # (sub)command.  Flags/placeholders/paths are arguments.
+                if (not found or node) and re.fullmatch(r"[a-z][a-z0-9-]*", word):
+                    unknown.add(" ".join(found + [word]))
+                rest = tokens[index:]
+                break
+            if " ".join(found) in leaves:
+                documented.add(" ".join(found))
+                if is_heading and len(found) > 1:
+                    # "## megacook opencode submit, status and requeue"
+                    # documents the named siblings too.
+                    parent = tree
+                    for part in found[:-1]:
+                        parent = parent[part]
+                    for token in rest:
+                        word = token.strip(".,;:()[]")
+                        sibling = " ".join(found[:-1] + [word])
+                        if word in parent and sibling in leaves:
+                            documented.add(sibling)
+
+    missing = sorted(leaves - documented)
+    unknown = sorted(unknown)
+    return {"ok": not missing and not unknown, "path": str(reference),
+            "missing": missing, "unknown": unknown,
+            "documented": sorted(documented)}
+
+
+def _cli_reference_command(args):
+    """`megacook cli-reference list|check`: offline, needs no config."""
+    if args.cli_reference_command == "list":
+        inventory = command_inventory()
+        if args.json:
+            print(json.dumps({"commands": inventory}, indent=2))
+        else:
+            for row in inventory:
+                print(f"megacook {' '.join(row['path'])}"
+                      + (f" - {row['help']}" if row["help"] else ""))
+        return 0
+    path = args.path or str(Path(__file__).resolve().parent.parent
+                             / "docs" / "cli-reference.md")
+    try:
+        report = check_cli_reference(path)
+    except (OSError, ValueError) as e:
+        print(f"megacook: cannot read CLI reference {path}: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif report["ok"]:
+        print(f"cli-reference: no drift; {len(report['documented'])} commands "
+              f"documented in {report['path']}")
+    else:
+        for name in report["missing"]:
+            print(f"cli-reference: undocumented command: megacook {name}")
+        for name in report["unknown"]:
+            print(f"cli-reference: documented but not a command: megacook {name}")
+    return 0 if report["ok"] else 1
+
+
+def build_parser():
+    """The full `megacook` argparse tree, built without running anything.
+
+    Split out of ``main`` so the command inventory / docs drift check above
+    walk the exact parser users get, never a hand-kept list that can drift.
+    """
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
@@ -681,6 +879,25 @@ def main(argv=None):
         bcmd = bsub.add_parser(name, help=help_text)
         bcmd.add_argument("--out", help="output file identifying the batch")
         bcmd.add_argument("--state-dir", help="checkpoint directory")
+    ref = sub.add_parser("cli-reference",
+                         help="list CLI commands or check docs/cli-reference.md for drift")
+    rsub = ref.add_subparsers(dest="cli_reference_command", required=True)
+    rlist = rsub.add_parser("list", help="list every CLI command and its arguments")
+    rlist.add_argument("--json", action="store_true",
+                       help="print the inventory as JSON")
+    rcheck = rsub.add_parser(
+        "check",
+        help="fail if the CLI reference misses a command or names a removed one")
+    rcheck.add_argument("--path",
+                        help="reference file to check (default: docs/cli-reference.md "
+                             "in the source tree)")
+    rcheck.add_argument("--json", action="store_true",
+                        help="print the drift report as JSON")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -779,6 +996,8 @@ def main(argv=None):
             return 0
         if args.command == "local":
             return _local_command(args)
+        if args.command == "cli-reference":
+            return _cli_reference_command(args)
         if args.command == "node":
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)

@@ -53,6 +53,14 @@ def test_offline_models_cloudflare_needs_account_and_clean_key():
         assert row["account_id_env"] == "CF_ACCT"
     row = offline_models(cfg, {"CF_KEY": "x", "CF_ACCT": "acct1"})["models"][0]
     assert row["usable"] is True
+    # credentials() checks the account before the anonymous sentinel, so an
+    # anonymous cloudflare lane without an account is still not usable.
+    cfg["providers"]["cloudflare"]["anonymous"] = True
+    row = offline_models(cfg, {})["models"][0]
+    assert row["usable"] is False
+    assert "credential-env-missing" in row["reasons"]
+    row = offline_models(cfg, {"CF_ACCT": "acct1"})["models"][0]
+    assert row["usable"] is True
 
 def test_offline_models_never_echoes_non_env_name_credential():
     cfg = {"providers": {"groq": {

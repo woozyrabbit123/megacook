@@ -1660,11 +1660,14 @@ class Router:
         )
         slot = None
         ckey = None
-        gate = "|".join([
+        # JSON-encode the gate fields: joining with "|" let crafted
+        # separators in free-form role/task/session values collide across
+        # isolation boundaries (role="a|b",task="c" == role="a",task="b|c").
+        gate = json.dumps([
             trust,
             str(self.last_flags.get("task") or ""),
             content_source_label(body, headers),
-            ",".join(sorted(personal_source_markers(body, headers))),
+            sorted(personal_source_markers(body, headers)),
             "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
             str(role or ""),
             str(task_id or ""),
@@ -1673,7 +1676,7 @@ class Router:
             # be replayed to a strict request (and vice versa).
             "strict" if strict_active else "nonstrict",
             f"compaction:{compaction or 'none'}",
-        ])
+        ], separators=(",", ":"))
 
         def replay(selected, obj):
             # Replayed/coalesced tool calls pass current send-tool checks.
@@ -2999,7 +3002,10 @@ def offline_models(cfg, env=None) -> dict:
         key = str(env.get(env_name) or "").strip() if env_name else ""
         credential_present = anonymous or bool(
             key and "\r" not in key and "\n" not in key)
-        if credential_present and not anonymous and str(name) == "cloudflare":
+        # credentials() checks the cloudflare account before the anonymous
+        # sentinel, so even an anonymous cloudflare lane needs a valid
+        # account id to be listed by Router.models().
+        if credential_present and str(name) == "cloudflare":
             account = str(env.get(account_env) or "").strip() if account_env else ""
             credential_present = bool(re.fullmatch(r"[A-Za-z0-9_-]+", account))
         models = p.get("models") if isinstance(p.get("models"), list) else []

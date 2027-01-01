@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .local_models import normalise_section as _normalise_local_models
 from .privacy import DEFAULT_PRIVATE_PATTERNS
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
@@ -339,6 +340,20 @@ def validate(cfg: dict) -> dict:
         _num(r, "latency_penalty", 0)
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
+        # Quality-aware routing is opt-in; existing configs keep the old order.
+        r.setdefault("quality_aware", False)
+        r.setdefault("quality_min_samples", 3)
+        r.setdefault("quality_half_life_seconds", 604800.0)
+        r.setdefault("quality_weight", 0.5)
+        r.setdefault("quality_live_outcomes", False)
+        for key in ("quality_aware", "quality_live_outcomes"):
+            if not isinstance(r[key], bool):
+                raise ConfigError(f"ranking.{key} must be boolean")
+        _num(r, "quality_min_samples", 0, True)
+        _num(r, "quality_half_life_seconds", 0, True)
+        _num(r, "quality_weight", 0)
+        if r["quality_weight"] > 1:
+            raise ConfigError("ranking.quality_weight must be <= 1")
 
         ad = cfg.get("adaptive")
         if ad is None:
@@ -430,6 +445,34 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("structured.strict must be boolean")
         cfg["structured"] = st
 
+        # Priority admission (issue #246). Reserve fractions default to 0:
+        # with no [priority] section, admission is exactly as before.
+        # low_quota_fraction defaults to 0.10, so provider rate-limit
+        # header feedback (demote-only ordering) is ON by default; set it
+        # to 0 to disable. _num rejects bool/non-finite (TOML inf/nan).
+        pr = cfg.get("priority")
+        if pr is None:
+            pr = {}
+        if not isinstance(pr, dict):
+            raise ConfigError("priority must be a table")
+        pr.setdefault("interactive_reserve_fraction", 0.0)
+        pr.setdefault("normal_reserve_fraction", 0.0)
+        pr.setdefault("queue_ageing_seconds", 30.0)
+        pr.setdefault("low_quota_fraction", 0.10)
+        for key in ("interactive_reserve_fraction", "normal_reserve_fraction"):
+            _num(pr, key, 0)
+            if pr[key] >= 1:
+                raise ConfigError(f"priority.{key} must be < 1")
+        if pr["interactive_reserve_fraction"] + pr["normal_reserve_fraction"] >= 1:
+            raise ConfigError("priority reserve fractions must sum to < 1")
+        _num(pr, "low_quota_fraction", 0)
+        if pr["low_quota_fraction"] > 1:
+            raise ConfigError("priority.low_quota_fraction must be <= 1 (0 disables)")
+        _num(pr, "queue_ageing_seconds", 0, True)
+        if pr["queue_ageing_seconds"] > 300:
+            raise ConfigError("priority.queue_ageing_seconds must be <= 300")
+        cfg["priority"] = pr
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -447,7 +490,62 @@ def validate(cfg: dict) -> dict:
             if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+            if "priority" in rc and rc["priority"] not in (
+                    "interactive", "normal", "background"):
+                raise ConfigError(
+                    f"roles.{name}.priority must be interactive/normal/background")
         cfg["roles"] = roles
+
+        # [local_models]: literal-loopback llama.cpp/Ollama lane. Each enabled
+        # endpoint is synthesised as an anonymous provider (local, local-2, ...)
+        # plus a matching [extra_providers] entry, so every existing gate --
+        # free allowlist, privacy/private_providers, kill switch, sendguard,
+        # streaming -- applies to it unchanged. Synthesis is idempotent:
+        # providers marked local_models from a previous validate() are dropped
+        # and rebuilt, never treated as operator-defined conflicts.
+        try:
+            local = _normalise_local_models(cfg.get("local_models"))
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        cfg["local_models"] = local
+        if isinstance(cfg.get("providers"), dict):
+            for name in list(cfg["providers"]):
+                spec = cfg["providers"][name]
+                if isinstance(spec, dict) and spec.get("local_models") is True:
+                    del cfg["providers"][name]
+        if local["enabled"]:
+            if not isinstance(cfg.get("providers"), dict):
+                raise ConfigError("providers must be a table")
+            extra_raw = cfg.setdefault("extra_providers", {})
+            if not isinstance(extra_raw, dict):
+                raise ConfigError("extra_providers must be a table of provider name = base_url")
+            for ep in local["endpoints"]:
+                name = ep["provider"]
+                if name in cfg["providers"] or name in OFFICIAL or name in PAID_PROVIDERS:
+                    raise ConfigError(
+                        f"local_models: provider name {name} is already defined; "
+                        "remove the manual [providers.local] stanza")
+                if name in extra_raw and str(extra_raw[name]).rstrip("/") != ep["url"]:
+                    raise ConfigError(
+                        f"local_models: [extra_providers] {name} conflicts with "
+                        f"the local endpoint {ep['url']}")
+                extra_raw[name] = ep["url"]
+                cfg["providers"][name] = {
+                    "enabled": True,
+                    "anonymous": True,
+                    "local_models": True,
+                    "base_url": ep["url"],
+                    "max_concurrency": local["max_concurrency"],
+                    "queue_timeout_seconds": local["queue_timeout_seconds"],
+                    "recheck_seconds": local["recheck_seconds"],
+                    "timeout_seconds": local["timeout_seconds"],
+                    # A local server has no quota; the buckets exist only so
+                    # the shared consume/cooldown machinery works. They are
+                    # excluded from autoscaler capacity (remaining_capacity).
+                    "models": [{"id": mid, "free": True, "rpm": 100000,
+                                "daily": 10000000, "max_output_tokens": 8192}
+                               for mid in ep["models"]],
+                }
 
         allowed = {**OFFICIAL, **_extra_providers(cfg)}
         providers = cfg["providers"]
@@ -819,8 +917,69 @@ def validate(cfg: dict) -> dict:
     return cfg
 
 
-def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
+def _discovered_config_exists(candidate: Path) -> bool:
+    """Fail closed while probing a discovered config path.
+
+    A missing path is a normal miss; anything unreadable, dangling, looping or
+    non-regular raises ConfigError instead of silently dropping a user config
+    (and with it a custom kill_switch_path). Intermediate components are
+    checked root-down so a dangling parent symlink cannot masquerade as ENOENT.
+    """
+    chain = [p for p in candidate.parents if str(p) != candidate.anchor]
+    chain.reverse()
+    chain.append(candidate)
+    for part in chain:
+        try:
+            st = part.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:
+            raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                st = part.stat()
+            except OSError as e:
+                raise ConfigError(f"cannot resolve config symlink {part}: {e}") from e
+        if part == candidate:
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"config candidate {candidate} is not a regular file")
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
+
+
+def config_path(path=None, env=None) -> Path:
+    if path is not None:
+        return Path(path).expanduser()
+    if env is None:
+        environ = os.environ
+        raw_home = environ.get("HOME")
+        try:
+            home = Path(raw_home) if raw_home else Path.home()
+        except RuntimeError:
+            home = None
+    else:
+        environ = env
+        raw_home = environ.get("HOME")
+        home = Path(raw_home) if raw_home else None
+    override = environ.get("MEGACOOK_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    xdg_home = environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg_home:
+        # XDG base-directory spec: the value must be absolute; tilde and
+        # relative values are ignored, never expanded against process HOME.
+        expanded = Path(xdg_home)
+        if expanded.is_absolute():
+            candidates.append(expanded / "megacook" / "config.toml")
+    if home is not None and home.is_absolute():
+        candidates.append(home / ".config" / "megacook" / "config.toml")
+    for candidate in candidates:
+        if _discovered_config_exists(candidate):
+            return candidate
+    return DEFAULT_TEMPLATE
 
 
 def env_file_path(path=None) -> Path:

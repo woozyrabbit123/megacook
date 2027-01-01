@@ -1,8 +1,10 @@
 # CLI reference: config checks and worker fleets
 
-Examples below use the default `/etc/megacook/config.toml` (`--system` layout). In the
-default user layout pass `--config ~/.config/megacook/config.toml` and prefix
-`MEGACOOK_DEV_CONFIG=1`, otherwise the CLI looks in `/etc/megacook/` and fails.
+Configuration discovery checks an explicit `--config` path, then
+`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml`, and
+`~/.config/megacook/config.toml`, before falling back to the packaged config.
+The explicit and environment override paths are selected as given; the XDG and
+home locations are used when their config files exist.
 
 ## megacook check-config
 
@@ -35,6 +37,30 @@ command exits non-zero when a check fails.
 ```bash
 megacook doctor --json
 ```
+
+## megacook local discover
+
+`megacook local discover` probes only the configured `[local_models]`
+endpoints plus the standard loopback ports (Ollama `:11434`, llama.cpp
+`:8080`) with short timeouts, no redirects and no proxy, and prints the
+detected models plus a proposed `[local_models]` config snippet. It never
+rewrites the read-only config and never downloads models. Cloud-backed
+model ids (Ollama `-cloud` models) are reported as refused, never proposed.
+
+```bash
+megacook local discover
+megacook local discover --json
+```
+
+The lane itself is opt-in in config: literal loopback endpoints only
+(hostnames, even `localhost`, are refused), an explicit allowed-model list,
+and `policy = "fallback"` (local after the cloud free lanes) or `"prefer"`
+(local first). Enabled local models appear in `/v1/models` and serve JSON
+and SSE chat completions keylessly. A request can ask for local-only
+routing with model `local` or header `x-megacook-local-only: 1`; if no
+local model is available it fails without contacting a cloud provider.
+Private requests use the lane only when `local` is also listed in
+`security.private_providers`.
 
 ## megacook autoscaler
 
@@ -192,10 +218,38 @@ megacook record-crash --unit megacook-router.service
 ## megacook rank
 
 `megacook rank` shows the measured model rankings. `--json` prints the ranking
-as JSON instead of a table.
+as JSON instead of a table. `--task <class>` (e.g. `code`, `extraction`,
+`reasoning`, `tool_calling`, `summarising`) explains the quality-aware order
+for that task class, showing quality, sample counts, base score, provider
+health and p50 latency per model.
 
 ```bash
 megacook rank --json
+megacook rank --task code
+```
+
+## megacook eval run
+
+`megacook eval run` measures which free models are good at each task class.
+It runs a fixed, public, deterministic eval set (coding, structured
+extraction, reasoning, tool calling and summarisation checks graded by
+deterministic oracles) through the loopback router, pinning every call to
+the named model; a response served by a different model is skipped rather
+than credited. `--max-calls` is required and caps the run; completed
+(model, case) pairs are skipped on re-run, so a run stopped by quota
+exhaustion resumes where it left off (`--force` re-runs everything).
+`--set <file.jsonl>` extends the built-in set with user cases
+(`{"id", "prompt", "category", "oracle"}` per line, optional `tools`);
+`--set-only` runs only that file. Scores are stored per model and category
+with sample counts and timestamps in the state directory; no prompt or
+response text is stored. Enable `[ranking] quality_aware` to let `auto`
+use the scores, and `[ranking] quality_live_outcomes` to let
+`POST /v1/megacook/task` outcomes (with `model` and `task_class` fields)
+update them too.
+
+```bash
+megacook eval run --models groq/openai/gpt-oss-20b --max-calls 20
+megacook eval run --models a/model,b/model --set my-cases.jsonl --max-calls 50 --json
 ```
 
 ## megacook opencode run
@@ -223,7 +277,7 @@ megacook backup
 
 `megacook router` runs the local OpenAI-compatible router. It takes no
 subcommand-specific flags; the global `--config` option selects the
-configuration file (default: `/etc/megacook/config.toml`).
+configuration file (default: XDG discovery, then the packaged config).
 
 ```bash
 megacook --config ~/.config/megacook/config.toml router
@@ -231,8 +285,11 @@ megacook --config ~/.config/megacook/config.toml router
 
 ## megacook usage
 
-`megacook usage` shows token usage per model. `--json` prints the usage report
-as JSON instead of a table.
+`megacook usage` shows token usage per model, plus usage by priority
+(interactive/normal/background) and remaining priority reserve when configured.
+`--json` prints the usage report as JSON instead of a table, including the
+`priority` block (fractions, reserve remaining per bucket, usage by priority,
+provider rate-limit header view).
 
 ```bash
 megacook usage --json

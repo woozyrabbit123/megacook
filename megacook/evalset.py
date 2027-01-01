@@ -49,6 +49,7 @@ import math
 import os
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -71,11 +72,18 @@ RESULT_KEYS = {"id", "output", "files"}
 # flood the grader, so the grade fails instead of buffering it.
 MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 
+# Hard cap on a set/results JSONL file read into memory.  The shipped
+# nightly set is ~11 KiB; 64 MiB is generous headroom, not a target.
+MAX_JSONL_BYTES = 64 * 1024 * 1024
+
+# How much of the capped oracle output a cap-failure reason may show.
+_ORACLE_TAIL_CHARS = 200
+
 # Environment variables a command oracle may inherit.  Candidate files are
 # the untrusted side of this boundary (a verify script can import candidate
 # modules), so provider keys and every other grader secret stay out; HOME
 # and TMPDIR are pointed at the oracle temp dir in _oracle_env().
-_ORACLE_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
+_ORACLE_ENV_ALLOWLIST = ("LANG", "LC_ALL", "LC_CTYPE")  # PATH sanitised separately
 
 
 class EvalSetError(ValueError):
@@ -257,8 +265,15 @@ def _read_jsonl(path: str | Path) -> list[Any]:
     if not p.is_file():
         raise EvalSetError(f"file not found: {p}")
     try:
-        text = p.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        with p.open("rb") as fh:
+            raw = fh.read(MAX_JSONL_BYTES + 1)
+    except OSError as exc:
+        raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
+    if len(raw) > MAX_JSONL_BYTES:
+        raise EvalSetError(f"{p}: file exceeds {MAX_JSONL_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
     rows = []
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -318,8 +333,13 @@ def _row_files(row: dict) -> dict[str, str]:
 
 
 def _write_files(root: Path, files: dict[str, str]) -> None:
+    root_resolved = root.resolve()
     for rel, content in files.items():
         target = root / rel
+        # Defence in depth behind _rel_path: never write outside the
+        # oracle temp root, whatever spelling reached here.
+        if root_resolved not in target.resolve().parents:
+            raise EvalSetError(f"path escapes oracle directory: {rel!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
@@ -347,7 +367,14 @@ def _strict_json_equal(actual: Any, expected: Any) -> bool:
 
 def _oracle_env(root: Path) -> dict[str, str]:
     env = {k: os.environ[k] for k in _ORACLE_ENV_ALLOWLIST if k in os.environ}
-    env.setdefault("PATH", "/usr/bin:/bin")
+    # Sanitised PATH: absolute entries only, so an empty/relative entry
+    # (which means "current directory") cannot shadow python3/node with
+    # a candidate-planted binary in the oracle temp dir.
+    entries: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry.startswith("/") and entry not in entries:
+            entries.append(entry)
+    env["PATH"] = os.pathsep.join(entries) if entries else "/usr/local/bin:/usr/bin:/bin"
     env["HOME"] = str(root)
     env["TMPDIR"] = str(root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -370,26 +397,57 @@ def _run_command_oracle(argv, root: Path, timeout_s):
         resource.setrlimit(resource.RLIMIT_FSIZE, (cap + 1, cap + 1))
 
     with tempfile.TemporaryFile(dir=root) as sink:
-        proc = subprocess.run(
+        # Own process group: a timeout (or output-cap) kill must take
+        # grandchildren spawned by candidate code with it, not just the
+        # direct child.  RLIMIT_FSIZE still bounds even a setsid-escaped
+        # grandchild's writes, since limits are inherited across setsid.
+        proc = subprocess.Popen(
             argv,
             cwd=root,
             stdin=subprocess.DEVNULL,
             stdout=sink,
             stderr=subprocess.STDOUT,
-            timeout=timeout_s,
             env=_oracle_env(root),
             preexec_fn=_limit_output,
+            start_new_session=True,
         )
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_oracle_group(proc)
+            raise
+        sink.seek(0, os.SEEK_END)
         size = sink.tell()
+        if size > cap:
+            _kill_oracle_group(proc)
         sink.seek(0)
         output = sink.read(cap).decode("utf-8", errors="replace")
-    return proc.returncode, output, size > cap
+    return returncode, output, size > cap
+
+
+def _kill_oracle_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
     if row is None:
         return False, "missing result"
-    _validate_result_row(row, "result")
+    try:
+        # grade_row is a public entry point: a malformed candidate row
+        # (bad path, non-string output/files) fails the row, it must not
+        # crash grading.  grade_results still raises for whole-file
+        # shape errors before grading.
+        _validate_result_row(row, "result")
+    except EvalSetError as exc:
+        return False, str(exc)
     oracle = task["oracle"]
     kind = oracle["type"]
     output = row.get("output", "")
@@ -447,15 +505,30 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
         argv = list(oracle["argv"])
         expect_exit = oracle.get("expect_exit", 0)
         timeout_s = oracle.get("timeout_s", 10)
-        merged = dict(files)
-        merged.update(oracle.get("files", {}))
+        # Re-validate the merged overlay here, not only in the loaders:
+        # an unvalidated task's oracle path like '../x' would otherwise
+        # be written outside the oracle temp root.  Same-path oracle
+        # overlay still wins.
+        oracle_files = oracle.get("files", {})
         try:
+            if not isinstance(oracle_files, dict):
+                raise EvalSetError("oracle files must be an object")
+            for path, content in oracle_files.items():
+                _rel_path(path, "oracle")
+                if not isinstance(content, str):
+                    raise EvalSetError(
+                        f"oracle: file {path!r} content must be a string")
+            merged = dict(files)
+            merged.update(oracle_files)
             _check_path_conflicts(merged, f"task {task['id']}: files")
         except EvalSetError as exc:
             return False, str(exc)
         with tempfile.TemporaryDirectory(prefix="evalset-oracle-") as tmp:
             root = Path(tmp)
-            _write_files(root, merged)
+            try:
+                _write_files(root, merged)
+            except (EvalSetError, OSError) as exc:
+                return False, f"could not write oracle files: {exc}"
             try:
                 returncode, output, exceeded = _run_command_oracle(
                     argv, root, timeout_s)
@@ -464,8 +537,10 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
             except subprocess.TimeoutExpired:
                 return False, f"command timed out after {timeout_s}s"
             if exceeded:
+                tail = output.strip()[-_ORACLE_TAIL_CHARS:]
                 return False, (
-                    f"command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes")
+                    f"command output exceeded {MAX_COMMAND_OUTPUT_BYTES} "
+                    f"bytes: ...{tail}")
             if returncode == expect_exit:
                 return True, "ok"
             detail = output.strip().splitlines()

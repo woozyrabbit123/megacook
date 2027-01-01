@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -191,6 +192,8 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
             if flags.get("compaction"):
                 self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+            if flags.get("priority"):
+                self.send_header("X-Megacook-Priority", str(flags["priority"]))
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, str(value))
             self.end_headers()
@@ -230,10 +233,28 @@ def make_server(router, port=None):
             payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
             extra = None
             retry_after = getattr(e, "retry_after", None)
-            if e.code == "free_lanes_exhausted_queued" and retry_after:
+            if retry_after:
+                # Any error carrying retry_after (queue exhaustion and
+                # priority_reserve alike) emits the header + body field.
                 payload["retry_after"] = retry_after
                 extra = {"Retry-After": retry_after}
             self.send_json(e.status, payload, extra_headers=extra)
+
+        def client_gone(self):
+            """Best-effort disconnect probe for a queued request (issue #246).
+
+            Only consulted while queued, before any response bytes. Any
+            probe error means "not gone": a buggy probe must never drop a
+            live client.
+            """
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(
+                    1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except (OSError, ValueError):
+                return False
 
         def do_GET(self):
             try:
@@ -292,8 +313,34 @@ def make_server(router, port=None):
                 raise RequestError(400, "success must be boolean")
             if role is not None and (not isinstance(role, str) or not ROLE_RE.fullmatch(role)):
                 raise RequestError(400, "role must match [A-Za-z0-9._-]{1,32}")
+            # Optional quality feedback: only a configured free model id and a
+            # task class are accepted, and only when the owner opted in via
+            # [ranking] quality_live_outcomes. Prompt/response text is never
+            # read or stored here.
+            model = body.get("model")
+            task_class = body.get("task_class") or body.get("category") or role
+            invalid_tool_call = body.get("invalid_tool_call", False)
+            if model is not None and not isinstance(model, str):
+                raise RequestError(400, "model must be a string")
+            if not isinstance(invalid_tool_call, bool):
+                raise RequestError(400, "invalid_tool_call must be boolean")
             router.store.record_task(task_id, success, role)
-            self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
+            quality_recorded = False
+            ranking = router.cfg.get("ranking") or {}
+            if model and ranking.get("quality_live_outcomes"):
+                from .quality import QualityStore, normalize_category
+                category = normalize_category(task_class)
+                known = {f"{p}/{m}" for p, m in router.models()}
+                if category and model in known:
+                    QualityStore.for_config(
+                        router.cfg, clock=router.store.clock).record(
+                        model, category, 1.0 if success else 0.0,
+                        source="live", catastrophic=invalid_tool_call)
+                    quality_recorded = True
+            payload = {"ok": True, "task_id": task_id, "success": success}
+            if model is not None:
+                payload["quality_recorded"] = quality_recorded
+            self.send_json(200, payload)
 
         def _node_join_token(self):
             if router.cfg_error:
@@ -505,7 +552,8 @@ def make_server(router, port=None):
                     headers=self.headers,
                     task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
                     role=self.task_header("X-Megacook-Task", ROLE_RE),
-                    session=self.task_header("X-Megacook-Session", TASK_ID_RE))
+                    session=self.task_header("X-Megacook-Session", TASK_ID_RE),
+                    client_gone=self.client_gone)
                 if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
@@ -521,6 +569,8 @@ def make_server(router, port=None):
                     self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
                 if flags.get("compaction"):
                     self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+                if flags.get("priority"):
+                    self.send_header("X-Megacook-Priority", str(flags["priority"]))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

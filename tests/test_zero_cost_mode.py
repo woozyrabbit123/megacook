@@ -133,4 +133,4 @@ def test_doctor_never_calls_a_gpu_only_keyless_machine_ready(tmp_path):
     assert z["verdict"] == "£0 mode: WARN"
     assert z["ready"] is False
     assert z["free_providers_routable"] == []
-    assert "no local model lane is wired into the router" in z["reason"]
+    assert "enable [local_models] to wire it into the router" in z["reason"]

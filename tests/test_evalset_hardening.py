@@ -130,3 +130,92 @@ def test_command_output_exactly_at_cap_passes(monkeypatch):
     verify = "import sys\nsys.stdout.write('x' * 4096)\n"
     ok, reason = grade_row(command_task(verify), {"id": "t-cmd", "files": {}})
     assert ok is True, reason
+
+
+# --- #277 remainder: #294 extra hardenings not in merged #289 ---
+
+def test_timeout_kills_process_group_grandchild(tmp_path):
+    import time
+    marker = tmp_path / "grandchild-survived.txt"
+    grandchild = f"import time; time.sleep(2); open({str(marker)!r}, 'w').write('x')"
+    verify = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        "time.sleep(30)\n"
+    )
+    start = time.monotonic()
+    ok, reason = grade_row(command_task(verify, timeout_s=1),
+                           {"id": "t-cmd", "files": {}})
+    elapsed = time.monotonic() - start
+    assert ok is False and "timed out" in reason
+    assert elapsed < 10
+    time.sleep(3)
+    assert not marker.exists(), "grandchild survived the timeout kill"
+
+
+def test_oracle_path_entries_sanitised(monkeypatch):
+    monkeypatch.setenv("PATH", ".:relative/bin:/usr/bin:/bin:")
+    verify = (
+        "import os, sys\n"
+        "parts = os.environ['PATH'].split(':')\n"
+        "print(parts)\n"
+        "sys.exit(0 if parts and all(p.startswith('/') for p in parts) else 1)\n"
+    )
+    ok, reason = grade_row(command_task(verify), {"id": "t-cmd", "files": {}})
+    assert ok is True, reason
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "t-cmd", "files": {"../escaped.txt": "pwned"}},
+    {"id": "t-cmd", "files": {".": "x"}},
+    {"id": "t-cmd", "files": {"a": 5}},
+    {"id": "t-cmd", "files": []},
+    {"id": "t-cmd", "output": 5, "files": {}},
+])
+def test_grade_row_bad_candidate_row_fails_row_not_raises(row):
+    ok, reason = grade_row(command_task("import sys; sys.exit(0)\n"), row)
+    assert ok is False and reason
+
+
+def test_grade_row_oracle_dotdot_path_fails_row_no_escape(tmp_path):
+    import tempfile
+    from pathlib import Path
+    escaped = Path(tempfile.gettempdir()) / "evalset-escaped-277.txt"
+    escaped.unlink(missing_ok=True)
+    task = command_task("import sys; sys.exit(0)\n")
+    task["oracle"]["files"]["../evalset-escaped-277.txt"] = "pwned"
+    try:
+        ok, reason = grade_row(task, {"id": "t-cmd", "files": {}})
+        assert ok is False and reason
+        assert not escaped.exists()
+    finally:
+        escaped.unlink(missing_ok=True)
+
+
+def test_write_files_defence_check_under_root(tmp_path):
+    with pytest.raises(EvalSetError):
+        evalset._write_files(tmp_path, {"../outside.txt": "x"})
+    assert not (tmp_path.parent / "outside.txt").exists()
+    evalset._write_files(tmp_path, {"sub/ok.txt": "x"})
+    assert (tmp_path / "sub" / "ok.txt").read_text() == "x"
+
+
+def test_jsonl_input_size_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(evalset, "MAX_JSONL_BYTES", 64)
+    big = tmp_path / "big.jsonl"
+    big.write_text('{"id": "' + "x" * 200 + '"}\n')
+    with pytest.raises(EvalSetError, match="exceeds"):
+        load_set(big)
+    with pytest.raises(EvalSetError, match="exceeds"):
+        load_results(big)
+
+
+def test_output_cap_failure_shows_bounded_tail(monkeypatch):
+    monkeypatch.setattr(evalset, "MAX_COMMAND_OUTPUT_BYTES", 4096)
+    verify = ("import sys\nsys.stdout.write('STARTMARKER\\n' + 'z' * 200000)\n"
+              "sys.stdout.flush()\n")
+    ok, reason = grade_row(command_task(verify), {"id": "t-cmd", "files": {}})
+    assert ok is False
+    assert "exceeded" in reason and "4096" in reason
+    assert "zzz" in reason, reason
+    assert len(reason) < 700, len(reason)

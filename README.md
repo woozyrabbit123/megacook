@@ -165,6 +165,17 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Quality-aware routing (opt-in).** `megacook eval run --models <provider/model> --max-calls <n>`
+  runs a fixed, public, deterministic eval set (coding, structured extraction, reasoning,
+  tool calling, summarisation; extend it with `--set <file.jsonl>`) through the loopback
+  router, pinned to each model, and grades answers with deterministic oracles — no model
+  judges another. Runs are capped by the required `--max-calls`, resumable after quota
+  exhaustion, and a response served by a different model than pinned is skipped, never
+  credited. With `[ranking] quality_aware = true`, `auto` combines the per-task-class
+  quality scores with health and latency; scores decay, models with too few samples keep
+  their existing order, and repeated invalid tool calls demote a model for tool calling
+  only. Quality only reorders models that already passed every policy gate, and
+  explicit-model requests are unchanged. `megacook rank --task <class>` explains the order.
 - **Response cache.** Identical requests from the same identified agent reuse a completed
   answer, streaming and non-streaming alike (converted between SSE and JSON, tool calls and
   usage included); concurrent identical requests coalesce behind one upstream call. Only
@@ -273,7 +284,7 @@ makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever
   are never printed), every inference route goes through the gateway's pinned verified
   endpoints, and the paid-spend field is populated (0 in £0 mode).
 - `£0 mode: WARN` - the proof passes but no free key is configured yet (a detected GPU
-  can size a local model tier, but no local model lane is wired into the router yet);
+  can size a local model tier; enable `[local_models]` to wire it into the router);
   megacook starts, but requests are refused until a free key is configured.
 - `£0 mode: NOT READY` - a proof check failed, with the reason: a paid or
   non-allowlisted provider/model is enabled, a paid API key name is present in the
@@ -298,8 +309,11 @@ OpenAI-compatible model is optional: it is a lane of its own, and the only lane 
 private work may use.
 
 **Adding more.** `megacook doctor` lists what each addition unlocks. A GPU is detected
-automatically and sized to a local model tier (no local model lane is wired into the
-router yet); more free keys add lanes (free first). Paid providers are hard-denied on
+automatically and sized to a local model tier (enable the opt-in `[local_models]`
+lane — literal-loopback llama.cpp/Ollama, `megacook local discover` prints a proposed
+config snippet — to route to it, as fallback or preferred, with local-only requests
+via model `local` or the `x-megacook-local-only` header); more free keys add lanes
+(free first). Paid providers are hard-denied on
 the free allowlist — a paid or trial key cannot be used as a booster. Another machine
 as a worker node is not wired to capacity yet (`megacook doctor` says "not yet wired").
 Removing any of it falls back to the same £0 mode.
@@ -353,7 +367,12 @@ The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
 `MEGACOOK_DEV_CONFIG=1` only for a bare invocation with no explicit `--config`
 or exported `MEGACOOK_CONFIG`, so plain `megacook doctor` works straight after
 install while an explicit config still goes through root-owned config checks.
-The `--system` layout keeps the `/etc/megacook/config.toml` default:
+For other invocations, config discovery follows explicit `--config`,
+`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml` (relative `XDG_CONFIG_HOME`
+is ignored per the XDG spec), `~/.config/megacook/config.toml`, then the packaged default.
+The `--system` layout keeps `/etc/megacook/config.toml` as its explicit config path; if
+that file is absent, `megacook doctor` reports built-in defaults (`source: built-in
+defaults`) rather than silently pretending the `/etc` file was read.
 
     megacook doctor                                      # user layout, no flags needed
     MEGACOOK_DEV_CONFIG=1 megacook --config ~/.config/megacook/config.toml doctor
@@ -585,7 +604,65 @@ only, clamped by `queue_max_wait_seconds` (it needs `queue_max_wait_seconds > 0`
 Privacy and policy refusals are never queued: a private request with no local model is
 still refused immediately. If the task's own attempt budget is already spent there is no
 point waiting: the call is refused at once with the same 503 queue error and
-`Retry-After`.
+`Retry-After`. Queued waiters are admitted by priority (below), and a client that
+disconnects while queued is removed without reserving quota.
+
+### Priority admission: reserve free quota for interactive requests
+
+Callers may send `X-Megacook-Priority: interactive|normal|background` (default
+`normal`; `roles.<role>.priority` sets a per-role default when the header is absent).
+Unknown, empty or conflicting values are a 400, never silently ignored. The response
+echoes the resolved priority as `X-Megacook-Priority`. Priority is a scheduling hint
+among trusted local callers only — it is self-asserted, like the role header, so any
+local caller can claim `interactive` — and it never bypasses quota, privacy, the
+free-model allowlist or approval checks. The kill switch is still checked first, and
+cached replays keep every existing gate.
+
+```toml
+[priority]
+interactive_reserve_fraction = 0.0   # e.g. 0.20 reserves 20% for interactive
+normal_reserve_fraction = 0.0        # additional share background cannot use
+queue_ageing_seconds = 30            # queued waiters gain a priority level this often
+low_quota_fraction = 0.10            # header remaining share = nearly exhausted
+```
+
+The reserve fractions are **opt-in (default 0)**: with no `[priority]` section,
+admission is exactly as before. When set, that fraction of each *daily* bucket
+(provider, model, neurons, monthly; not per-minute) is protected: `background` may
+not use the interactive+normal reserve, `normal` may not use the interactive reserve,
+and `interactive` may use everything. The reserve check and the quota debit happen
+in the same SQLite transaction, so concurrent background calls cannot consume the
+reserve. A background/normal call that would dip into the reserve tries the next
+eligible free lane; an explicitly pinned model does not drift. If only the reserve
+remains everywhere, the call gets 503 with code `priority_reserve`, a `Retry-After`
+header and the same number as `retry_after` in the JSON body (seconds to the earliest
+reset) — or, when queueing is enabled and the reset is within the queue bound, it
+waits in the queue. Rounding: the reserve is `floor(daily × fraction)`, at least 1
+for a positive interactive fraction on a quota of 2+, and capped at `daily - 1` so
+rounding alone never locks background out.
+
+When queueing is enabled, waiters are admitted by priority with ageing (one level
+per `queue_ageing_seconds`, FIFO within a level, so background eventually proceeds).
+A waiter whose lane is not ready does not block later waiters whose lanes are free.
+The gate is in-process only; quota correctness across processes still comes from
+SQLite. No quota is reserved while waiting.
+
+Provider rate-limit headers (Groq `x-ratelimit-*-requests/tokens`, OpenRouter
+`x-ratelimit-*`, Gemini/generic `x-ratelimit-*` and `ratelimit-*`) are parsed with
+strict bounds — malformed, negative or non-finite values are ignored — and persisted
+as one bounded row per model (per provider for OpenRouter, whose limits are shared
+by all its free models). **This feedback is on by default**
+(`low_quota_fraction = 0.10`; set it to 0 to disable): a model whose fresh headers
+say it is nearly exhausted moves later in `auto` ordering, before a 429. It is
+demote-only — headers never admit or refuse a request, an explicitly pinned model
+keeps its order, and local quota/cooldowns remain the authority.
+
+`megacook usage --json`, the usage text tables, `/stats` and `/v1/status` show a
+`priority` block: the configured fractions, remaining reserve per bucket, usage by
+priority (attempts/successes/tokens; pre-upgrade usage reports as `unknown`), and
+the persisted header view. No dashboard. Migration is additive (a `usage.priority`
+column, a bounded `priority_usage` counter table and the header table); existing
+counters are untouched.
 
 **Load spread.** `auto` requests rotate the start of the leading equal-priority group of
 free candidates (round-robin, in-process counter), so one free provider's per-minute

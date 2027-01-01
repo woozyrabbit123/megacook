@@ -68,8 +68,10 @@ class FakeResponse:
     def __exit__(self, *exc):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self.body
+        return self.body[:size]
 
     def close(self):
         return None
@@ -77,6 +79,16 @@ class FakeResponse:
 
 def _chat_body(content, model="m1"):
     return json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+
+def _install_opener(monkeypatch, open_fn):
+    """_post_chat builds its own no-proxy/no-redirect opener (issue #302);
+    stub build_opener so open_fn plays the role urlopen used to."""
+    class _Opener:
+        def open(self, req, timeout=None):
+            return open_fn(req, timeout=timeout)
+    monkeypatch.setattr(urllib.request, "build_opener",
+                        lambda *handlers: _Opener())
 
 
 def test_post_chat_sends_payload_and_returns_served_model(monkeypatch):
@@ -90,7 +102,7 @@ def test_post_chat_sends_payload_and_returns_served_model(monkeypatch):
         captured["timeout"] = timeout
         return FakeResponse(_chat_body("hello"), {"X-Megacook-Model": "served-model"})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    _install_opener(monkeypatch, fake_urlopen)
     target = {"name": "stub", "model": "m1", "url": "http://127.0.0.1:9/v1/chat/completions",
               "headers": {"X-Megacook-Task": "review"}}
     content, used = vr._post_chat(target, [{"role": "user", "content": "hi"}], 12.5, 99)
@@ -106,8 +118,8 @@ def test_post_chat_sends_payload_and_returns_served_model(monkeypatch):
 
 
 def test_post_chat_defaults_model_when_header_absent(monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen",
-                        lambda req, timeout=None: FakeResponse(_chat_body("ok")))
+    _install_opener(monkeypatch,
+                    lambda req, timeout=None: FakeResponse(_chat_body("ok")))
     target = {"name": "stub", "model": "m1", "url": "http://127.0.0.1:9/v1/chat/completions"}
     assert vr._post_chat(target, [], 1.0, 10) == ("ok", "m1")
 
@@ -119,7 +131,7 @@ def test_post_chat_error_paths_never_echo_body(monkeypatch):
         raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {},
                                      FakeResponse(b'{"secret":"do-not-echo"}'))
 
-    monkeypatch.setattr(urllib.request, "urlopen", http_error)
+    _install_opener(monkeypatch, http_error)
     with pytest.raises(ReviewError, match="stub: HTTP 503") as exc:
         vr._post_chat(target, [], 1.0, 10)
     assert "do-not-echo" not in str(exc.value)
@@ -127,21 +139,21 @@ def test_post_chat_error_paths_never_echo_body(monkeypatch):
     def net_error(req, timeout=None):
         raise urllib.error.URLError("down")
 
-    monkeypatch.setattr(urllib.request, "urlopen", net_error)
+    _install_opener(monkeypatch, net_error)
     with pytest.raises(ReviewError, match="stub: URLError"):
         vr._post_chat(target, [], 1.0, 10)
 
     def os_error(req, timeout=None):
         raise OSError("socket closed")
 
-    monkeypatch.setattr(urllib.request, "urlopen", os_error)
+    _install_opener(monkeypatch, os_error)
     with pytest.raises(ReviewError, match="stub: OSError"):
         vr._post_chat(target, [], 1.0, 10)
 
     def bad_value(req, timeout=None):
         raise ValueError("bad request")
 
-    monkeypatch.setattr(urllib.request, "urlopen", bad_value)
+    _install_opener(monkeypatch, bad_value)
     with pytest.raises(ReviewError, match="stub: ValueError"):
         vr._post_chat(target, [], 1.0, 10)
 
@@ -154,8 +166,8 @@ def test_post_chat_error_paths_never_echo_body(monkeypatch):
     (b'{"choices": [{"message": {"content": null}}]}', "empty reply"),
 ])
 def test_post_chat_rejects_unreadable_or_empty_replies(monkeypatch, body, needle):
-    monkeypatch.setattr(urllib.request, "urlopen",
-                        lambda req, timeout=None: FakeResponse(body))
+    _install_opener(monkeypatch,
+                    lambda req, timeout=None: FakeResponse(body))
     target = {"name": "stub", "model": "m1", "url": "http://127.0.0.1:9/v1/chat/completions"}
     with pytest.raises(ReviewError, match=needle):
         vr._post_chat(target, [], 1.0, 10)

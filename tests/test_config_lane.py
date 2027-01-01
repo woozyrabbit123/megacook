@@ -10,6 +10,8 @@ from megacook.config import (
     ConfigError,
     check_config_permissions,
     check_not_writable,
+    config_path,
+    DEFAULT_TEMPLATE,
     dev_config_override,
     env_file_path,
     provider_allowed,
@@ -128,6 +130,117 @@ class TestCheckConfigPermissions:
                     check_config_permissions(p, kill_switch_path=str(switch))
         finally:
             tmp_path.chmod(0o755)
+
+
+class TestConfigPath:
+    def test_explicit_path_precedes_environment_and_xdg(self, tmp_path):
+        explicit = tmp_path / "explicit.toml"
+        path = config_path(
+            explicit,
+            env={"MEGACOOK_CONFIG": str(tmp_path / "env.toml"),
+                 "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                 "HOME": str(tmp_path / "home")},
+        )
+        assert path == explicit
+
+    def test_environment_override_precedes_xdg_and_home(self, tmp_path):
+        override = tmp_path / "override.toml"
+        path = config_path(
+            env={"MEGACOOK_CONFIG": str(override),
+                 "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                 "HOME": str(tmp_path / "home")},
+        )
+        assert path == override
+
+    def test_xdg_config_home_precedes_user_config(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook" / "config.toml"
+        user = tmp_path / "home" / ".config" / "megacook" / "config.toml"
+        xdg.parent.mkdir(parents=True)
+        user.parent.mkdir(parents=True)
+        xdg.touch()
+        user.touch()
+        assert config_path(env={"XDG_CONFIG_HOME": str(xdg.parents[1]),
+                                "HOME": str(tmp_path / "home")}) == xdg
+
+    def test_user_config_is_used_when_xdg_config_is_absent(self, tmp_path):
+        user = tmp_path / "home" / ".config" / "megacook" / "config.toml"
+        user.parent.mkdir(parents=True)
+        user.touch()
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+                                "HOME": str(tmp_path / "home")}) == user
+
+    def test_repo_template_is_fallback(self, tmp_path):
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+                                "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
+
+    def test_relative_xdg_config_home_is_ignored(self, tmp_path, monkeypatch):
+        # XDG spec: a relative XDG_CONFIG_HOME must be ignored, never CWD-relative.
+        monkeypatch.chdir(tmp_path)
+        rel = Path("relative-xdg") / "megacook" / "config.toml"
+        rel.parent.mkdir(parents=True, exist_ok=True)
+        rel.touch()
+        try:
+            assert config_path(env={"XDG_CONFIG_HOME": "relative-xdg",
+                                    "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
+        finally:
+            rel.unlink()
+
+    def test_dangling_config_symlink_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        (xdg / "config.toml").symlink_to(tmp_path / "does-not-exist.toml")
+        with pytest.raises(ConfigError, match="config symlink"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_non_regular_config_candidate_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        (xdg / "config.toml").mkdir()
+        with pytest.raises(ConfigError, match="not a regular file"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_unreadable_config_candidate_fails_closed(self, tmp_path, monkeypatch):
+        xdg = tmp_path / "xdg" / "megacook"
+        xdg.mkdir(parents=True)
+        target = xdg / "config.toml"
+        target.touch()
+        real_lstat = Path.lstat
+
+        def fake_lstat(self):
+            if self == target:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_lstat(self)
+
+        monkeypatch.setattr(Path, "lstat", fake_lstat)
+        with pytest.raises(ConfigError, match="cannot stat config candidate"):
+            config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    @pytest.mark.parametrize("xdg", ["~/myxdg", "~no_such_user_xyz/xdg", "relative-xdg"])
+    def test_tilde_and_relative_xdg_are_ignored(self, xdg, tmp_path):
+        # XDG spec requires an absolute path; never expand against process HOME.
+        assert config_path(env={"XDG_CONFIG_HOME": xdg,
+                                "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
+
+    @pytest.mark.parametrize("env", [
+        {}, {"HOME": ""}, {"HOME": "relhome"}, {"HOME": "~no_such_user_xyz"},
+    ])
+    def test_missing_or_non_absolute_home_never_leaks_process_home(self, env, tmp_path):
+        assert config_path(env=env) == DEFAULT_TEMPLATE
+
+    def test_dangling_parent_symlink_fails_closed(self, tmp_path):
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        (xdg / "megacook").symlink_to(tmp_path / "missing-target")
+        with pytest.raises(ConfigError, match="cannot resolve config symlink"):
+            config_path(env={"XDG_CONFIG_HOME": str(xdg),
+                             "HOME": str(tmp_path / "empty-home")})
+
+    def test_missing_plain_parent_dir_is_a_normal_miss(self, tmp_path):
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "no-such-xdg"),
+                                "HOME": str(tmp_path / "no-such-home")}) == DEFAULT_TEMPLATE
 
 
 class TestEnvFilePath:

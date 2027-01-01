@@ -10,7 +10,8 @@ import pytest
 
 import megacook.cli as cli_mod
 from megacook import doctor
-from megacook.config import DEFAULT_TEMPLATE, load, validate
+from megacook.config import DEFAULT_TEMPLATE, config_path, load, validate
+from megacook import privacy
 
 SECRET = "sk-or-canary-VALUE-9f3a2b7c1111"
 
@@ -93,6 +94,51 @@ def test_report_structure_keys_present_absent_and_no_values(tmp_path):
     for k in report["keys"]:
         for st in k["vars"]:
             assert set(st) <= {"name", "state", "source", "note"}
+
+
+def test_xdg_config_is_reported_and_its_custom_kill_switch_is_honored(
+        tmp_path, monkeypatch):
+    config_dir = tmp_path / "xdg" / "megacook"
+    config_dir.mkdir(parents=True)
+    switch_dir = tmp_path / "switches"
+    switch_dir.mkdir()
+    switch_path = switch_dir / "kill-switch"
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        _template_text().replace(
+            'kill_switch_path = "/etc/megacook/kill-switch"',
+            f'kill_switch_path = "{switch_path}"',
+        ),
+        encoding="utf-8",
+    )
+    config_file.chmod(0o444)
+    config_dir.chmod(0o555)
+    switch_dir.chmod(0o555)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(tmp_path / "system-switch"))
+
+    try:
+        assert config_path() == config_file
+        cfg = load()
+        assert privacy.kill_switch_on(cfg) is False
+        report = doctor.run_doctor(
+            env=dict(os.environ), env_file=str(tmp_path / "missing-env"),
+            gpu_probe=_fake_gpu,
+        )
+        assert report["config"]["path"] == str(config_file)
+        assert str(config_file) in doctor.render(report)
+
+        switch_dir.chmod(0o755)
+        switch_path.write_text("1\n", encoding="utf-8")
+        switch_path.chmod(0o444)
+        switch_dir.chmod(0o555)
+        assert privacy.kill_switch_on(cfg) is True
+    finally:
+        switch_dir.chmod(0o755)
+        config_dir.chmod(0o755)
 
 
 def test_zero_routable_providers_fails(tmp_path):
@@ -535,7 +581,7 @@ def test_zero_cost_warn_with_local_gpu_only(tmp_path):
     assert z["ready"] is False
     assert z["local_model_available"] is True
     assert z["requires_paid"] is False
-    assert "no local model lane is wired into the router" in z["reason"]
+    assert "enable [local_models] to wire it into the router" in z["reason"]
     assert "requests are refused" in z["reason"]
 
 

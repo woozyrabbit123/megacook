@@ -5,6 +5,7 @@ import sqlite3
 import fcntl
 import json
 import logging
+import math
 import os
 import sys
 import uuid
@@ -14,6 +15,37 @@ from . import __version__
 from .config import ConfigError, config_path, load, state_dir
 from .private_fs import open_private_lock
 from .store import QuotaStateError
+
+
+# Generous ceiling for CLI durations: a week.  Anything larger is a typo or
+# an attempt to defeat the bound the flag exists to enforce (and huge finite
+# values overflow time.sleep / subprocess timeouts downstream).
+_MAX_CLI_SECONDS = 7 * 24 * 3600.0
+
+
+def _seconds(*, allow_zero):
+    """argparse type for duration flags: finite, bounded seconds.
+
+    Plain ``type=float`` accepts nan/inf/1e999/1e308 and negatives; handed
+    downstream a NaN/inf timeout never fires and an inf wait deadline never
+    exhausts, silently defeating the bound.  Reject at parse time instead.
+    ``allow_zero`` preserves flags where 0 already meant "use the default"
+    or "no wait".
+    """
+    def parse(value):
+        try:
+            seconds = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"invalid seconds value: {value!r}") from None
+        low = "at least 0" if allow_zero else "greater than 0"
+        if not math.isfinite(seconds) or seconds > _MAX_CLI_SECONDS \
+                or seconds < 0 or (seconds == 0 and not allow_zero):
+            raise argparse.ArgumentTypeError(
+                f"must be {low} and at most {_MAX_CLI_SECONDS:g} seconds, "
+                f"got {value!r}")
+        return seconds
+    return parse
 
 
 def live_or_local(cfg, router):
@@ -254,6 +286,55 @@ def _opencode(cfg, args):
     return 2
 
 
+def _eval_command(cfg, args):
+    """`megacook eval run`: pinned, capped, resumable quality measurement."""
+    from .config import check_free
+    from .quality import (QualityError, QualityStore, load_cases,
+                          loopback_caller, run_eval)
+    models = []
+    for chunk in args.models:
+        models.extend(m.strip() for m in chunk.split(",") if m.strip())
+    configured = set()
+    for name, provider in cfg["providers"].items():
+        if not provider.get("enabled", True):
+            continue
+        for spec in provider.get("models") or []:
+            if spec.get("enabled", True) and spec.get("paid") is not True:
+                check_free(name, spec, extra=cfg["providers"])
+                configured.add(f"{name}/{spec['id']}")
+    unknown = [m for m in models if m not in configured]
+    if unknown:
+        print("megacook: not configured free model(s): " + ", ".join(unknown),
+              file=sys.stderr)
+        return 2
+    if args.set_only and not args.eval_set:
+        print("megacook: --set-only requires --set <file>", file=sys.stderr)
+        return 2
+    try:
+        cases = load_cases(args.eval_set, include_builtin=not args.set_only)
+        summary = run_eval(models, cases, max_calls=args.max_calls,
+                           quality_store=QualityStore.for_config(cfg),
+                           caller=loopback_caller(
+                               cfg, timeout=cfg["server"]["timeout_seconds"]),
+                           force=args.force)
+    except (QualityError, ValueError) as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"eval: {summary['calls']} call(s), {summary['passed']} passed, "
+              f"{summary['failed']} failed, "
+              f"{summary['skipped_completed']} already done, "
+              f"{summary['skipped_mismatch']} skipped (model mismatch), "
+              f"{summary['errors']} error(s); stopped: {summary['stopped_reason']}, "
+              f"{summary['remaining']} remaining")
+        for row in summary["results"]:
+            print(f"  {row['status']:16} {row['model']} {row['case_id']} "
+                  f"({row['category']})")
+    return 0 if summary["stopped_reason"] in ("complete", "max_calls") else 1
+
+
 def _batch_command(args):
     """megacook batch ... - resumable record/document processing via the router.
 
@@ -282,6 +363,7 @@ def _batch_command(args):
     common = {}
     if getattr(args, "batch_command", None) in ("run", "resume", "document"):
         if args.concurrency < 1 or (args.max_calls is not None and args.max_calls < 1) \
+                or not math.isfinite(args.max_wait_seconds) \
                 or args.max_wait_seconds < 0:
             raise batch_mod.BatchError("--concurrency and --max-calls must be >= 1 and "
                                        "--max-wait-seconds must be >= 0")
@@ -323,17 +405,81 @@ def _batch_command(args):
     return 0 if summary.get("status") == "complete" else 1
 
 
+def _local_command(args):
+    """`megacook local discover`: probe loopback only, print, never write."""
+    from .local_models import STANDARD_ENDPOINTS, discover, proposed_snippet
+
+    cfg = None
+    try:
+        cfg = load(args.config)
+    except (ConfigError, OSError, ValueError) as e:
+        if getattr(args, "config", None):
+            print(f"megacook: cannot read config {args.config}: {e}", file=sys.stderr)
+            return 2
+        # No readable default config: a keyless machine can still discover
+        # a running local server on the standard loopback ports.
+    section = (cfg or {}).get("local_models") or {}
+    configured = [ep["url"] for ep in section.get("endpoints") or []
+                  if isinstance(ep, dict) and ep.get("url")]
+    endpoints = list(dict.fromkeys(configured + list(STANDARD_ENDPOINTS)))
+    timeout = args.timeout if args.timeout is not None else section.get(
+        "probe_timeout_seconds", 1)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not 0 < timeout <= 30:
+        print("megacook: --timeout must be between 0 and 30 seconds", file=sys.stderr)
+        return 2
+    try:
+        results = discover(endpoints, timeout=float(timeout))
+    except ValueError as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"endpoints": results,
+                          "proposed_config": proposed_snippet(results)}, indent=2))
+        return 0
+    if not results:
+        print("no local model server answered on the configured/standard "
+              "loopback ports (llama.cpp :8080, Ollama :11434)")
+        return 0
+    for r in results:
+        print(f"{r['url']}: " + (", ".join(r["models"]) or "no usable models"))
+        for mid in r["rejected_cloud_models"]:
+            print(f"  refused cloud-backed model: {mid}")
+    if any(r["models"] for r in results):
+        print()
+        print("Proposed config (paste into the read-only config yourself; "
+              "discover never rewrites it):")
+        print(proposed_snippet(results), end="")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
+    parser.add_argument("--config", help="configuration file (default: XDG discovery, then packaged config)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
     auto.add_argument("--once", action="store_true", help="run one cycle")
     rank = sub.add_parser("rank", help="show measured model rankings")
     rank.add_argument("--json", action="store_true")
+    rank.add_argument("--task", help="explain the quality-aware order for a task class "
+                                     "(e.g. code, extraction, reasoning, tool_calling, summarising)")
+    ev = sub.add_parser("eval", help="measure free-model quality per task class")
+    evsub = ev.add_subparsers(dest="eval_command", required=True)
+    ev_run = evsub.add_parser("run", help="run the deterministic eval set through the loopback router")
+    ev_run.add_argument("--models", action="append", required=True,
+                        help="provider/model-id to pin each call to (repeatable, comma-separated)")
+    ev_run.add_argument("--set", dest="eval_set",
+                        help="user JSONL file extending the built-in set")
+    ev_run.add_argument("--set-only", action="store_true",
+                        help="run only the --set file, without the built-in cases")
+    ev_run.add_argument("--max-calls", type=int, required=True,
+                        help="hard cap on router calls for this run (required)")
+    ev_run.add_argument("--force", action="store_true",
+                        help="re-run cases already completed for this set")
+    ev_run.add_argument("--json", action="store_true")
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
@@ -347,6 +493,13 @@ def main(argv=None):
                          help="diagnose env, keys (present/absent), providers and GPU")
     doc.add_argument("--json", action="store_true", help="print the report as redacted JSON")
     sub.add_parser("freekeys", help="list the free providers, the env var name for each and where to get a free key")
+    local = sub.add_parser("local", help="built-in local model lane (llama.cpp / Ollama)")
+    lsub = local.add_subparsers(dest="local_command", required=True)
+    ldiscover = lsub.add_parser(
+        "discover",
+        help="probe configured/standard loopback ports for local models and print a proposed config snippet (never rewrites config, never downloads models)")
+    ldiscover.add_argument("--json", action="store_true", help="print results as JSON")
+    ldiscover.add_argument("--timeout", type=float, help="per-endpoint probe timeout seconds")
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
@@ -363,7 +516,7 @@ def main(argv=None):
     nj.add_argument("router_url", help="router base URL, e.g. http://127.0.0.1:8787")
     nj.add_argument("--name", help="node name (default: hostname)")
     nj.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
-    nj.add_argument("--interval", type=float, default=30.0, help="heartbeat interval seconds")
+    nj.add_argument("--interval", type=_seconds(allow_zero=True), default=30.0, help="heartbeat interval seconds")
     nj.add_argument("--once", action="store_true", help="register and send one heartbeat, then exit")
     nl = nsub.add_parser("leave", help="remove a node registration from the router")
     nl.add_argument("router_url")
@@ -390,7 +543,7 @@ def main(argv=None):
     oc_run.add_argument("prompt")
     oc_run.add_argument("--model", help="opencode/<id> (default: next Zen free model in rotation)")
     oc_run.add_argument("--workdir", help="working directory for the worker")
-    oc_run.add_argument("--timeout", type=float, help="seconds before the worker is killed")
+    oc_run.add_argument("--timeout", type=_seconds(allow_zero=True), help="seconds before the worker is killed")
     oc_run.add_argument("--json", action="store_true", help="print the JSON result record")
     oc_pool = osub.add_parser("pool", help="drain the opencode job queue with concurrent workers")
     oc_pool.add_argument("--once", action="store_true", help="drain the queue once and exit")
@@ -457,9 +610,9 @@ def main(argv=None):
                              "instead of the free opencode worker (still sandboxed)")
     vbuild.add_argument("--model", action="append", default=None,
                         help="opencode/<free-model> to use, repeatable")
-    vbuild.add_argument("--timeout", type=float, default=900.0,
+    vbuild.add_argument("--timeout", type=_seconds(allow_zero=False), default=900.0,
                         help="per worker run timeout in seconds")
-    vbuild.add_argument("--test-timeout", type=float, default=900.0,
+    vbuild.add_argument("--test-timeout", type=_seconds(allow_zero=False), default=900.0,
                         help="per declared-test timeout in seconds")
     vbuild.add_argument("--work-root", default=None,
                         help="where task/integration worktrees live "
@@ -483,7 +636,7 @@ def main(argv=None):
         parser_.add_argument("--concurrency", type=int, default=4, help="bounded parallel calls (default: 4)")
         parser_.add_argument("--max-calls", type=int, default=max_calls_default,
                              help="maximum model calls for this batch, including retries (default: 1000)")
-        parser_.add_argument("--max-wait-seconds", type=float, default=3600.0,
+        parser_.add_argument("--max-wait-seconds", type=_seconds(allow_zero=True), default=3600.0,
                              help="overall limit for waiting out quota Retry-After (default: 3600)")
         parser_.add_argument("--new-batch", action="store_true",
                              help="discard any checkpoint and start a new batch (required after inputs change)")
@@ -607,10 +760,14 @@ def main(argv=None):
             from .freekeys import render_guide
             print(render_guide())
             return 0
+        if args.command == "local":
+            return _local_command(args)
         if args.command == "node":
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)
         cfg = load(args.config)
+        if args.command == "eval":
+            return _eval_command(cfg, args)
         if args.command == "cache":
             from .cache import ResponseCache
             from .router import Router as _Router
@@ -739,6 +896,34 @@ def main(argv=None):
             print(f"{args.provider} hard-disable cleared")
         elif args.command == "stats":
             print(json.dumps(live_or_local(cfg, router), indent=2))
+        elif args.command == "rank" and args.task:
+            from .quality import normalize_category
+            task = normalize_category(args.task)
+            if not task:
+                print(f"megacook: invalid task class {args.task!r}", file=sys.stderr)
+                return 2
+            rows = router.explain_rank(task)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                print(f"quality-aware order for task class: {task} "
+                      f"(quality_aware={'on' if cfg['ranking'].get('quality_aware') else 'off'})")
+                print(f"{'MODEL':55} {'COMBINED':>8} {'QUALITY':>7} {'N':>4} "
+                      f"{'BASE':>6} {'HEALTH':>6} {'P50(s)':>7}  NOTES")
+                for r in rows:
+                    notes = []
+                    if not r["sufficient"]:
+                        notes.append("too few samples: existing order kept")
+                    if r["catastrophic"]:
+                        notes.append(f"catastrophic x{r['catastrophic']}")
+                    if r["demoted"]:
+                        notes.append("provider demoted")
+                    if not r["available"]:
+                        notes.append("unavailable")
+                    p50 = "-" if r["p50_latency_seconds"] is None else f"{r['p50_latency_seconds']:.3f}"
+                    print(f"{r['model']:55} {r['combined']:8.3f} {r['quality']:7.3f} "
+                          f"{r['samples']:4d} {r['base_score']:6.3f} "
+                          f"{r['health_score']:6.3f} {p50:>7}  {', '.join(notes)}")
         elif args.command == "rank":
             rows = live_or_local(cfg, router)["models"]
             if args.json:
@@ -758,9 +943,13 @@ def main(argv=None):
             tasks = live.get("tasks") or {}
             providers = live.get("provider_usage") or {}
             health = live.get("provider_health") or {}
+            # .get: an older running router without the priority block
+            # must not crash the CLI.
+            priority = live.get("priority") or {}
             if args.json:
                 print(json.dumps({"usage": data, "tasks": tasks, "providers": providers,
-                                  "provider_health": health}, indent=2))
+                                  "provider_health": health,
+                                  "priority": priority}, indent=2))
             else:
                 empty = {**{k: 0 for k in ("requests", "successful", "total_tokens", "prompt_tokens",
                                            "completion_tokens", "reasoning_tokens", "cached_tokens")},
@@ -811,6 +1000,34 @@ def main(argv=None):
                               f"{row.get('total_tokens', 0):11d} "
                               f"{('-' if mean is None else f'{float(mean):.2f}'):>8} "
                               f"{('-' if rate is None else f'{float(rate):.3f}'):>10}  {state}")
+                by_priority = priority.get("usage_by_priority") or {}
+                if by_priority:
+                    print()
+                    print(f"{'PRIORITY':55} {'REQUESTS':>7} {'OK':>7} {'TOKENS':>11}")
+                    for name in ("interactive", "normal", "background", "unknown"):
+                        row = by_priority.get(name)
+                        if row:
+                            print(f"{name:55} {row.get('requests', 0):7d} "
+                                  f"{row.get('successful', 0):7d} "
+                                  f"{row.get('total_tokens', 0):11d}")
+                reserve = priority.get("reserve") or {}
+                reserve_lines = []
+                for provider in sorted(reserve):
+                    for bucket_key in sorted(reserve[provider] or {}):
+                        bucket = reserve[provider][bucket_key] or {}
+                        if bucket.get("reserve_interactive") or bucket.get("reserve_normal"):
+                            reserve_lines.append(
+                                f"{bucket_key}: remaining "
+                                f"interactive={bucket.get('remaining_interactive')} "
+                                f"normal={bucket.get('remaining_normal')} "
+                                f"background={bucket.get('remaining_background')} "
+                                f"(reserve interactive={bucket.get('reserve_interactive')} "
+                                f"normal={bucket.get('reserve_normal')})")
+                if reserve_lines:
+                    print()
+                    print("PRIORITY RESERVE REMAINING")
+                    for reserve_line in reserve_lines:
+                        print(reserve_line)
         return 0
     except (ConfigError, OSError, ValueError) as e:
         print(f"megacook: {e}", file=sys.stderr)

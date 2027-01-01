@@ -450,7 +450,13 @@ def _add_model_blocks(text, provider, ids):
     block, at = _last_block(text, marker)
     add = []
     for mid in ids:
-        new_block, n = re.subn(r'(?m)^id = "(.*)"$', f'id = "{mid}"\nenabled = false',
+        # Catalogue ids are untrusted remote text: quote them as a JSON/TOML
+        # basic string (and use a replacement function so backslashes in the
+        # id are not re-interpreted) instead of interpolating them raw, or a
+        # crafted id could inject extra config lines / Python source.
+        new_block, n = re.subn(r'(?m)^id = "(.*)"$',
+                               lambda _m, mid=mid: f"id = {json.dumps(mid)}\n"
+                                                   "enabled = false",
                                block, count=1)
         if n != 1:
             raise WatchError(f"{provider} block has no id line")
@@ -467,7 +473,7 @@ def _add_free_ids(text, provider, ids):
     close = text.find("    }),", pos)
     if close < 0:
         raise WatchError(f"unexpected FREE_IDS literal for {provider}")
-    add = "".join(f'        "{mid}",\n' for mid in ids)
+    add = "".join(f"        {json.dumps(mid)},\n" for mid in ids)
     return text[:close] + add + text[close:]
 
 
@@ -480,7 +486,7 @@ def _add_tuple_items(text, anchor, ids):
     close = text.find("\n)", pos)
     if close < 0:
         raise WatchError(f"tuple literal {anchor.strip()!r} is not closed")
-    add = "".join(f'    "{mid}",\n' for mid in ids)
+    add = "".join(f"    {json.dumps(mid)},\n" for mid in ids)
     return text[:close + 1] + add + text[close + 1:]
 
 

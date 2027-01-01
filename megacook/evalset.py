@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -169,6 +170,9 @@ def validate_oracle(oracle: Any, task_id: str) -> None:
     if (
         not isinstance(timeout_s, (int, float))
         or isinstance(timeout_s, bool)
+        # NaN passes both range comparisons and subprocess treats a NaN
+        # timeout as no timeout at all: the oracle could hang forever.
+        or not math.isfinite(timeout_s)
         or timeout_s <= 0
         or timeout_s > 120
     ):

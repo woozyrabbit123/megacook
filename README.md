@@ -177,10 +177,10 @@ makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever
 
 `megacook doctor` reports the verdict for this machine:
 
-- `£0 mode: READY` - a free lane is available: a routable free provider key, or a local
-  GPU that fits a local model tier (no paid key involved).
-- `£0 mode: WARN` - no free key and no local model tier yet; megacook starts, but
-  requests are refused until a free key or a local model exists.
+- `£0 mode: READY` - a routable free provider key is configured (no paid key involved).
+- `£0 mode: WARN` - no free key yet (a detected GPU can size a local model tier, but
+  no local model lane is wired into the router yet); megacook starts, but requests are
+  refused until a free key is configured.
 - `£0 mode: FAIL` - a paid or non-allowlisted provider is enabled (refused by design).
 
 It also checks that the default template loads with zero provider keys required and no
@@ -200,10 +200,11 @@ OpenAI-compatible model is optional: it is a lane of its own, and the only lane 
 private work may use.
 
 **Adding more.** `megacook doctor` lists what each addition unlocks. A GPU is detected
-automatically and adds a local model lane; more free keys add lanes (free first); a
-trial or paid key is an opt-in booster, never required; another machine as a worker
-node is not wired to capacity yet (`megacook doctor` says "not yet wired"). Removing
-any of it falls back to the same £0 mode.
+automatically and sized to a local model tier (no local model lane is wired into the
+router yet); more free keys add lanes (free first). Paid providers are hard-denied on
+the free allowlist — a paid or trial key cannot be used as a booster. Another machine
+as a worker node is not wired to capacity yet (`megacook doctor` says "not yet wired").
+Removing any of it falls back to the same £0 mode.
 
 ## Install
 

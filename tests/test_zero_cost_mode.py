@@ -106,3 +106,31 @@ def test_doctor_never_fails_a_keyless_machine(tmp_path):
     assert z["verdict"] == "£0 mode: WARN"
     assert z["ok"] is True and z["requires_paid"] is False
     assert z["default_template_zero_cost"]["ok"] is True
+
+
+def test_doctor_and_readme_never_advertise_a_paid_booster_lane(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": False, "tool": None, "reason": "no GPU"})
+    text = doctor.render(report)
+    assert "optional booster lane" not in text
+    assert "hard-denied" in text
+    readme = (DEFAULT_TEMPLATE.parent.parent / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Run megacook for £0", 1)[1].split("\n## ", 1)[0]
+    assert "optional booster" not in section
+    assert "hard-denied" in section
+
+
+def test_doctor_never_calls_a_gpu_only_keyless_machine_ready(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": "nvidia-smi",
+                           "devices": [{"name": "Big GPU", "memory": "24576",
+                                        "driver": "999.1"}]})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["ready"] is False
+    assert z["free_providers_routable"] == []
+    assert "no local model lane is wired into the router" in z["reason"]

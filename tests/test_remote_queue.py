@@ -724,6 +724,104 @@ def test_worker_llm_timeout_bounds_stalled_headers(hub):
         server.server_close()
 
 
+@pytest.mark.parametrize("bad", [float("inf"), 1e20, True, "1"])
+def test_worker_rejects_non_finite_or_huge_llm_timeout(bad):
+    client = QueueClient("http://127.0.0.1:1", "tok")
+    with pytest.raises(ValueError, match="llm_timeout"):
+        RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                          llm_url="http://127.0.0.1:1/v1", llm_timeout=bad)
+
+
+def test_worker_llm_timeout_bounds_trickling_headers(hub):
+    # A trickling X-Pad header every 0.03s never lets urllib's per-socket
+    # idle timeout fire; the absolute deadline must still abort it.
+    _url, client = hub
+    raw = json.dumps({"choices": [{"message": {"content": "late"}}]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                for _ in range(30):
+                    self.wfile.write(b"X-Pad: x\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.03)
+                self.wfile.write(("Content-Length: %d\r\n\r\n" % len(raw)).encode() + raw)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client.enqueue("trickling headers")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url="http://127.0.0.1:%d" % server.server_address[1],
+                                   model="auto", llm_timeout=0.15)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "wall-clock timeout" in record["error"]
+        assert elapsed < 0.45, "trickling headers outlived budget: %.2fs" % elapsed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_llm_timeout_covers_redirect_hops(hub):
+    # Each 302 hop must share the same absolute deadline, not a fresh budget.
+    _url, client = hub
+    raw = json.dumps({"choices": [{"message": {"content": "redirected"}}]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        # urllib converts a POST 302 into GET /next; keep the slow chain going
+        # across hops so a per-hop timeout would outlive the shared deadline.
+        def do_GET(self):
+            time.sleep(0.08)
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client.enqueue("redirect budget")
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url="http://127.0.0.1:%d" % server.server_address[1],
+                                   model="auto", llm_timeout=0.12)
+        started = time.monotonic()
+        record = worker.run(once=True)[0]
+        elapsed = time.monotonic() - started
+        assert record["outcome"] == "failed"
+        assert "wall-clock timeout" in record["error"]
+        assert elapsed < 0.45, "redirect loop outlived budget: %.2fs" % elapsed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_worker_rejects_non_positive_llm_timeout():
     client = QueueClient("http://127.0.0.1:1", "tok")
     for bad in (0, -1.0, float("nan")):

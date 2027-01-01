@@ -254,7 +254,7 @@ hard cap 32 (`max_workers`, `worker_mb`, `reserve_mb`), plus a local-model tier
 keys, installs the runtime under `~/.local/share/megacook`, and then:
 
 - **Linux with a systemd user session**: installs, enables and starts the user units
-  `megacook-router`, `megacook-autoscaler` and the backup timer
+  `megacook-router`, `megacook-autoscaler`, `megacook-selfbuild` and the backup timer
   (`megacook-heartbeat` is installed but left disabled).
 - **No service manager** (containers): installs everything and prints the two commands
   that start the router and autoscaler by hand.
@@ -276,6 +276,8 @@ One read-only command checks the environment, credentials, providers and GPU. It
 calls a provider, never writes state, and never prints a credential value — keys are
 reported `present`/`absent` with their source (`environment` or `env-file`), and the
 rendered text/JSON gets a final redaction sweep of every known credential value.
+It also reports whether the autoscaler and selfbuild systemd user units are installed,
+enabled and active.
 
 The default `install.sh` user layout keeps its config at `~/.config/megacook/config.toml`.
 The installed launcher defaults `MEGACOOK_CONFIG` to that file and enables
@@ -671,7 +673,8 @@ makes a worktree, has a sandboxed free-model worker write the change, runs the t
 the pre-PR gates, commits, pushes a `selfbuild/<id>` branch and opens a draft pull
 request — never merging, never pushing `main`. `megacook selfbuild serve` is the
 persistent loop (`systemd/megacook-selfbuild.service`, restart-safe via per-stage
-checkpoints). Details: [docs/self-build.md](docs/self-build.md).
+checkpoints); the user-layout installer installs and enables this unit. Details:
+[docs/self-build.md](docs/self-build.md).
 
 ## Chatbot council (`jarvis-consult`)
 

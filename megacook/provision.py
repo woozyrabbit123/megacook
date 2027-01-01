@@ -47,10 +47,12 @@ USER_CONFIG_REF = "%h/.config/megacook/config.toml"
 USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
 
 UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+         "megacook-selfbuild.service",
          "megacook-heartbeat.service", "megacook-backup.service",
          "megacook-backup.timer", "megacook-alert@.service")
 # Units that load the config file: they get the dev-config drop-in in user mode.
 CONFIG_UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+                "megacook-selfbuild.service",
                 "megacook-heartbeat.service", "megacook-backup.service",
                 "megacook-alert@.service")
 LAUNCHD_LABELS = {"router": "com.megacook.router", "autoscaler": "com.megacook.autoscaler"}
@@ -486,11 +488,12 @@ class Installer:
             return
         self.run(["systemctl", "--user", "daemon-reload"])
         self.run(["systemctl", "--user", "enable", "megacook-router.service",
-                  "megacook-autoscaler.service", "megacook-backup.timer"])
+                  "megacook-autoscaler.service", "megacook-selfbuild.service",
+                  "megacook-backup.timer"])
         self.run(["systemctl", "--user", "restart", "megacook-router.service",
-                  "megacook-autoscaler.service"])
+                  "megacook-autoscaler.service", "megacook-selfbuild.service"])
         self.run(["systemctl", "--user", "start", "megacook-backup.timer"])
-        self.out("systemd: enabled and started router + autoscaler (+ backup timer)")
+        self.out("systemd: enabled and started router, autoscaler, selfbuild (+ backup timer)")
         if self._which("loginctl"):
             res = self.run(["loginctl", "enable-linger", self._user_name()], check=False)
             if res.returncode != 0:

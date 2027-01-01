@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 
 from .config import (
     DEFAULT_TEMPLATE,
@@ -57,11 +58,53 @@ _API_KEY_NAME = re.compile(r"(?:^|_)API_(?:KEY|TOKEN)$")
 _ROUTE_OVERRIDE_NAME = re.compile(r"(?:_BASE_URL|_API_BASE)$")
 _GPU_QUERY = ["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]
 _NVIDIA_PROC = "/proc/driver/nvidia/version"
+USER_SERVICE_UNITS = ("megacook-autoscaler.service", "megacook-selfbuild.service")
 
 
 def _row(name: str, status: str, detail: str) -> dict:
     assert status in STATUSES
     return {"name": name, "status": status, "detail": detail}
+
+
+def _user_unit_status(env=None, which=shutil.which, run=subprocess.run) -> list[dict]:
+    environ = os.environ if env is None else env
+    home = Path(environ.get("HOME") or Path.home()).expanduser()
+    unit_dir = home / ".config" / "systemd" / "user"
+    systemctl = which("systemctl")
+    rows = []
+    for unit in USER_SERVICE_UNITS:
+        installed = (unit_dir / unit).is_file()
+        enabled = active = False if not installed else None
+        errors = []
+        if installed:
+            if not systemctl:
+                errors.append("systemctl not found")
+            else:
+                for action, key in (("is-enabled", "enabled"), ("is-active", "active")):
+                    try:
+                        result = run([systemctl, "--user", action, unit],
+                                     capture_output=True, text=True, timeout=3, check=False)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        errors.append(f"{action}: {type(exc).__name__}")
+                    else:
+                        value = result.stdout.strip()
+                        if key == "enabled" and value in {
+                                "enabled", "enabled-runtime", "linked", "linked-runtime"}:
+                            enabled = True
+                        elif key == "enabled" and value in {
+                                "disabled", "static", "indirect", "generated", "transient",
+                                "masked"}:
+                            enabled = False
+                        elif key == "active" and value == "active":
+                            active = True
+                        elif key == "active" and value in {
+                                "inactive", "failed", "activating", "deactivating", "reloading"}:
+                            active = False
+                        else:
+                            errors.append(f"{action}: state unavailable")
+        rows.append({"unit": unit, "installed": installed, "enabled": enabled,
+                     "active": active, "error": "; ".join(errors) or None})
+    return rows
 
 
 def _secret_names(providers: dict) -> set:
@@ -617,6 +660,17 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
 
     gpu = (gpu_probe or probe_gpu)()
     checks = []
+    services = _user_unit_status(base_env)
+    for service in services:
+        state = lambda value: "unknown" if value is None else "yes" if value else "no"
+        status = ("info" if not service["installed"] else
+                  "warn" if service["error"] or not service["enabled"] or not service["active"]
+                  else "ok")
+        detail = (f"installed={'yes' if service['installed'] else 'no'}, "
+                  f"enabled={state(service['enabled'])}, active={state(service['active'])}")
+        if service["error"]:
+            detail += f" ({service['error']})"
+        checks.append(_row(f"service.{service['unit']}", status, detail))
 
     py_ok = sys.version_info >= (3, 11)
     checks.append(_row("env.python", "ok" if py_ok else "fail",
@@ -717,6 +771,7 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
             "env_file_mode": env_file_mode,
             "env_file_variables": len(envfile),
         },
+        "services": services,
         "keys": key_rows,
         "providers": provider_rows,
         "gpu": gpu,

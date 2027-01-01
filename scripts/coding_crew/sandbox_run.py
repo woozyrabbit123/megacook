@@ -55,15 +55,15 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # base environment set via bwrap --setenv (no secrets)
 BASE_ENV = {
     "PATH": "/opt/toolbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME": "/home/sandbox",
+    "HOME": "/sandbox",
     "TMPDIR": "/tmp",
     "LANG": "C.UTF-8",
     "LC_ALL": "C.UTF-8",
     "TERM": "xterm-256color",
     "PYTHONDONTWRITEBYTECODE": "1",
-    "XDG_CONFIG_HOME": "/home/sandbox/.config",
-    "XDG_DATA_HOME": "/home/sandbox/.local/share",
-    "XDG_CACHE_HOME": "/home/sandbox/.cache",
+    "XDG_CONFIG_HOME": "/sandbox/.config",
+    "XDG_DATA_HOME": "/sandbox/.local/share",
+    "XDG_CACHE_HOME": "/sandbox/.cache",
 }
 
 
@@ -202,8 +202,9 @@ def run_sandbox(
         bwrap += ["--ro-bind", "/etc", "/etc",
                   "--ro-bind", str(hosts_file), "/etc/hosts"]
         bwrap += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-        # HOME: tmpfs, then only our private home + the specific runtime dirs.
-        bwrap += ["--tmpfs", "/home", "--bind", str(sandbox_home), "/home/sandbox"]
+        # Mask real home directories; only the private per-run home is visible.
+        bwrap += ["--tmpfs", "/home", "--dir", "/sandbox",
+                  "--bind", str(sandbox_home), "/sandbox"]
         # /etc/resolv.conf is a symlink to /run/systemd/resolve/stub-resolv.conf
         bwrap += ["--dir", "/run", "--dir", "/run/systemd/resolve",
                   "--ro-bind", str(resolv_file), "/run/systemd/resolve/stub-resolv.conf"]

@@ -77,6 +77,16 @@ OPENCODE_GO_API_KEY=
 
 Never commit or upload this file. megacook reads it at startup for values not already in the environment. A provider whose key is absent is skipped — never listed, never routed. The installer prints which providers are ready and which are still waiting for a key; it never prints a key value.
 
+### Which key goes where — `megacook freekeys`
+
+`megacook freekeys` prints, offline, every free provider megacook supports, the environment-variable name its key belongs in (names only, never a value) and a constant signup link for each. It makes no network call and needs no config:
+
+```bash
+megacook freekeys
+```
+
+The same guide is shown once at the end of an interactive `bash install.sh`; it is never shown in `--dry-run`, `--no-start` or when stdin is not a terminal. You can stay keyless: megacook installs and starts, and refuses requests with a clear message until a free key exists (`megacook doctor` reports `zero_cost.mode` WARN and `providers.routable` fail in that state). One free key is enough to leave £0 mode.
+
 ## 4. Service managers
 
 ### systemd — Linux, and WSL2 with systemd

@@ -117,6 +117,7 @@ def main(argv=None):
     doc = sub.add_parser("doctor",
                          help="diagnose env, keys (present/absent), providers and GPU")
     doc.add_argument("--json", action="store_true", help="print the report as redacted JSON")
+    sub.add_parser("freekeys", help="list the free providers, the env var name for each and where to get a free key")
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
@@ -281,6 +282,11 @@ def main(argv=None):
             # Read-only diagnosis: reports a broken config instead of failing on it.
             from .doctor import run_cli
             return run_cli(args.config, as_json=args.json)
+        if args.command == "freekeys":
+            # Offline guide: needs no config, no network, never reads a key value.
+            from .freekeys import render_guide
+            print(render_guide())
+            return 0
         cfg = load(args.config)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):

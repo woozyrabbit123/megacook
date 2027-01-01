@@ -526,6 +526,16 @@ class Installer:
         if not self.system_mode:
             self.out(f"  layout:   user (config read-only; MEGACOOK_DEV_CONFIG=1 in the unit)")
 
+    def step_free_keys(self):
+        """Optional: print where to get a free key. Interactive installs only —
+        silent when stdin is not a TTY and in --dry-run/--no-start (the caller
+        never sees a prompt it cannot answer)."""
+        from .freekeys import render_install_hint
+        lines = render_install_hint(sys.stdin, dry_run=self.dry_run, no_start=self.no_start)
+        for line in lines:
+            self.out(line)
+        return lines
+
     # -- entry point ------------------------------------------------------
 
     def run_all(self) -> int:
@@ -541,6 +551,7 @@ class Installer:
         self.step_config()
         self.step_services()
         self.step_verify()
+        self.step_free_keys()
         self.summary()
         return 0
 

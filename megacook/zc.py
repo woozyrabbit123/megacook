@@ -193,22 +193,43 @@ def ed_sign(seed, msg):
     return R + S.to_bytes(32, "little")
 
 
-def ed_verify(pub, msg, sig):
+def _decoded_pub_ext(pub, cache=None):
+    """Extended-coordinate point for a public key, or None when the encoding is
+    invalid or the point is small-order (both are refused, exactly as an
+    uncached ed_verify refuses them).  With ``cache`` (one dict per verify
+    pass, keyed by the raw public-key bytes) the decode and small-order
+    verdict for a key are computed once per pass instead of once per entry;
+    the verdict cached is the same one the uncached path would reach."""
+    key = bytes(pub) if cache is not None else None
+    if cache is not None and key in cache:
+        return cache[key]
+    A = _ed_decode(pub)
+    ext = None
+    if A is not None:
+        candidate = _ed_to_ext(A)
+        if not _ed_is_small_order(candidate):
+            ext = candidate
+    if cache is not None:
+        cache[key] = ext
+    return ext
+
+
+def ed_verify(pub, msg, sig, _pub_cache=None):
     try:
         if len(pub) != 32 or len(sig) != 64:
             return False
-        A = _ed_decode(pub)
+        A = _decoded_pub_ext(pub, _pub_cache)
         R = _ed_decode(sig[:32])
         if A is None or R is None:
             return False
-        if _ed_is_small_order(_ed_to_ext(A)) or _ed_is_small_order(_ed_to_ext(R)):
+        if _ed_is_small_order(_ed_to_ext(R)):
             return False
         S = int.from_bytes(sig[32:], "little")
         if S >= _L:
             return False
         k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _L
         left = _ed_ext_mul(_B_EXT, S)
-        right = _ed_ext_add(_ed_to_ext(R), _ed_ext_mul(_ed_to_ext(A), k))
+        right = _ed_ext_add(_ed_to_ext(R), _ed_ext_mul(A, k))
         return _ed_ext_eq(left, right)
     except Exception:
         return False
@@ -473,8 +494,8 @@ def _valid_pub(pub):
     return not _ed_is_small_order(_ed_to_ext(P))
 
 
-def _board_key_entry(d, bot):
-    keys = _board(d).get("keys")
+def _board_key_entry(d, bot, board=None):
+    keys = (board if board is not None else _board(d)).get("keys")
     if not isinstance(keys, dict):
         return {}
     entry = keys.get(bot)
@@ -491,8 +512,8 @@ def _fingerprint_matches_file(d, bot, fp):
     return None
 
 
-def _current_pub(d, bot):
-    entry = _board_key_entry(d, bot)
+def _current_pub(d, bot, board=None):
+    entry = _board_key_entry(d, bot, board=board)
     fp = entry.get("fingerprint")
     if not isinstance(fp, str):
         return None
@@ -502,26 +523,30 @@ def _current_pub(d, bot):
     return (fp, pub) if pub else None
 
 
-def _retired_fps(d, bot):
+def _retired_fps(d, bot, board=None):
     out = set()
-    for r in _board_key_entry(d, bot).get("retired") or []:
+    for r in _board_key_entry(d, bot, board=board).get("retired") or []:
         fp = r.get("fingerprint") if isinstance(r, dict) else r
         if isinstance(fp, str):
             out.add(fp)
     return out
 
 
-def _registered_keys(d, bot):
+def _registered_keys(d, bot, board=None):
     """All board-registered public keys for bot (current + retired), fp -> bytes.
 
     Trust is anchored in board.json (fingerprint + recorded key, or a legacy file whose
     hash matches the board fingerprint), never in an arbitrary keys/<bot>*.pub file.
+    ``board`` is an optional snapshot from one verify pass; without it the board
+    is read once here and that single snapshot serves the whole lookup.
     """
+    if board is None:
+        board = _board(d)
     out = {}
-    cur = _current_pub(d, bot)
+    cur = _current_pub(d, bot, board=board)
     if cur:
         out[cur[0]] = cur[1]
-    for r in _board_key_entry(d, bot).get("retired") or []:
+    for r in _board_key_entry(d, bot, board=board).get("retired") or []:
         if isinstance(r, dict):
             fp = r.get("fingerprint")
             pub = _decode_board_pub(r.get("pub"))
@@ -537,12 +562,13 @@ def _registered_keys(d, bot):
 
 
 def _key_registered_other_bot(d, bot, fp):
+    board = _board(d)
     for other in BOTS:
         if other == bot:
             continue
-        if fp == _board_key_entry(d, other).get("fingerprint"):
+        if fp == _board_key_entry(d, other, board=board).get("fingerprint"):
             return True
-        if fp in _retired_fps(d, other):
+        if fp in _retired_fps(d, other, board=board):
             return True
     return False
 
@@ -622,11 +648,50 @@ def _as_ts(value):
     return t
 
 
-def _verify_entry(d, entry, allow_retired=True):
+class _VerifyPass:
+    """Cache shared by one ledger-verify pass (#260).
+
+    Holds a single board.json snapshot (read lazily, at most once per pass, so
+    every entry is judged against the same board rather than re-reading it
+    mid-pass), each bot's registered keys and retired fingerprints derived
+    from that snapshot, and decoded public-key points keyed by raw key bytes.
+    A fresh pass is created per _verify_counts call and per standalone
+    _verify_entry call, so nothing is cached across passes and a key rotation
+    between passes is always seen.  No check is skipped: fingerprint
+    anchoring, retired-key handling and small-order refusal all run exactly
+    as before, just once per bot/key per pass instead of once per entry.
+    """
+
+    def __init__(self, d):
+        self._d = d
+        self._board = None
+        self._registered = {}
+        self._retired = {}
+        self.pub_cache = {}
+
+    def board(self):
+        if self._board is None:
+            self._board = _board(self._d)
+        return self._board
+
+    def registered_keys(self, bot):
+        if bot not in self._registered:
+            self._registered[bot] = _registered_keys(self._d, bot, board=self.board())
+        return self._registered[bot]
+
+    def retired_fps(self, bot):
+        if bot not in self._retired:
+            self._retired[bot] = _retired_fps(self._d, bot, board=self.board())
+        return self._retired[bot]
+
+
+def _verify_entry(d, entry, allow_retired=True, pass_cache=None):
     """'signed-ok' | 'unsigned' | 'BAD-SIG' for one ledger entry.
 
     With allow_retired=False (new writes) a signature by a rotated-out key is reported
     as 'RETIRED-KEY' and refused; history verification keeps allow_retired=True.
+    ``pass_cache`` is the _VerifyPass shared by a whole _verify_counts pass;
+    without one a fresh pass serves just this entry.
     """
     if not isinstance(entry, dict):
         return "BAD-SIG"
@@ -636,10 +701,12 @@ def _verify_entry(d, entry, allow_retired=True):
     key_id, sig = entry.get("key"), entry.get("sig")
     if bot not in BOTS or not isinstance(key_id, str) or not isinstance(sig, str):
         return "BAD-SIG"
-    pub = _registered_keys(d, bot).get(key_id)
+    if pass_cache is None:
+        pass_cache = _VerifyPass(d)
+    pub = pass_cache.registered_keys(bot).get(key_id)
     if pub is None:
         return "BAD-SIG"
-    if not allow_retired and key_id in _retired_fps(d, bot):
+    if not allow_retired and key_id in pass_cache.retired_fps(bot):
         return "RETIRED-KEY"
     try:
         raw = base64.b64decode(sig, validate=True)
@@ -649,7 +716,8 @@ def _verify_entry(d, entry, allow_retired=True):
         msg = canonical(entry)
     except Exception:
         return "BAD-SIG"
-    return "signed-ok" if ed_verify(pub, msg, raw) else "BAD-SIG"
+    ok = ed_verify(pub, msg, raw, _pub_cache=pass_cache.pub_cache)
+    return "signed-ok" if ok else "BAD-SIG"
 
 
 def _ledger_entries(d):
@@ -667,7 +735,9 @@ def _ledger_entries(d):
 
 
 def _verify_counts(d):
-    results = [(label, _verify_entry(d, e)) for label, e in _ledger_entries(d)]
+    pass_cache = _VerifyPass(d)
+    results = [(label, _verify_entry(d, e, pass_cache=pass_cache))
+               for label, e in _ledger_entries(d)]
     counts = {"signed-ok": 0, "unsigned": 0, "BAD-SIG": 0}
     for _, state in results:
         counts[state] += 1

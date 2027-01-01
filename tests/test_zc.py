@@ -1,7 +1,6 @@
 """zc CLI: token, claims, board, timeline, stale detection, handoff, guard, review."""
 import json
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -511,18 +510,83 @@ def test_sign_and_append_signed_roundtrip_with_guards(zcenv, monkeypatch, capsys
                     "claim", "--force", "remote-item", "again"]) == 2
 
 
-def test_verify_50_entries_under_1s(zcenv, monkeypatch, capsys):
+def test_verify_50_entries_reads_board_and_decodes_key_once(zcenv, monkeypatch, capsys):
+    """Deterministic work-count proof instead of a wall-clock bound (#260).
+
+    Verifying 50 entries from one bot must read board.json once for the whole
+    pass and decode that bot's public key once, however loaded the machine is.
+    (Each entry's R point is still decoded and small-order-checked per entry.)
+    """
     d, clock = zcenv
     monkeypatch.setenv("ZC_BOT", "bigz")
     assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
     for i in range(50):
         assert zc.main(["--dir", str(d), "event", f"budget event {i}"]) == 0
     capsys.readouterr()
-    t0 = time.perf_counter()
+    pub = zc.ed_public(_seed_from_file("bigz"))
+
+    board_reads = []
+    real_board = zc._board
+    monkeypatch.setattr(zc, "_board",
+                        lambda dd: board_reads.append(dd) or real_board(dd))
+    pub_decodes = []
+    real_decode = zc._ed_decode
+
+    def counting_decode(b):
+        if b == pub:
+            pub_decodes.append(b)
+        return real_decode(b)
+
+    monkeypatch.setattr(zc, "_ed_decode", counting_decode)
     results, counts = zc._verify_counts(d)
-    elapsed = time.perf_counter() - t0
     assert counts == {"signed-ok": 50, "unsigned": 0, "BAD-SIG": 0}
-    assert elapsed < 1.0, f"verify of 50 entries took {elapsed:.2f}s"
+    assert [state for _, state in results] == ["signed-ok"] * 50
+    assert len(board_reads) == 1, f"board read {len(board_reads)} times in one pass"
+    assert len(pub_decodes) == 1, f"public key decoded {len(pub_decodes)} times in one pass"
+
+
+def test_verify_mixed_ledger_counts_and_single_board_read(zcenv, monkeypatch, capsys):
+    """Mixed ledger verifies identically through the cached pass (#260):
+    signed-ok (current + retired history) + unsigned + BAD-SIG, several bots,
+    and allow_retired=False still reports RETIRED-KEY for the rotated-out key."""
+    d, clock = zcenv
+    # sentinel has no key yet: its entry stays unsigned.
+    monkeypatch.setenv("ZC_BOT", "sentinel")
+    assert zc.main(["--dir", str(d), "event", "unsigned note"]) == 0
+    # atlas: one entry under the old key, then rotate, then one under the new key.
+    monkeypatch.setenv("ZC_BOT", "atlas")
+    assert zc.main(["--dir", str(d), "keygen", "atlas"]) == 0
+    seed_old = _seed_from_file("atlas")
+    fp_old = _fp(zc.ed_public(seed_old))
+    old_entry = {"ts": isot(T0), "bot": "atlas", "kind": "event",
+                 "text": "before rotation", "key": fp_old}
+    old_entry["sig"] = _b64(zc.ed_sign(seed_old, zc.canonical(old_entry)))
+    assert zc.main(["--dir", str(d), "append-signed", json.dumps(old_entry)]) == 0
+    assert zc.main(["--dir", str(d), "rotate-key", "atlas"]) == 0
+    assert zc.main(["--dir", str(d), "event", "after rotation"]) == 0
+    # bigz: one good entry plus a tampered copy of it (text changed, sig kept).
+    monkeypatch.setenv("ZC_BOT", "bigz")
+    assert zc.main(["--dir", str(d), "keygen", "bigz"]) == 0
+    assert zc.main(["--dir", str(d), "event", "genuine"]) == 0
+    capsys.readouterr()
+    tampered = dict(jl(d / "timeline.jsonl")[-1], text="forged")
+    with open(d / "timeline.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(tampered) + "\n")
+
+    board_reads = []
+    real_board = zc._board
+    monkeypatch.setattr(zc, "_board",
+                        lambda dd: board_reads.append(dd) or real_board(dd))
+    results, counts = zc._verify_counts(d)
+    # signed-ok: old atlas entry, rotation event + new atlas entry, bigz entry.
+    assert counts == {"signed-ok": 4, "unsigned": 1, "BAD-SIG": 1}
+    assert sorted(state for _, state in results) == [
+        "BAD-SIG", "signed-ok", "signed-ok", "signed-ok", "signed-ok", "unsigned"]
+    assert len(board_reads) == 1, f"board read {len(board_reads)} times in one pass"
+    # Retired-key handling is unchanged in both directions.
+    assert zc._verify_entry(d, old_entry) == "signed-ok"
+    assert zc._verify_entry(d, old_entry, allow_retired=False) == "RETIRED-KEY"
+    assert zc._verify_entry(d, tampered) == "BAD-SIG"
 
 
 def test_append_signed_enforces_write_path_text_invariants(zcenv, monkeypatch, capsys):
@@ -898,6 +962,10 @@ def test_small_order_ed25519_keys_are_rejected(zcenv, monkeypatch, capsys):
     pub = zc.ed_public(seed)
     sig = zc.ed_sign(seed, b"msg")
     assert zc.ed_verify(pub, b"msg", sig)
+    # small-order R is refused even with a genuine key, as is S >= L
+    assert not zc.ed_verify(pub, b"msg", ident + sig[32:])
+    s_too_big = sig[:32] + (zc._L).to_bytes(32, "little")
+    assert not zc.ed_verify(pub, b"msg", s_too_big)
 
 
 def test_flag_verify_lock_prevents_duplicate_audit_lines(zcenv, monkeypatch):

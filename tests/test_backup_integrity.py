@@ -25,6 +25,10 @@ def make_db(path, value="orig", wal=False):
             conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE t (x TEXT)")
         conn.execute("INSERT INTO t VALUES (?)", (value,))
+        # main's _check_db_contents requires the core quota tables for any
+        # snapshot to be considered a valid megacook backup.
+        for name in backup_mod.TABLES:
+            conn.execute(f"CREATE TABLE {name} (x TEXT)")
         conn.commit()
         if wal:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

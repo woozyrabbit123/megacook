@@ -1,8 +1,8 @@
 """Behavioural coverage for megacook.vibe.plan: run-id derivation, state-dir runs,
 defensive stage checks and check_run_dir failure paths."""
 import copy
-import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -150,9 +150,12 @@ def test_plan_request_rejects_blank_request_before_any_model_call(text, cfg, tmp
 
 def test_plan_request_derives_run_id_and_writes_under_state_dir(cfg):
     request = "  Build a habit tracker that saves in the browser  "
-    expected = "vibe-20261230T050000Z-" + hashlib.sha1(
-        request.strip().encode("utf-8")).hexdigest()[:6]
     res = plan_request(request, StubClient(), cfg=cfg, now=T0)
+    # Generated ids are vibe-<UTC second>-<64 CSPRNG bits as hex>: readable
+    # and sortable, but never derivable from the request (see
+    # tests/test_vibe_run_id_uniqueness.py).
+    assert re.fullmatch(r"vibe-20261230T050000Z-[0-9a-f]{16}", res["run_id"])
+    expected = res["run_id"]
     assert res["run_id"] == expected
     out = cfg["server"]["state_dir"] + "/vibe/" + expected
     assert res["out_dir"] == out

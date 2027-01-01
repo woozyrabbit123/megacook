@@ -63,5 +63,6 @@ def test_start_watchdog_withholds_ping_when_check_fails_or_raises(monkeypatch, c
         with caplog.at_level(logging.WARNING, logger="megacook"):
             stop, thread = watchdog.start_watchdog(check, interval=0.01, stop=stop)
             thread.join(3)
-        assert not thread.is_alive() and sent == ["READY=1"]
+        # READY=1 is health-gated: a never-healthy service sends nothing.
+        assert not thread.is_alive() and sent == []
         assert "withholding WATCHDOG=1" in caplog.text

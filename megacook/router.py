@@ -1636,11 +1636,14 @@ class Router:
         )
         slot = None
         ckey = None
-        gate = "|".join([
+        # JSON-encode the gate fields: joining with "|" let crafted
+        # separators in free-form role/task/session values collide across
+        # isolation boundaries (role="a|b",task="c" == role="a",task="b|c").
+        gate = json.dumps([
             trust,
             str(self.last_flags.get("task") or ""),
             content_source_label(body, headers),
-            ",".join(sorted(personal_source_markers(body, headers))),
+            sorted(personal_source_markers(body, headers)),
             "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
             str(role or ""),
             str(task_id or ""),
@@ -1649,7 +1652,7 @@ class Router:
             # be replayed to a strict request (and vice versa).
             "strict" if strict_active else "nonstrict",
             f"compaction:{compaction or 'none'}",
-        ])
+        ], separators=(",", ":"))
 
         def replay(selected, obj):
             # Replayed/coalesced tool calls pass current send-tool checks.

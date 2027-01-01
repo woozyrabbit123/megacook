@@ -721,7 +721,7 @@ class Router:
                 payload["reasoning_effort"] = effort
         floor = m.get("min_output_tokens") or 0
         if floor:
-            # Reasoning models (e.g. muse-ember-1.1) return null content when the
+            # Reasoning models (e.g. with min_output_tokens = 512) return null content when the
             # reasoning budget eats a tiny answer cap; this floor is a property of
             # the model, so it is applied after any role cap as well.
             output = max(output, min(floor, cap))

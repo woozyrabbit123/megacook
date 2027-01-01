@@ -1,17 +1,20 @@
-"""OpenCode Go Plus provider: config allowlist, session headers, fallback.
+"""OpenCode Go Plus provider: config allowlist, training gate, session headers, fallback.
 
 Facts (verified 2026-12-30): base https://opencode.ai/zen/go/v1; Go Plus is a flat
-subscription; every Go call needs an x-opencode-session header and the client's own
-User-Agent.  Only hy4-flash and deepseek-v4.1-flash are allowlisted.
+subscription; the two "contributor" models (beam-contributor, iceman-contributor-free)
+train on request data and are limited-time; every Go call needs an
+x-opencode-session header and the client's own User-Agent. The retired
+muse-ember-1.1 id and paid Zen-only ids are refused.
 """
 import copy
 import json
+import tomllib
 
 import pytest
 
 from megacook import __version__
 from megacook.config import (
-    FREE_IDS, OFFICIAL, TRAINING_MODELS, ConfigError, validate,
+    DEFAULT_TEMPLATE, FREE_IDS, OFFICIAL, TRAINING_MODELS, ConfigError, validate,
 )
 from megacook.privacy import TRAINING_BLOCK_PATTERNS, training_data_ok
 from megacook.router import MODEL_UNAVAILABLE_TTL_SECONDS, RequestError, Router, opencode_session_id
@@ -21,13 +24,17 @@ GO = "opencode-go"
 BASE = "https://opencode.ai/zen/go/v1"
 LABEL = {"X-Megacook-Content-Source": "code"}
 CLEAN = "def add(a, b):\n    return a + b\n"
-GO_MODELS = ("hy4-flash", "deepseek-v4.1-flash")
+GO_MODELS = ("hy4-flash", "deepseek-v4.1-flash",
+             "beam-contributor", "iceman-contributor-free")
+CONTRIBUTOR_MODELS = ("beam-contributor", "iceman-contributor-free")
 
 
 def go_models():
     return [
         {"id": "hy4-flash", "free": True, "rpm": 4, "daily": 100},
         {"id": "deepseek-v4.1-flash", "free": True, "rpm": 4, "daily": 100},
+        {"id": "beam-contributor", "free": True, "rpm": 4, "daily": 100, "training": True},
+        {"id": "iceman-contributor-free", "free": True, "rpm": 4, "daily": 100, "training": True},
     ]
 
 
@@ -70,7 +77,7 @@ def req(model, content=CLEAN, **kw):
 def test_opencode_go_is_a_builtin_provider():
     assert OFFICIAL[GO] == BASE
     assert set(FREE_IDS[GO]) == set(GO_MODELS)
-    assert TRAINING_MODELS[GO] == frozenset()
+    assert TRAINING_MODELS[GO] == frozenset(CONTRIBUTOR_MODELS)
 
 
 def test_opencode_go_config_validates(cfg):
@@ -80,10 +87,12 @@ def test_opencode_go_config_validates(cfg):
     assert p["no_personal_context"] is True
     assert p["max_concurrency"] == 3
     flags = {m["id"]: m.get("training", False) for m in p["models"]}
+    assert flags["beam-contributor"] is True and flags["iceman-contributor-free"] is True
     assert flags["hy4-flash"] is False and flags["deepseek-v4.1-flash"] is False
+    assert [m["id"] for m in p["models"]] == list(GO_MODELS)
 
 
-@pytest.mark.parametrize("mid", ["muse-ember-1.1", "beam-contributor", "iceman-contributor-free"])
+@pytest.mark.parametrize("mid", ["muse-ember-1.1", "opencode-go/some-paid-zen-model"])
 def test_removed_go_model_ids_are_refused(cfg, mid):
     c = copy.deepcopy(cfg)
     models = go_models() + [{"id": mid, "free": True, "rpm": 4, "daily": 100}]
@@ -105,6 +114,31 @@ def test_opencode_go_refuses_wrong_base_url(cfg):
     c["providers"][GO] = go_provider(base_url="https://opencode.ai/zen/v1")
     with pytest.raises(ConfigError, match="verified endpoint"):
         validate(c)
+
+
+@pytest.mark.parametrize("mid", CONTRIBUTOR_MODELS)
+def test_contributor_model_must_declare_training(cfg, mid):
+    c = copy.deepcopy(cfg)
+    models = go_models()
+    for m in models:
+        if m["id"] == mid:
+            m.pop("training")
+    c["providers"][GO] = go_provider(models=models)
+    with pytest.raises(ConfigError, match="must be declared training = true"):
+        validate(c)
+
+
+def test_template_keeps_contributors_training_on_and_drops_retired_ids():
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        c = validate(tomllib.load(fh))
+    p = c["providers"][GO]
+    ids = [m["id"] for m in p["models"]]
+    assert set(ids) == set(GO_MODELS)
+    flags = {m["id"]: m.get("training", False) for m in p["models"]}
+    assert all(flags[mid] is True for mid in CONTRIBUTOR_MODELS)
+    assert flags["hy4-flash"] is False and flags["deepseek-v4.1-flash"] is False
+    assert "muse-ember-1.1" not in ids
+    assert p["no_personal_context"] is True
 
 
 def test_non_training_model_cannot_claim_training(cfg):
@@ -311,26 +345,42 @@ def test_opencode_session_id_fallbacks():
     assert opencode_session_id(body) != opencode_session_id(req("auto", content="other"))
 
 
-def test_go_training_model_accepts_clean_labelled_request(go, upstream):
+@pytest.mark.parametrize("mid", CONTRIBUTOR_MODELS)
+def test_go_contributor_model_accepts_clean_labelled_request(go, upstream, mid):
     c, st, r = go
-    selected, _ = r.complete(req(f"{GO}/hy4-flash"), headers=LABEL,
+    selected, _ = r.complete(req(f"{GO}/{mid}"), headers=LABEL,
                              task_id="t-ok")
-    assert selected == f"{GO}/hy4-flash"
-    assert upstream.calls[-1]["body"]["model"] == "hy4-flash"
+    assert selected == f"{GO}/{mid}"
+    assert upstream.calls[-1]["body"]["model"] == mid
     assert upstream.calls[-1]["headers"]["x-opencode-session"] == "t-ok"
+
+
+@pytest.mark.parametrize("mid", CONTRIBUTOR_MODELS)
+def test_go_contributor_model_refuses_credentials_and_unlabelled(go, upstream, mid):
+    c, st, r = go
+    with pytest.raises(RequestError) as err:
+        r.complete(req(f"{GO}/{mid}", content="key " + SK), headers=LABEL)
+    assert err.value.status == 403
+    assert err.value.code == "training_data_refused"
+    assert upstream.calls == []
+
+    with pytest.raises(RequestError) as err:
+        r.complete(req(f"{GO}/{mid}"))
+    assert err.value.status == 403
+    assert err.value.code in ("personal_context_refused", "training_data_refused")
+    assert upstream.calls == []
 
 
 def test_go_removed_models_refused(go, upstream):
     c, st, r = go
-    for model in ("muse-ember-1.1", "beam-contributor", "iceman-contributor-free"):
-        with pytest.raises(RequestError) as err:
-            r.complete(req(f"{GO}/{model}"), headers=LABEL)
-        assert err.value.status == 400
-        assert err.value.code == "model_not_allowed"
+    with pytest.raises(RequestError) as err:
+        r.complete(req(f"{GO}/muse-ember-1.1"), headers=LABEL)
+    assert err.value.status == 400
+    assert err.value.code == "model_not_allowed"
     with pytest.raises(RequestError) as err:
         r.complete(req(f"{GO}/deepseek-v4.1-flash"))
     assert err.value.status == 403
-    assert err.value.code == "personal_context_refused" or err.value.code == "training_data_refused"
+    assert err.value.code in ("personal_context_refused", "training_data_refused")
     assert upstream.calls == []
 
 

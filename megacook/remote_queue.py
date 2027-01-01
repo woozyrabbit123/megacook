@@ -863,6 +863,7 @@ class RemoteQueueWorker:
         self.out_dir = out_dir
         self.log = log
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._env_kill_switch_seen = False
 
     def _say(self, event, **fields):
         if self.log:
@@ -912,6 +913,12 @@ class RemoteQueueWorker:
                 "tokens_out": int(usage.get("completion_tokens") or 0)}
 
     def _kill_switch_active(self):
+        env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()
+        if env_flag in {"1", "true", "yes", "on"}:
+            self._env_kill_switch_seen = True
+            return True
+        env_switch_cleared = self._env_kill_switch_seen
+        self._env_kill_switch_seen = False
         parsed = urllib.parse.urlsplit(self.llm_url)
         url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/health", "", ""))
         headers = {"Accept": "application/json"}
@@ -922,9 +929,11 @@ class RemoteQueueWorker:
             with self._opener.open(req, timeout=min(self.llm_timeout, 5.0)) as resp:
                 health = json.loads(resp.read() or b"{}")
         except (urllib.error.URLError, OSError, ValueError):
-            return None
+            health = None
         active = health.get("kill_switch") if isinstance(health, dict) else None
-        return active if isinstance(active, bool) else None
+        if isinstance(active, bool):
+            return active
+        return False if env_switch_cleared else None
 
     def _heartbeat_loop(self, lease_id, interval, stop, state):
         while not stop.wait(interval):
@@ -1013,6 +1022,22 @@ class RemoteQueueWorker:
                   "outcome": "failed"}
         stop = threading.Event()
         hb_state = {"beats": 0, "lost": False}
+
+        def pause_job(reason, error=None):
+            try:
+                self.client.pause(reason, lease_id=lease_id)
+            except QueueClientError as exc:
+                record["outcome"] = "pause_failed"
+                record["error"] = (str(error) + " | " if error else "") + "pause: %s" % exc
+            else:
+                record["outcome"] = "paused"
+                if error:
+                    record["error"] = str(error)[:300]
+            self._say(record["outcome"], job_id=job["id"],
+                      error=record.get("error", reason))
+            self._record_write(record)
+            return record
+
         hb_thread = threading.Thread(
             target=self._heartbeat_loop,
             args=(lease_id, max(1.0, lease_seconds / 3.0), stop, hb_state), daemon=True)
@@ -1020,6 +1045,14 @@ class RemoteQueueWorker:
         self._say("claimed", job_id=job["id"], lease_id=lease_id)
         try:
             result = self._chat(job)
+            if self._kill_switch_active() is True:
+                stop.set()
+                hb_thread.join(timeout=2.0)
+                record.update(result)
+                record["duration_s"] = max(1, int(round(time.time() - started)))
+                record["end_at"] = utcnow()
+                record["heartbeat_beats"] = hb_state["beats"]
+                return pause_job("kill_switch")
             duration = max(1, int(round(time.time() - started)))
             stop.set()
             hb_thread.join(timeout=2.0)
@@ -1054,15 +1087,9 @@ class RemoteQueueWorker:
             hb_thread.join(timeout=2.0)
             record["duration_s"] = max(1, int(round(time.time() - started)))
             record["error"] = str(exc)[:300]
-            if exc.status == 503 and exc.code == "kill_switch":
-                try:
-                    self.client.pause("kill_switch", lease_id=lease_id)
-                    record["outcome"] = "paused"
-                except QueueClientError as qexc:
-                    record["error"] += " | pause: %s" % qexc
-                self._say("paused", job_id=job["id"], error=record["error"])
-                self._record_write(record)
-                return record
+            if self._kill_switch_active() is True or (
+                    exc.status == 503 and exc.code == "kill_switch"):
+                return pause_job("kill_switch", record["error"])
             self._say("failed", job_id=job["id"], error=record["error"])
             try:
                 delay = _retry_delay(job.get("attempts") or 1, exc.retry_after) \
@@ -1081,6 +1108,8 @@ class RemoteQueueWorker:
             duration = max(1, int(round(time.time() - started)))
             record["duration_s"] = duration
             record["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
+            if self._kill_switch_active() is True:
+                return pause_job("kill_switch", record["error"])
             self._say("failed", job_id=job["id"], error=record["error"])
             try:
                 self.client.abandon(lease_id, reason="worker: " + record["error"][:300])

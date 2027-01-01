@@ -75,12 +75,12 @@ and the operator's explicit approval.
 `--once` makes one claim attempt; `--drain` exits when the queue is empty;
 `--max-jobs N` stops after N finished jobs; no flag loops until killed.
 Jobs carry `model` and `max_tokens` hints that override the worker's defaults.
-Workers check the router's `/health` before claiming. If its kill switch is
-active, the shared queue pauses durably without charging attempts; clearing the
-switch lets a worker resume it. A kill-switch 503 racing an in-flight call
-releases that job and refunds at most one attempt for its lifetime. Other 429
-and 503 model errors use persisted exponential backoff, honoring `Retry-After`
-up to five minutes.
+Workers check `MEGACOOK_KILL_SWITCH` and the router's `/health` before claiming.
+If either reports the kill switch active, the shared queue pauses durably
+without charging attempts; clearing it lets the worker resume. A kill-switch
+activated during an in-flight call releases that job and refunds at most one
+attempt for its lifetime. Other 429 and 503 model errors use persisted
+exponential backoff, honoring `Retry-After` up to five minutes.
 
 ## HTTP API
 

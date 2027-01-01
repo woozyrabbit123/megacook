@@ -417,6 +417,64 @@ class RateLimiter:
             "total_recorded": len(stamps),
         }
 
+    def forecast(self, surface: str, sends: int = 1,
+                 now: float | None = None) -> dict:
+        """Earliest time each of the next ``sends`` sends would be allowed.
+
+        ``check`` answers for one send now; planning a multi-round consult
+        needs the whole schedule.  This simulates the exact ``_decide``
+        arithmetic (min gap, rolling hour, rolling day) over the recorded
+        stamps plus the hypothetical sends, and records nothing -- the
+        usage file is byte-identical afterwards.  A disabled surface
+        (a zero cap) forecasts no sends at all, rather than pretending
+        the cap lifts after a day.
+        """
+        if isinstance(sends, bool) or not isinstance(sends, int) \
+                or not 1 <= sends <= 1000:
+            raise UsageError("forecast sends must be an integer in 1..1000")
+        now = self._finite_now(now)
+        surface = resolve_surface(surface)
+        lim = self.limits_for(surface)
+        if lim["max_per_hour"] <= 0 or lim["max_per_day"] <= 0:
+            return {"surface": surface, "disabled": True, "sends": sends,
+                    "schedule": [], "complete_at": None,
+                    "limits": lim}
+        stamps = self._window(surface, now)
+        schedule = []
+        moment = now
+        for index in range(sends):
+            reason = "ok"
+            binding = "ok"
+            # Each wait jumps to the instant the binding window frees a
+            # slot; a handful of jumps per send always suffices.
+            for _ in range(8):
+                stamps = self._prune(stamps, moment)
+                allowed, reason, wait = self._decide(
+                    surface, moment, stamps, lim)
+                if allowed:
+                    break
+                binding = reason
+                if wait <= 0:
+                    raise UsageError(
+                        f"rate limit forecast made no progress on {surface}")
+                moment += wait
+            else:  # pragma: no cover - _decide waits always free a slot
+                raise UsageError(
+                    f"rate limit forecast did not converge on {surface}")
+            schedule.append({
+                "send": index + 1,
+                "at": round(moment, 3),
+                "wait_seconds": round(moment - now, 3),
+                "binding": binding,
+            })
+            stamps.append(moment)
+            stamps.sort()
+        return {"surface": surface, "disabled": False, "sends": sends,
+                "schedule": schedule,
+                "complete_at": schedule[-1]["at"],
+                "total_wait_seconds": schedule[-1]["wait_seconds"],
+                "limits": lim}
+
     def describe(self, surface: str, now: float | None = None) -> dict:
         now = self._finite_now(now)
         allowed, reason, wait = self.check(surface, now)

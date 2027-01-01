@@ -19,11 +19,6 @@ import re
 MESSAGE_OVERHEAD_TOKENS = 4
 # Fixed cost of presenting a tool list at all.
 TOOLS_OVERHEAD_TOKENS = 8
-# Largest token count a budget/reserve/overhead may declare: int64 max,
-# matching router.MAX_TOKENS for usage counts.  Anything larger is a config
-# or client error, not a context window, and is refused (see
-# _validate_token_count) instead of overflowing float conversion downstream.
-MAX_TOKEN_COUNT = 2 ** 63 - 1
 
 _CONTEXT_CODES = frozenset({
     "context_length_exceeded", "context_length", "max_context_length",
@@ -138,43 +133,34 @@ def _safe_str(value) -> str:
 
 
 def _validate_token_count(name, value):
-    """A token budget/reserve must be a finite, non-bool, non-negative number
-    no larger than ``MAX_TOKEN_COUNT``.
+    """A token budget/reserve must be a finite, non-bool, non-negative number.
 
-    Anything else (NaN, inf, bool, string, negative, None, or a huge int /
-    float past the cap) raises a clear ValueError naming the field, instead
-    of a raw TypeError/OverflowError from int()/float conversion or silent
-    coercion that could mis-decide fit.  Valid values are returned unchanged
-    (int or float), preserving existing arithmetic for well-formed callers.
+    Anything else (NaN, inf, bool, string, negative, None) raises a clear
+    ValueError naming the field, instead of a raw TypeError/ValueError from
+    int()/comparisons or silent coercion that could mis-decide fit.  Valid
+    values are returned unchanged (int or float), preserving existing
+    arithmetic for well-formed callers.
     """
-    # Bound before any float conversion: math.isfinite(10**400) raises
-    # OverflowError, while int/float comparison against the cap is exact and
-    # rejects huge ints cleanly.  Only floats need the isfinite check.
     if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or (isinstance(value, float) and not math.isfinite(value))
-            or value < 0 or value > MAX_TOKEN_COUNT):
+            or not math.isfinite(value) or value < 0):
         raise ValueError(
-            f"{name} must be a finite, non-negative number no larger than "
-            f"{MAX_TOKEN_COUNT}, got {_safe_repr(value)}")
+            f"{name} must be a finite, non-negative number, got {value!r}")
     return value
 
 
-def _safe_repr(value) -> str:
-    """repr() that cannot itself raise or flood the message.
+# Message keys counted explicitly below; every other key is forwarded to
+# the upstream verbatim (the router passes message dicts through, only
+# wrapping tool content), so it is counted too instead of ignored.
+_MESSAGE_COUNTED_KEYS = frozenset({
+    "role", "name", "tool_call_id", "content", "tool_calls", "function_call",
+})
 
-    An int past the int<->str digit limit makes repr() raise ValueError;
-    describe it by magnitude instead, so the validator's own error is the
-    one the caller sees.
-    """
-    if isinstance(value, int) and not isinstance(value, bool):
-        digits = value.bit_length()
-        if digits > 200:
-            return f"<int with {digits} bits>"
-    try:
-        shown = repr(value)
-    except Exception:
-        return f"<{type(value).__name__}>"
-    return shown if len(shown) <= 80 else shown[:77] + "..."
+
+def _estimate_field(key, value) -> int:
+    """Estimate for one forwarded ``key: value`` pair, key name included."""
+    return (estimate_text_tokens(key if isinstance(key, str)
+                                 else _safe_str(key))
+            + _estimate_value(value))
 
 
 def estimate_message_tokens(message) -> int:
@@ -182,7 +168,11 @@ def estimate_message_tokens(message) -> int:
         return MESSAGE_OVERHEAD_TOKENS + _estimate_value(message)
     total = MESSAGE_OVERHEAD_TOKENS
     for key in ("role", "name", "tool_call_id"):
-        total += estimate_text_tokens(message.get(key))
+        value = message.get(key)
+        # A non-string role/name/id is still forwarded; count its JSON
+        # form instead of treating it as free.
+        total += (estimate_text_tokens(value) if isinstance(value, str)
+                  else _estimate_value(value))
     content = message.get("content")
     if isinstance(content, str):
         total += estimate_text_tokens(content)
@@ -193,7 +183,32 @@ def estimate_message_tokens(message) -> int:
         total += _estimate_value(message["tool_calls"])
     if message.get("function_call"):
         total += _estimate_value(message["function_call"])
+    for key, value in message.items():
+        if key not in _MESSAGE_COUNTED_KEYS:
+            # e.g. reasoning_content, audio, refusal, annotations: whatever
+            # a client put on the message reaches the upstream, so fit and
+            # compaction decisions must charge for it.
+            total += _estimate_field(key, value)
     return total
+
+
+# Top-level fields counted explicitly in estimate_request_tokens.
+_REQUEST_COUNTED_FIELDS = frozenset({
+    "messages", "tools", "tool_choice", "response_format", "stop",
+})
+# Top-level fields provably not charged to the prompt, enumerated so the
+# exclusion is auditable (keep in sync with router.IGNORED / prepare()):
+# the router drops model/user/metadata/store/cache before forwarding and
+# replaces model with the routed model; max_tokens/max_completion_tokens
+# are replaced by the computed output cap, which callers already reserve
+# via reserved_output.  Every other field -- temperature, seed,
+# stream_options, reasoning_effort, legacy functions, logit_bias, or
+# anything a future allowlist admits -- is counted, so an unrecognised
+# forwarded field can never make an oversized request look like it fits.
+_REQUEST_NOT_FORWARDED_FIELDS = frozenset({
+    "model", "user", "metadata", "store", "cache",
+    "max_tokens", "max_completion_tokens",
+})
 
 
 def estimate_request_tokens(body, reserved_output=0) -> int:
@@ -201,21 +216,29 @@ def estimate_request_tokens(body, reserved_output=0) -> int:
 
     Counts messages (including tool calls and tool results), tool
     definitions, and the other generation fields that reach the upstream.
-    ``reserved_output`` must be a finite, non-bool, non-negative number
-    no larger than ``MAX_TOKEN_COUNT``; anything else raises ValueError.
+    ``reserved_output`` must be a finite, non-bool, non-negative number;
+    anything else raises ValueError.
     """
     reserved_output = _validate_token_count("reserved_output", reserved_output)
     if not isinstance(body, dict):
-        return int(reserved_output)
+        # A malformed body is not a free request: charge for whatever was
+        # actually supplied instead of reserved-output only.
+        return int(reserved_output) + _estimate_value(body)
     total = int(reserved_output)
     messages = body.get("messages")
     if isinstance(messages, list):
         total += sum(estimate_message_tokens(m) for m in messages)
+    elif messages is not None:
+        total += _estimate_value(messages)
     if body.get("tools"):
         total += TOOLS_OVERHEAD_TOKENS + _estimate_value(body["tools"])
     for key in ("tool_choice", "response_format", "stop"):
         if body.get(key) is not None:
             total += _estimate_value(body[key])
+    for key, value in body.items():
+        if (key not in _REQUEST_COUNTED_FIELDS
+                and key not in _REQUEST_NOT_FORWARDED_FIELDS):
+            total += _estimate_field(key, value)
     return total
 
 
@@ -270,8 +293,7 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
     Returns ``(messages, removed_turns, removed_messages)``, or ``None``
     when even the protected content cannot fit the budget.
     ``budget_tokens``, ``reserved_output`` and ``overhead_tokens`` must be
-    finite, non-bool, non-negative numbers no larger than
-    ``MAX_TOKEN_COUNT``; anything else raises ValueError.
+    finite, non-bool, non-negative numbers; anything else raises ValueError.
     """
     budget_tokens = _validate_token_count("budget_tokens", budget_tokens)
     reserved_output = _validate_token_count("reserved_output", reserved_output)
@@ -294,32 +316,54 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
     # messages were lifted into `head`), so every middle turn is eligible.
     turns = _turns(middle)
 
+    def marker(removed_turns):
+        return {
+            "role": "system",
+            "content": (f"[megacook: {removed_turns} earlier turn(s) removed "
+                        "to fit the model's context]"),
+        }
+
     def build(kept_turns, removed_turns):
         out = list(head)
         if removed_turns:
-            out.append({
-                "role": "system",
-                "content": (f"[megacook: {removed_turns} earlier turn(s) removed "
-                            "to fit the model's context]"),
-            })
+            out.append(marker(removed_turns))
         for turn in kept_turns:
             out.extend(turn)
         out.extend(tail)
         return out
 
-    def fits(kept_turns, removed_turns):
+    # Estimate every message exactly once and maintain a running total.
+    # Re-estimating the whole remaining history after each dropped turn
+    # made compaction quadratic in the history size -- a long client
+    # history pinned a router worker on the request path.  The marker's
+    # cost is computed directly (it is exactly what
+    # estimate_message_tokens(marker(n)) returns: framing + role + content)
+    # so the loop stays O(turns) with identical keep/drop decisions.
+    protected_tokens = (sum(estimate_message_tokens(m) for m in head)
+                        + sum(estimate_message_tokens(m) for m in tail))
+    turn_tokens = [sum(estimate_message_tokens(m) for m in turn)
+                   for turn in turns]
+    kept_tokens = sum(turn_tokens)
+
+    def fits(removed_turns):
+        marker_tokens = 0
+        if removed_turns:
+            marker_tokens = (MESSAGE_OVERHEAD_TOKENS
+                             + estimate_text_tokens("system")
+                             + estimate_text_tokens(
+                                 marker(removed_turns)["content"]))
         estimate = (overhead_tokens + reserved_output
-                    + sum(estimate_message_tokens(m)
-                          for m in build(kept_turns, removed_turns)))
+                    + protected_tokens + kept_tokens + marker_tokens)
         return estimate <= budget_tokens
 
-    kept = list(turns)
+    first_kept = 0
     removed_turns = 0
     removed_messages = 0
-    while kept and not fits(kept, removed_turns):
-        dropped = kept.pop(0)
+    while first_kept < len(turns) and not fits(removed_turns):
+        kept_tokens -= turn_tokens[first_kept]
+        removed_messages += len(turns[first_kept])
+        first_kept += 1
         removed_turns += 1
-        removed_messages += len(dropped)
-    if not fits(kept, removed_turns):
+    if not fits(removed_turns):
         return None
-    return build(kept, removed_turns), removed_turns, removed_messages
+    return build(turns[first_kept:], removed_turns), removed_turns, removed_messages

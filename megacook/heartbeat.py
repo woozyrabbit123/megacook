@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import signal
+import stat
 import tempfile
 import threading
 import time
@@ -24,6 +26,13 @@ from .sendguard import reserve_external_send
 log = logging.getLogger("megacook")
 
 MAX_BODY = 8192
+MAX_SEQ = 2 ** 63 - 1
+# Persisted state is a handful of scalars plus the peer role (itself from a
+# MAX_BODY-bounded message); anything larger is corrupt or planted.
+MAX_STATE_BYTES = 16384
+# Sanity ceiling for a persisted peer timestamp (2100-01-01 UTC). A finite
+# but absurd peer_ts would otherwise pin the peer healthy for millennia.
+_MAX_PEER_TS = 4102444800.0
 
 
 class HeartbeatError(ValueError):
@@ -32,7 +41,72 @@ class HeartbeatError(ValueError):
 
 def canonical(payload: dict) -> bytes:
     body = {k: payload[k] for k in payload if k != "mac"}
-    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(body, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode()
+
+
+def _finite_float(value):
+    """float(value) for a non-bool finite int/float, else None.
+
+    Strings/bools are never coerced: ``float("1")`` / ``int(True)`` style
+    coercion is how a corrupt peer message or state file used to install
+    NaN/huge high-water marks. Huge ints overflow float() and are rejected.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _valid_seq(value, minimum):
+    return type(value) is int and minimum <= value <= MAX_SEQ
+
+
+def _read_bounded_regular(path, limit):
+    """Read at most ``limit`` bytes from a regular file, or return None.
+
+    O_NOFOLLOW closes the symlink check-then-read TOCTOU, O_NONBLOCK plus
+    the fstat regular-file check means a planted FIFO/device cannot block
+    or be read, and the bounded read means a spewing peer/state file
+    cannot OOM the loop. Oversized is rejected, never truncated.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return None
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _strict_json_ok(value):
+    """True if value is strict-JSON encodable as UTF-8 (no NaN/Infinity,
+    no lone surrogates, no deep/cyclic structures)."""
+    try:
+        json.dumps(value, sort_keys=True, allow_nan=False,
+                   ensure_ascii=False).encode()
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return True
 
 
 def sign_payload(payload: dict, secret: str) -> str:
@@ -58,9 +132,16 @@ def decode_message(message, secret, now, max_skew, expected_node) -> dict:
     mac = message.get("mac")
     if not isinstance(mac, str) or not mac:
         raise HeartbeatError("heartbeat mac missing")
-    if not mac.isascii() or not expected_node.isascii():
+    if not mac.isascii() or not isinstance(expected_node, str) \
+            or not expected_node.isascii():
         raise HeartbeatError("heartbeat mac mismatch")
-    expected = sign_payload(message, secret)
+    try:
+        expected = sign_payload(message, secret)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # NaN/Infinity anywhere (strict canonical JSON), lone surrogates,
+        # absurdly huge ints, deep/cyclic status: a malformed message is
+        # rejected, never an OverflowError/UnicodeEncodeError crash.
+        raise HeartbeatError("heartbeat message is invalid") from None
     try:
         matched = hmac.compare_digest(mac, expected)
     except (TypeError, ValueError):
@@ -70,24 +151,35 @@ def decode_message(message, secret, now, max_skew, expected_node) -> dict:
     node_id = message.get("node_id")
     if node_id != expected_node:
         raise HeartbeatError("heartbeat node_id mismatch")
-    try:
-        ts = float(message["ts"])
-        seq = int(message["seq"])
-    except (KeyError, TypeError, ValueError) as e:
-        raise HeartbeatError("heartbeat timestamp or sequence is invalid") from e
-    if abs(now - ts) > max_skew:
+    ts = _finite_float(message.get("ts"))
+    seq = message.get("seq")
+    now_value = _finite_float(now)
+    skew = _finite_float(max_skew)
+    if ts is None or now_value is None or skew is None or skew < 0 \
+            or not _valid_seq(seq, 1):
+        raise HeartbeatError("heartbeat timestamp or sequence is invalid")
+    if abs(now_value - ts) > skew:
         raise HeartbeatError("heartbeat timestamp outside allowed skew")
-    if seq < 1:
-        raise HeartbeatError("heartbeat sequence is invalid")
     status = message.get("status")
     if not isinstance(status, dict):
         raise HeartbeatError("heartbeat status must be an object")
+    if not _strict_json_ok(status):
+        raise HeartbeatError("heartbeat status is invalid")
     return {"node_id": node_id, "ts": ts, "seq": seq, "status": status, "mac": mac}
 
 
 def classify_peer(last_ts, now, interval, miss_threshold, down_threshold) -> str:
     if last_ts is None:
         return "unknown"
+    values = [_finite_float(v) for v in
+              (last_ts, now, interval, miss_threshold, down_threshold)]
+    if any(v is None for v in values):
+        # NaN comparisons are all False, which used to classify a peer
+        # with a NaN timestamp healthy at any age. Fail closed instead.
+        return "down"
+    last_ts, now, interval, miss_threshold, down_threshold = values
+    if interval <= 0 or miss_threshold < 0 or down_threshold < 0:
+        return "down"
     age = now - last_ts
     if age >= interval * down_threshold:
         return "down"
@@ -109,16 +201,19 @@ class FileTransport:
     def publish(self, message):
         self._ensure()
         path = self.dir / f"{self.node_id}.json"
-        atomic_write_text(path, json.dumps(message, sort_keys=True) + "\n")
+        atomic_write_text(path, json.dumps(message, sort_keys=True,
+                                           allow_nan=False) + "\n")
 
     def fetch_peer(self):
         path = self.dir / f"{self.peer_id}.json"
-        if path.is_symlink() or not path.is_file():
+        raw = _read_bounded_regular(path, MAX_BODY)
+        if raw is None:
             return None
         try:
-            return json.loads(path.read_text())
-        except (OSError, ValueError):
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
             return None
+        return data if isinstance(data, dict) else None
 
 
 class Heartbeat:
@@ -167,28 +262,47 @@ class Heartbeat:
         return directory / f"heartbeat-state-{self.h['node_id']}.json"
 
     def _load_state(self):
-        path = self._state_path()
-        if path.is_symlink() or not path.is_file():
+        # Corrupt state is ignored field-by-field, never crashes startup
+        # and never installs NaN/negative/huge high-water marks. Salvaging
+        # per field means a corrupt peer_ts cannot clear the persisted
+        # takeover_disabled split-brain guard.
+        raw = _read_bounded_regular(self._state_path(), MAX_STATE_BYTES)
+        if raw is None:
             return
         try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
             return
         if not isinstance(data, dict):
             return
-        try:
-            self.seq = max(self.seq, int(data.get("seq", 0)))
-            self.last_peer_seq = int(data.get("peer_seq", 0))
-            ts = data.get("peer_ts")
-            self.last_peer_ts = None if ts is None else float(ts)
-            self.takeover_disabled = bool(data.get("takeover_disabled"))
-            self.peer_role_verified = bool(data.get("peer_role_verified"))
-            self.takeover_done = bool(data.get("takeover_done"))
-            role = data.get("peer_role")
-            if isinstance(role, dict):
-                self.last_peer_status = role
-        except (TypeError, ValueError):
-            return
+        if _valid_seq(data.get("seq"), 0):
+            self.seq = max(self.seq, data["seq"])
+        if _valid_seq(data.get("peer_seq"), 0):
+            self.last_peer_seq = data["peer_seq"]
+        peer_ts = _finite_float(data.get("peer_ts"))
+        if peer_ts is not None and 0 <= peer_ts <= _MAX_PEER_TS:
+            try:
+                now = _finite_float(self.clock())
+            except Exception:
+                now = None
+            skew = _finite_float(self.h.get("max_skew_seconds", 60))
+            if skew is None or skew < 0:
+                skew = 60.0
+            # A peer_ts ahead of the local clock (beyond skew) would pin
+            # the peer healthy until real time catches up; drop it. A
+            # fresh heartbeat re-establishes liveness.
+            if now is None or peer_ts <= now + skew:
+                self.last_peer_ts = peer_ts
+        # bool() is the fail-closed direction for these two guards: a
+        # corrupt truthy value keeps takeover disabled / not re-run.
+        self.takeover_disabled = bool(data.get("takeover_disabled"))
+        self.takeover_done = bool(data.get("takeover_done"))
+        # ...while peer_role_verified enables takeover, so only an exact
+        # JSON true counts.
+        self.peer_role_verified = data.get("peer_role_verified") is True
+        role = data.get("peer_role")
+        if isinstance(role, dict) and _strict_json_ok(role):
+            self.last_peer_status = role
 
     def _save_state(self):
         # Snapshot and replace under one lock so a slower saver can never
@@ -204,7 +318,8 @@ class Heartbeat:
                 "takeover_done": self.takeover_done,
                 "peer_role": self.last_peer_status,
             }
-            data = (json.dumps(payload, sort_keys=True) + "\n").encode()
+            data = (json.dumps(payload, sort_keys=True, allow_nan=False)
+                    + "\n").encode()
             fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
             try:
                 os.fchmod(fd, 0o600)
@@ -263,7 +378,7 @@ class Heartbeat:
                     return None
                 try:
                     return json.loads(self.rfile.read(length))
-                except (ValueError, UnicodeDecodeError):
+                except (ValueError, RecursionError):
                     return None
 
             def _send(self, status, obj):
@@ -340,8 +455,11 @@ class Heartbeat:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(req, timeout=min(5, self.h["interval_seconds"])) as resp:
-                raw = json.loads(resp.read(MAX_BODY))
-        except (OSError, ValueError, urllib.error.URLError):
+                body = resp.read(MAX_BODY + 1)
+                if len(body) > MAX_BODY:
+                    return None
+                raw = json.loads(body)
+        except (OSError, ValueError, RecursionError, urllib.error.URLError):
             return None
         try:
             return decode_message(

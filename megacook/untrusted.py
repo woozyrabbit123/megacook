@@ -12,12 +12,18 @@ END = "MEGACOOK_UNTRUSTED_DATA>>>"
 # it as the delimiter: zero-width/format controls (incl. bidi marks and
 # isolates, deprecated format chars), BOM, soft hyphen, combining
 # grapheme joiner, Arabic letter mark, Mongolian vowel separator,
-# variation selectors (incl. supplementary) and interlinear annotation
-# anchors.  Only widens the delimiter gap/probe; prose and emoji VS16
-# outside a delimiter look-alike are untouched.
+# variation selectors (incl. supplementary), interlinear annotation
+# anchors, Unicode tags (U+E0001, U+E0020-U+E007F) and every remaining
+# Cf format mark (Arabic/Egyptian format marks, shorthand/musical
+# format controls).  Only widens the delimiter gap/probe; prose and
+# emoji VS16 outside a delimiter look-alike are untouched.
 _INVISIBLE = ("\u00ad\u034f\u061c\u180e"
+              "\u0600-\u0605\u06dd\u070f\u0890\u0891\u08e2"
               "\u200b-\u200f\u202a-\u202e\u2060-\u206f"
               "\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+              "\U000110bd\U000110cd\U00013430-\U0001343f"
+              "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+              "\U000e0001\U000e0020-\U000e007f"
               "\U000e0100-\U000e01ef")
 _INVISIBLE_RE = re.compile("[" + _INVISIBLE + "]")
 # Lone surrogates (what json.loads yields from a client "\ud800" escape)

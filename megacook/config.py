@@ -420,6 +420,16 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("prefix_guard.enabled must be boolean")
         cfg["prefix_guard"] = pg
 
+        st = cfg.get("structured")
+        if st is None:
+            st = {}
+        if not isinstance(st, dict):
+            raise ConfigError("structured must be a table")
+        st.setdefault("strict", False)
+        if not isinstance(st["strict"], bool):
+            raise ConfigError("structured.strict must be boolean")
+        cfg["structured"] = st
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -502,6 +512,24 @@ def validate(cfg: dict) -> dict:
                 _int(m, "daily")
                 if "training" in m and not isinstance(m["training"], bool):
                     raise ConfigError(f"{name}/{m['id']}: training must be boolean")
+                if "capabilities" in m:
+                    caps = m["capabilities"]
+                    known = ("tools", "json_object", "json_schema")
+                    if isinstance(caps, list):
+                        if (any(c not in known for c in caps)
+                                or len(set(caps)) != len(caps)):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities must be a list drawn "
+                                f"from {', '.join(known)} with no duplicates")
+                    elif isinstance(caps, dict):
+                        if (any(k not in known for k in caps)
+                                or any(not isinstance(v, bool) for v in caps.values())):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities table keys must be "
+                                f"drawn from {', '.join(known)} with boolean values")
+                    else:
+                        raise ConfigError(
+                            f"{name}/{m['id']}: capabilities must be a list or a table")
                 trains = TRAINING_MODELS.get(name, frozenset())
                 if m["id"] in trains and m.get("training") is not True:
                     raise ConfigError(

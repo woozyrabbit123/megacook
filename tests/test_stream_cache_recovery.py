@@ -305,3 +305,40 @@ def test_concurrent_follower_gets_leader_failure(cached, upstream):
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert "error" in outcome
+
+
+def test_strict_stream_with_cache_and_recovery_enabled(cached, upstream, cfg):
+    # Merge regression (#269 x #270): a strict structured stream is buffered
+    # and validated upstream, then cached/coalesced by ManagedStream.
+    # Recovery must not append an unvalidated continuation, an invalid
+    # buffered stream must never be emitted or cached, and the validated
+    # answer replays from cache without another upstream call.
+    cfg["cache"]["recover_streams"] = True
+    cfg["structured"] = {"strict": True}
+    router = cached
+    schema = {"type": "object",
+              "properties": {"name": {"type": "string"}},
+              "required": ["name"], "additionalProperties": False}
+    body = request("strict-stream", stream=True, response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "who", "schema": schema}})
+    headers = {**AGENT, "x-megacook-content-source": "code"}
+
+    def events(content):
+        return {"events": [
+            {"choices": [{"index": 0, "delta": {"content": content},
+                          "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            "[DONE]",
+        ]}
+
+    upstream.responses["groq"] = [events('{"age": 36}'), events('{"name": "Ada"}')]
+    _, stream = router.complete(body, headers=headers)
+    text = text_of(list(stream))
+    assert json.loads(text) == {"name": "Ada"}
+    assert len(upstream.calls) == 2  # invalid attempt + one repair, no recovery
+    # Validated answer is cached under the strict gate and replays.
+    _, stream2 = router.complete(body, headers=headers)
+    assert json.loads(text_of(list(stream2))) == {"name": "Ada"}
+    assert router.last_flags["cache"] == "hit"
+    assert len(upstream.calls) == 2

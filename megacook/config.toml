@@ -103,6 +103,26 @@ keep_fields = []
 [prefix_guard]
 enabled = true
 
+# Strict structured-output validation (opt-in, default off; per-request
+# override with the x-megacook-strict-output: true|false header). When strict,
+# answers to json_object / json_schema / tool requests are validated (schema
+# subset: type, properties, required, additionalProperties, items, enum,
+# anyOf, minimum/maximum, min/maxLength; tool-call names and arguments too).
+# A single surrounding Markdown fence is stripped deterministically; otherwise
+# the router makes at most one repair attempt on the same model, then fails
+# over to another eligible free model (never cohere), within
+# limits.max_attempts_per_task, every attempt reserving quota. Still invalid
+# answers return 502 invalid_model_output and are never cached. Strict
+# streams are buffered and validated before anything is emitted; non-strict
+# streams stay unbuffered. A refused send tool is never repaired or retried.
+# Models may declare capabilities (tools, json_object, json_schema) so auto
+# requests skip models explicitly marked as lacking one; undeclared models
+# keep current behaviour. Example, inside a [[providers.<name>.models]] entry:
+#   capabilities = ["tools", "json_object"]            # json_schema lacking
+#   capabilities = { tools = true, json_schema = false }
+[structured]
+strict = false
+
 # Optional per-role caps (role = X-Megacook-Task header value).
 # [roles.research]
 # max_output_tokens = 4096

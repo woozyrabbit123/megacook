@@ -252,11 +252,11 @@ def _additions_report(provider_rows: list, gpu: dict) -> list:
         keys_now = f"free lanes ready: {', '.join(routable)}" if routable else "no free key configured yet"
     keys_item = {"name": "free_keys", "status": "info",
                  "connected_now": keys_now,
-                 "unlocks": "more free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet); a trial credit or paid key is never required"}
+                 "unlocks": "more free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet); paid keys are refused by policy"}
 
     paid_item = {"name": "paid_key", "status": "info",
-                 "connected_now": "none (not required; zero-cost mode never required)",
-                 "unlocks": "a trial credit or paid key -> optional booster lane, never required"}
+                 "connected_now": "none (not required; paid providers are refused by policy)",
+                 "unlocks": "nothing — paid providers are hard-denied on the free allowlist, never used"}
 
     node_item = {"name": "another_machine", "status": "info",
                  "connected_now": "not yet wired",
@@ -350,8 +350,9 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
                            if r["enabled"] and not r["allowed"] and not r["paid_blocked"]]
     local = _local_model_for_gpu(gpu)
     local_available = bool(local["recommended"])
-    # A local model is only a £0 lane when a GPU is present AND fits a local tier.
-    free_lane = bool(routable_free) or local_available
+    # Only a routable free provider key is an active £0 lane: no local model is
+    # wired into Router.models(), so a GPU alone cannot answer a request yet.
+    free_lane = bool(routable_free)
     requires_paid = bool(paid_enabled) or bool(enabled_not_allowed)
 
     if requires_paid:
@@ -365,19 +366,22 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
         status = "fail"
     elif free_lane:
         names = [r["name"] for r in routable_free]
-        if names and local_available:
-            reason = f"free lane ready ({', '.join(names)}; local GPU also available)"
-        elif names:
-            reason = f"free lane ready ({', '.join(names)})"
+        if local_available:
+            reason = f"free lane ready ({', '.join(names)}; local GPU also detected)"
         else:
-            reason = "local GPU available for a local model lane (no paid key required)"
+            reason = f"free lane ready ({', '.join(names)})"
         verdict = "READY"
         status = "ok"
     else:
         if gpu.get("available"):
-            reason = f"GPU present but fits no local model tier ({local['note']}); no free key yet - megacook starts and queues"
+            gpu_note = (f"GPU fits a local model tier ({local['note']}), but no local model lane is wired into the router"
+                        if local_available
+                        else f"GPU present but fits no local model tier ({local['note']})")
+            reason = (f"{gpu_note}; no free key yet - megacook starts, but requests are refused "
+                      "until a free key is configured")
         else:
-            reason = "no free key yet — megacook starts and queues"
+            reason = ("no free key yet — megacook starts, but requests are refused "
+                      "until a free key is configured")
         verdict = "WARN"
         status = "warn"
 

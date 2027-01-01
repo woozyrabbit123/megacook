@@ -464,7 +464,7 @@ def test_zero_cost_warn_when_no_free_key(tmp_path):
     assert z["ok"] is True  # verdict itself is not a FAIL
     assert z["requires_paid"] is False
     assert "no free key yet" in z["reason"]
-    assert "megacook starts and queues" in z["reason"]
+    assert "megacook starts, but requests are refused" in z["reason"]
     row = _rows(report, "zero_cost.mode")[0]
     assert row["status"] == "warn"
     # the shipped default template is still £0-valid even with no keys configured
@@ -493,16 +493,20 @@ def test_zero_cost_fail_when_paid_provider_enabled(tmp_path):
     assert "paid provider enabled" in row["detail"]
 
 
-def test_zero_cost_ready_with_local_gpu_only(tmp_path):
-    # No free provider key, but a local GPU is present -> local model lane is available.
+def test_zero_cost_warn_with_local_gpu_only(tmp_path):
+    # A local GPU can size a tier, but no local model lane is wired into the router
+    # and there is no free key -> WARN, never READY (requests would 403 task_class_refused).
     report = doctor.run_doctor(
         config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
         gpu_probe=_fake_gpu)
     z = report["zero_cost"]
-    assert z["verdict"] == "£0 mode: READY"
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["status"] == "warn"
+    assert z["ready"] is False
     assert z["local_model_available"] is True
     assert z["requires_paid"] is False
-    assert "local GPU" in z["reason"]
+    assert "no local model lane is wired into the router" in z["reason"]
+    assert "requests are refused" in z["reason"]
 
 
 def test_zero_cost_warn_on_gpu_below_local_tier(tmp_path):
@@ -589,8 +593,10 @@ def test_additions_block_content(tmp_path):
     assert "groq" in keys["connected_now"]  # reported as ready now
     assert "extra free lanes" in keys["unlocks"]
     paid = adds[2]
-    assert "never required" in paid["connected_now"]
-    assert "optional booster lane, never required" in paid["unlocks"]
+    assert "refused by policy" in paid["connected_now"]
+    assert "hard-denied" in paid["unlocks"]
+    assert "booster" not in paid["unlocks"]
+    assert "trial credit" not in keys["unlocks"]
     node = adds[3]
     assert "not yet wired" in node["connected_now"]
     assert "not yet wired" in node["unlocks"]
@@ -623,7 +629,8 @@ def test_render_shows_zero_cost_and_additions(tmp_path):
     assert "ADDITIONS (connected now -> what it unlocks)" in text
     assert "walk-up" in text
     assert "not yet wired" in text
-    assert "optional booster lane, never required" in text
+    assert "paid providers are hard-denied" in text
+    assert "optional booster lane" not in text
     assert "worker plan" in text
 
 

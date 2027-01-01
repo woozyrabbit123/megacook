@@ -59,6 +59,7 @@ class FakeCDP:
         self._targets = list(targets or [])
         self._new = new
         self.new_target_calls = []
+        self.closed_targets = []
 
     def version(self):
         return self.version_info
@@ -69,6 +70,9 @@ class FakeCDP:
     def new_target(self, url="about:blank"):
         self.new_target_calls.append(url)
         return self._new or {}
+
+    def close_target(self, target_id):
+        self.closed_targets.append(target_id)
 
 
 def _driver_with(monkeypatch, fake_cdp, ready_timeout=1.0):
@@ -161,7 +165,9 @@ class NavTab:
         self.closed = True
 
 
-def test_ensure_tab_prefers_exact_base_url(monkeypatch):
+def test_ensure_tab_opens_fresh_target_and_leaves_existing_tabs_alone(monkeypatch):
+    # Existing tabs (conversation or base URL) may hold user state/drafts and
+    # are never reused or navigated; a fresh target is opened instead.
     NavTab.instances = []
     monkeypatch.setattr(seats, "Tab", NavTab)
     seen_wait = {}
@@ -171,67 +177,68 @@ def test_ensure_tab_prefers_exact_base_url(monkeypatch):
         return {"ready": True, "composer": True}
 
     monkeypatch.setattr(seats.reader, "wait_ready", fake_wait_ready)
-    fake_cdp = FakeCDP(targets=[
-        {"id": "old", "url": "https://chatgpt.com/c/old",
-         "webSocketDebuggerUrl": "ws://127.0.0.1:9222/old"},
-        {"id": "base", "url": "https://chatgpt.com/",
-         "webSocketDebuggerUrl": "ws://127.0.0.1:9222/base"},
-    ])
+    fake_cdp = FakeCDP(
+        targets=[
+            {"id": "old", "url": "https://chatgpt.com/c/old",
+             "webSocketDebuggerUrl": "ws://127.0.0.1:9222/old"},
+            {"id": "base", "url": "https://chatgpt.com/",
+             "webSocketDebuggerUrl": "ws://127.0.0.1:9222/base"},
+        ],
+        new={"id": "fresh", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/fresh"})
     drv = _driver_with(monkeypatch, fake_cdp, ready_timeout=5.0)
     tab = drv.ensure_tab("chatgpt")
-    assert tab.ws_url == "ws://127.0.0.1:9222/base"
-    assert tab.target_id == "base"
+    assert fake_cdp.new_target_calls == ["https://chatgpt.com/"]
+    assert tab.ws_url == "ws://127.0.0.1:9222/fresh"
+    assert tab.target_id == "fresh"
     assert tab.navigated == ["https://chatgpt.com/"]
+    assert [t.ws_url for t in NavTab.instances] == ["ws://127.0.0.1:9222/fresh"]
     assert seen_wait["tab"] is tab and seen_wait["timeout"] == 5.0
-    assert fake_cdp.new_target_calls == []
+    drv.release_tab(tab)
+    assert tab.closed is True
+    assert fake_cdp.closed_targets == ["fresh"]
     drv.close()  # no-op, returns None
 
 
-def test_ensure_tab_falls_back_to_first_match_and_new_target(monkeypatch):
+def test_ensure_tab_new_target_per_surface(monkeypatch):
     NavTab.instances = []
     monkeypatch.setattr(seats, "Tab", NavTab)
     monkeypatch.setattr(seats.reader, "wait_ready", lambda tab, timeout=0: {"ready": True})
 
-    fake_cdp = FakeCDP(targets=[
-        {"id": "old", "url": "https://chatgpt.com/c/old",
-         "webSocketDebuggerUrl": "ws://127.0.0.1:9222/old"},
-    ])
+    fake_cdp = FakeCDP(targets=[], new={"id": "new1",
+                                        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/new1"})
     drv = _driver_with(monkeypatch, fake_cdp)
-    tab = drv.ensure_tab("chatgpt")
-    assert tab.ws_url == "ws://127.0.0.1:9222/old" and tab.target_id == "old"
-
-    fake_cdp2 = FakeCDP(targets=[], new={"id": "new1",
-                                          "webSocketDebuggerUrl": "ws://127.0.0.1:9222/new1"})
-    drv2 = _driver_with(monkeypatch, fake_cdp2)
-    tab2 = drv2.ensure_tab("grok")
-    assert fake_cdp2.new_target_calls == ["https://grok.com/"]
-    assert tab2.ws_url == "ws://127.0.0.1:9222/new1" and tab2.target_id == "new1"
-    assert tab2.navigated == ["https://grok.com/"]
+    tab = drv.ensure_tab("grok")
+    assert fake_cdp.new_target_calls == ["https://grok.com/"]
+    assert tab.ws_url == "ws://127.0.0.1:9222/new1" and tab.target_id == "new1"
+    assert tab.navigated == ["https://grok.com/"]
 
 
-def test_ensure_tab_error_paths_close_tab(monkeypatch):
+def test_ensure_tab_error_paths_close_tab_and_target(monkeypatch):
     NavTab.instances = []
     monkeypatch.setattr(seats, "Tab", NavTab)
 
-    fake_cdp = FakeCDP(targets=[{"id": "x", "url": "https://chatgpt.com/"}])
+    fake_cdp = FakeCDP(new={"id": "x"})
     drv = _driver_with(monkeypatch, fake_cdp)
     with pytest.raises(TransportError, match="no webSocketDebuggerUrl"):
         drv.ensure_tab("chatgpt")
+    assert fake_cdp.closed_targets == ["x"]
 
-    fake_cdp2 = FakeCDP(targets=[{"id": "y", "url": "https://chatgpt.com/",
-                                   "webSocketDebuggerUrl": "ws://127.0.0.1:9222/y"}])
+    fake_cdp2 = FakeCDP(new={"id": "y",
+                             "webSocketDebuggerUrl": "ws://127.0.0.1:9222/y"})
     drv2 = _driver_with(monkeypatch, fake_cdp2)
     monkeypatch.setattr(seats.reader, "wait_ready",
                         lambda tab, timeout=0: {"ready": False, "reason": "login-wall"})
     with pytest.raises(TransportError, match="chatgpt: login-wall"):
         drv2.ensure_tab("chatgpt")
     assert NavTab.instances[-1].closed is True
+    assert fake_cdp2.closed_targets == ["y"]
 
     monkeypatch.setattr(seats.reader, "wait_ready",
                         lambda tab, timeout=0: {"ready": False})
     with pytest.raises(TransportError, match="chatgpt: not-ready"):
         drv2.ensure_tab("chatgpt")
     assert NavTab.instances[-1].closed is True
+    assert fake_cdp2.closed_targets == ["y", "y"]
 
 
 # ---------------------------------------------------------------------------

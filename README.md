@@ -604,7 +604,65 @@ only, clamped by `queue_max_wait_seconds` (it needs `queue_max_wait_seconds > 0`
 Privacy and policy refusals are never queued: a private request with no local model is
 still refused immediately. If the task's own attempt budget is already spent there is no
 point waiting: the call is refused at once with the same 503 queue error and
-`Retry-After`.
+`Retry-After`. Queued waiters are admitted by priority (below), and a client that
+disconnects while queued is removed without reserving quota.
+
+### Priority admission: reserve free quota for interactive requests
+
+Callers may send `X-Megacook-Priority: interactive|normal|background` (default
+`normal`; `roles.<role>.priority` sets a per-role default when the header is absent).
+Unknown, empty or conflicting values are a 400, never silently ignored. The response
+echoes the resolved priority as `X-Megacook-Priority`. Priority is a scheduling hint
+among trusted local callers only — it is self-asserted, like the role header, so any
+local caller can claim `interactive` — and it never bypasses quota, privacy, the
+free-model allowlist or approval checks. The kill switch is still checked first, and
+cached replays keep every existing gate.
+
+```toml
+[priority]
+interactive_reserve_fraction = 0.0   # e.g. 0.20 reserves 20% for interactive
+normal_reserve_fraction = 0.0        # additional share background cannot use
+queue_ageing_seconds = 30            # queued waiters gain a priority level this often
+low_quota_fraction = 0.10            # header remaining share = nearly exhausted
+```
+
+The reserve fractions are **opt-in (default 0)**: with no `[priority]` section,
+admission is exactly as before. When set, that fraction of each *daily* bucket
+(provider, model, neurons, monthly; not per-minute) is protected: `background` may
+not use the interactive+normal reserve, `normal` may not use the interactive reserve,
+and `interactive` may use everything. The reserve check and the quota debit happen
+in the same SQLite transaction, so concurrent background calls cannot consume the
+reserve. A background/normal call that would dip into the reserve tries the next
+eligible free lane; an explicitly pinned model does not drift. If only the reserve
+remains everywhere, the call gets 503 with code `priority_reserve`, a `Retry-After`
+header and the same number as `retry_after` in the JSON body (seconds to the earliest
+reset) — or, when queueing is enabled and the reset is within the queue bound, it
+waits in the queue. Rounding: the reserve is `floor(daily × fraction)`, at least 1
+for a positive interactive fraction on a quota of 2+, and capped at `daily - 1` so
+rounding alone never locks background out.
+
+When queueing is enabled, waiters are admitted by priority with ageing (one level
+per `queue_ageing_seconds`, FIFO within a level, so background eventually proceeds).
+A waiter whose lane is not ready does not block later waiters whose lanes are free.
+The gate is in-process only; quota correctness across processes still comes from
+SQLite. No quota is reserved while waiting.
+
+Provider rate-limit headers (Groq `x-ratelimit-*-requests/tokens`, OpenRouter
+`x-ratelimit-*`, Gemini/generic `x-ratelimit-*` and `ratelimit-*`) are parsed with
+strict bounds — malformed, negative or non-finite values are ignored — and persisted
+as one bounded row per model (per provider for OpenRouter, whose limits are shared
+by all its free models). **This feedback is on by default**
+(`low_quota_fraction = 0.10`; set it to 0 to disable): a model whose fresh headers
+say it is nearly exhausted moves later in `auto` ordering, before a 429. It is
+demote-only — headers never admit or refuse a request, an explicitly pinned model
+keeps its order, and local quota/cooldowns remain the authority.
+
+`megacook usage --json`, the usage text tables, `/stats` and `/v1/status` show a
+`priority` block: the configured fractions, remaining reserve per bucket, usage by
+priority (attempts/successes/tokens; pre-upgrade usage reports as `unknown`), and
+the persisted header view. No dashboard. Migration is additive (a `usage.priority`
+column, a bounded `priority_usage` counter table and the header table); existing
+counters are untouched.
 
 **Load spread.** `auto` requests rotate the start of the leading equal-priority group of
 free candidates (round-robin, in-process counter), so one free provider's per-minute

@@ -445,6 +445,34 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("structured.strict must be boolean")
         cfg["structured"] = st
 
+        # Priority admission (issue #246). Reserve fractions default to 0:
+        # with no [priority] section, admission is exactly as before.
+        # low_quota_fraction defaults to 0.10, so provider rate-limit
+        # header feedback (demote-only ordering) is ON by default; set it
+        # to 0 to disable. _num rejects bool/non-finite (TOML inf/nan).
+        pr = cfg.get("priority")
+        if pr is None:
+            pr = {}
+        if not isinstance(pr, dict):
+            raise ConfigError("priority must be a table")
+        pr.setdefault("interactive_reserve_fraction", 0.0)
+        pr.setdefault("normal_reserve_fraction", 0.0)
+        pr.setdefault("queue_ageing_seconds", 30.0)
+        pr.setdefault("low_quota_fraction", 0.10)
+        for key in ("interactive_reserve_fraction", "normal_reserve_fraction"):
+            _num(pr, key, 0)
+            if pr[key] >= 1:
+                raise ConfigError(f"priority.{key} must be < 1")
+        if pr["interactive_reserve_fraction"] + pr["normal_reserve_fraction"] >= 1:
+            raise ConfigError("priority reserve fractions must sum to < 1")
+        _num(pr, "low_quota_fraction", 0)
+        if pr["low_quota_fraction"] > 1:
+            raise ConfigError("priority.low_quota_fraction must be <= 1 (0 disables)")
+        _num(pr, "queue_ageing_seconds", 0, True)
+        if pr["queue_ageing_seconds"] > 300:
+            raise ConfigError("priority.queue_ageing_seconds must be <= 300")
+        cfg["priority"] = pr
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -462,6 +490,10 @@ def validate(cfg: dict) -> dict:
             if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+            if "priority" in rc and rc["priority"] not in (
+                    "interactive", "normal", "background"):
+                raise ConfigError(
+                    f"roles.{name}.priority must be interactive/normal/background")
         cfg["roles"] = roles
 
         # [local_models]: literal-loopback llama.cpp/Ollama lane. Each enabled
@@ -890,40 +922,60 @@ def _discovered_config_exists(candidate: Path) -> bool:
 
     A missing path is a normal miss; anything unreadable, dangling, looping or
     non-regular raises ConfigError instead of silently dropping a user config
-    (and with it a custom kill_switch_path).
+    (and with it a custom kill_switch_path). Intermediate components are
+    checked root-down so a dangling parent symlink cannot masquerade as ENOENT.
     """
-    try:
-        st = candidate.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as e:
-        raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
-    if stat.S_ISLNK(st.st_mode):
+    chain = [p for p in candidate.parents if str(p) != candidate.anchor]
+    chain.reverse()
+    chain.append(candidate)
+    for part in chain:
         try:
-            st = candidate.stat()
+            st = part.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
         except OSError as e:
-            raise ConfigError(f"cannot resolve config symlink {candidate}: {e}") from e
-    if not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"config candidate {candidate} is not a regular file")
-    return True
+            raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                st = part.stat()
+            except OSError as e:
+                raise ConfigError(f"cannot resolve config symlink {part}: {e}") from e
+        if part == candidate:
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"config candidate {candidate} is not a regular file")
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
 
 
 def config_path(path=None, env=None) -> Path:
     if path is not None:
         return Path(path).expanduser()
-    environ = os.environ if env is None else env
+    if env is None:
+        environ = os.environ
+        raw_home = environ.get("HOME")
+        try:
+            home = Path(raw_home) if raw_home else Path.home()
+        except RuntimeError:
+            home = None
+    else:
+        environ = env
+        raw_home = environ.get("HOME")
+        home = Path(raw_home) if raw_home else None
     override = environ.get("MEGACOOK_CONFIG")
     if override:
         return Path(override).expanduser()
     xdg_home = environ.get("XDG_CONFIG_HOME")
     candidates = []
     if xdg_home:
-        expanded = Path(xdg_home).expanduser()
-        # XDG base-directory spec: relative paths must be ignored.
+        # XDG base-directory spec: the value must be absolute; tilde and
+        # relative values are ignored, never expanded against process HOME.
+        expanded = Path(xdg_home)
         if expanded.is_absolute():
             candidates.append(expanded / "megacook" / "config.toml")
-    home = Path(environ.get("HOME") or Path.home()).expanduser()
-    candidates.append(home / ".config" / "megacook" / "config.toml")
+    if home is not None and home.is_absolute():
+        candidates.append(home / ".config" / "megacook" / "config.toml")
     for candidate in candidates:
         if _discovered_config_exists(candidate):
             return candidate

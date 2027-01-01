@@ -197,6 +197,47 @@ def test_compact_messages_keeps_tool_pair_together():
     assert estimate_request_tokens({"messages": out}) <= budget
 
 
+def test_compact_without_user_turn_never_drops_system_message():
+    # No user turn (continuation / tool-result retry): the system message is
+    # still protected, so only the assistant turn may be dropped.
+    msgs = [{"role": "system", "content": "rules"},
+            {"role": "assistant", "content": "x " * 200}]
+    out, removed_turns, removed_messages = compact_messages(
+        msgs, budget_tokens=40)
+    assert out[0] == {"role": "system", "content": "rules"}
+    assert removed_turns == 1 and removed_messages == 1
+    assert estimate_request_tokens({"messages": out}) <= 40
+
+
+def test_compact_without_user_turn_protected_too_big_returns_none():
+    # Protected content alone over budget: refuse (None) instead of
+    # returning a marker-only history stripped of its instructions.
+    msgs = [{"role": "system", "content": "s" * 600},
+            {"role": "assistant", "content": "hello"}]
+    assert compact_messages(msgs, budget_tokens=30) is None
+    assert compact_messages(
+        [{"role": "developer", "content": "d" * 600}],
+        budget_tokens=30) is None
+
+
+def test_compact_without_user_turn_keeps_late_developer_message():
+    msgs = [{"role": "assistant", "content": "x " * 200},
+            {"role": "developer", "content": "dev rules"},
+            {"role": "assistant", "content": "y " * 200}]
+    out, removed_turns, _ = compact_messages(msgs, budget_tokens=40)
+    assert {"role": "developer", "content": "dev rules"} in out
+    assert removed_turns >= 1
+    assert estimate_request_tokens({"messages": out}) <= 40
+
+
+def test_compact_without_user_turn_that_fits_is_unchanged():
+    msgs = [{"role": "system", "content": "rules"},
+            {"role": "assistant", "content": "hi"}]
+    out, removed_turns, removed_messages = compact_messages(
+        msgs, budget_tokens=100000)
+    assert out == msgs and removed_turns == 0 and removed_messages == 0
+
+
 def test_opt_in_compaction_serves_long_history(cfg, router, upstream):
     two_models(cfg, groq_context=160, gemini_context=160, compact=True)
     req = {"model": "auto", "max_tokens": 10, "messages": long_history()}

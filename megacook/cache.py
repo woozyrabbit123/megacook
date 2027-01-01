@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -279,34 +280,144 @@ class ResponseCache:
             self._load()
 
     # -- optional on-disk persistence (opt-in; separate from quota data) --
+    # A persisted record is the value plus a small {"key","expires"} wrapper,
+    # so a record file larger than max_bytes + this slack is one this cache
+    # could never have written and is not read at all.
+    _RECORD_SLACK_BYTES = 8192
+
     def _path(self, key):
         name = hashlib.sha256(str(key).encode()).hexdigest() + ".json"
         return self.directory / name
 
+    def _now(self):
+        """Finite clock reading, or None: a NaN/inf clock must neither serve
+        nor store entries (``expires <= nan`` is always False, so entries
+        would never expire)."""
+        try:
+            now = self.clock()
+        except Exception:  # noqa: BLE001 - a broken clock is a cache miss
+            return None
+        if isinstance(now, bool) or not isinstance(now, (int, float)) \
+                or not math.isfinite(now):
+            return None
+        return float(now)
+
+    def _directory_is_link(self):
+        try:
+            return stat.S_ISLNK(os.lstat(self.directory).st_mode)
+        except OSError:
+            return False
+
     def _ensure_dir(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # Refuse a planted symlink (or non-directory) at the cache path:
+        # mkdir(exist_ok=True) + chmod would otherwise follow it and
+        # chmod/write/delete through the link target.
+        try:
+            info = os.lstat(self.directory)
+        except FileNotFoundError:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            info = os.lstat(self.directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise OSError("cache directory is not a real directory")
         try:
             os.chmod(self.directory, 0o700)
         except OSError:
             pass
 
+    def _read_record(self, path):
+        """Read one record file without following planted links.
+
+        O_NOFOLLOW refuses symlinks, O_NONBLOCK keeps a planted FIFO from
+        blocking startup, fstat requires a private regular file, and the
+        read is capped at max_bytes + wrapper slack so a huge planted file
+        cannot OOM the parent.  Strict JSON: NaN/Infinity literals and
+        duplicate keys are rejected, not coerced.
+        """
+        cap = self.max_bytes + self._RECORD_SLACK_BYTES
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 \
+                    or info.st_size > cap:
+                raise ValueError("unusable cache record file")
+            chunks, total = [], 0
+            while total <= cap:
+                chunk = os.read(fd, min(65536, cap + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > cap:
+                raise ValueError("oversized cache record file")
+        finally:
+            os.close(fd)
+
+        def _reject_constant(name):
+            raise ValueError(f"non-finite JSON constant {name}")
+
+        def _reject_duplicates(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError("duplicate key in cache record")
+                obj[k] = v
+            return obj
+
+        return json.loads(b"".join(chunks).decode("utf-8"),
+                          parse_constant=_reject_constant,
+                          object_pairs_hook=_reject_duplicates)
+
     def _load(self):
-        """Load persisted entries; corrupt/expired files are discarded as misses."""
+        """Load persisted entries; anything this cache could not have
+        written is discarded as a miss (a miss is always safe)."""
         try:
             self._ensure_dir()
-            paths = sorted(self.directory.glob("*.json"))
+            paths = list(self.directory.glob("*.json"))
         except OSError:
             return
-        now = self.clock()
+        now = self._now()
+        if now is None:
+            return  # leave records for a start with a sane clock
+        # Keep only the newest max_entries records; forget the rest unread
+        # so load work/memory stay bounded however many files were planted.
+        candidates = []
         for path in paths:
             try:
-                record = json.loads(path.read_text(encoding="utf-8"))
-                key, expires, value = record["key"], float(record["expires"]), record["value"]
-                body = value.get("body") if isinstance(value, dict) else None
-                if not isinstance(key, str) or not isinstance(body, dict) \
-                        or body.get("error") or not body.get("choices") or expires <= now:
+                candidates.append((path.lstat().st_mtime, path.name, path))
+            except OSError:
+                continue
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, path in candidates[self.max_entries:]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        # Oldest first, so eviction order matches entry age.
+        for _, _, path in reversed(candidates[:self.max_entries]):
+            try:
+                record = self._read_record(path)
+                if not isinstance(record, dict):
                     raise ValueError("unusable cache record")
-                size = len(json.dumps(value, ensure_ascii=False).encode())
+                key, expires, value = record["key"], record["expires"], record["value"]
+                body = value.get("body") if isinstance(value, dict) else None
+                # Expiry must be a real finite number this cache could have
+                # written: in the future, but no further out than its own
+                # TTL (plus a second of clock granularity).  NaN/inf/string/
+                # bool expiries previously loaded and never expired.
+                if not isinstance(key, str) or not key \
+                        or path.name != self._path(key).name \
+                        or isinstance(expires, bool) \
+                        or not isinstance(expires, (int, float)) \
+                        or not math.isfinite(expires) \
+                        or not now < expires <= now + self.ttl + 1.0 \
+                        or not isinstance(body, dict) \
+                        or body.get("error") or not body.get("choices"):
+                    raise ValueError("unusable cache record")
+                size = len(json.dumps(value, ensure_ascii=False,
+                                      allow_nan=False).encode())
+                if size > self.max_bytes:
+                    raise ValueError("oversized cache record")
             except Exception:  # noqa: BLE001 - corrupt cache must never block startup
                 try:
                     path.unlink()
@@ -316,10 +427,9 @@ class ResponseCache:
             old = self._items.pop(key, None)
             if old:
                 self._bytes -= old[1]
-            self._items[key] = (expires, size, value)
+            self._items[key] = (float(expires), size, value)
             self._bytes += size
-        with self._lock:
-            self._evict(now)
+            self._evict(now)  # stay within byte/entry caps throughout load
 
     def _persist(self, key, expires, value):
         if self.directory is None:
@@ -327,12 +437,13 @@ class ResponseCache:
         try:
             self._ensure_dir()
             atomic_write_text(self._path(key), json.dumps(
-                {"key": key, "expires": expires, "value": value}, ensure_ascii=False))
-        except OSError:
+                {"key": key, "expires": expires, "value": value},
+                ensure_ascii=False, allow_nan=False))
+        except (OSError, TypeError, ValueError):
             pass  # persistence is best-effort; the in-memory entry still serves
 
     def _forget(self, key):
-        if self.directory is None:
+        if self.directory is None or self._directory_is_link():
             return
         try:
             self._path(key).unlink()
@@ -344,7 +455,7 @@ class ResponseCache:
             removed = len(self._items)
             self._items.clear()
             self._bytes = 0
-            if self.directory is not None:
+            if self.directory is not None and not self._directory_is_link():
                 try:
                     for path in self.directory.glob("*.json"):
                         try:
@@ -357,7 +468,11 @@ class ResponseCache:
             return removed
 
     def get(self, key):
-        now = self.clock()
+        now = self._now()
+        if now is None:
+            with self._lock:
+                self.misses += 1
+            return None
         with self._lock:
             item = self._items.get(key)
             if item is None:
@@ -378,9 +493,14 @@ class ResponseCache:
         body = value.get("body") if isinstance(value, dict) and isinstance(value.get("body"), dict) else value
         if not isinstance(value, dict) or not isinstance(body, dict) or body.get("error") or not body.get("choices"):
             return
-        blob = json.dumps(value, ensure_ascii=False).encode()
+        try:
+            blob = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+        except (TypeError, ValueError):
+            return  # unserialisable / non-finite bodies are never cached
         size = len(blob)
-        now = self.clock()
+        now = self._now()
+        if now is None:
+            return
         with self._lock:
             if size > self.max_bytes:
                 return
@@ -415,7 +535,9 @@ class ResponseCache:
         ttl = None if ttl_seconds is None else _validate_ttl(ttl_seconds)
         entries = None if max_entries is None else _validate_limit("max_entries", max_entries)
         nbytes = None if max_bytes is None else _validate_limit("max_bytes", max_bytes)
-        now = self.clock()
+        now = self._now()
+        if now is None:
+            raise ValueError("clock must return a finite number")
         with self._lock:
             if ttl is not None:
                 self.ttl = ttl

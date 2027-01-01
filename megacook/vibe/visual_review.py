@@ -51,6 +51,10 @@ SEVERITIES = ("blocker", "major", "minor")
 
 MAX_SPEC_CHARS = 8000
 MAX_TEXT_CHARS = 1500
+# A reviewer reply is one verdict JSON object (default max_tokens=1600);
+# 4 MiB is far above any legitimate reply and bounds what a spewing or
+# wrong service can make this process buffer inside the timeout.
+MAX_REPLY_BYTES = 4 * 1024 * 1024
 
 
 class ReviewError(RuntimeError):
@@ -154,6 +158,17 @@ def default_vision_targets(router_url: str = DEFAULT_ROUTER_URL,
 # Model calls
 # ---------------------------------------------------------------------------
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: urllib would re-send the request — including the
+    direct-Gemini ``Authorization`` key and the spec/screenshot body — to
+    whatever host the redirect names. Returning None makes urllib raise
+    HTTPError for the redirect status instead (same pattern as the router,
+    batch and health clients)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _post_chat(target: dict, messages: list, timeout: float, max_tokens: int) -> tuple[str, str]:
     """POST an OpenAI-compatible chat request; returns ``(content, model_used)``."""
     payload = {"model": target["model"], "messages": messages,
@@ -162,15 +177,26 @@ def _post_chat(target: dict, messages: list, timeout: float, max_tokens: int) ->
     headers.update(target.get("headers") or {})
     req = urllib.request.Request(target["url"], data=json.dumps(payload).encode("utf-8"),
                                  headers=headers, method="POST")
+    # ProxyHandler({}) so ambient http_proxy/https_proxy env can never route
+    # prompts/screenshots (or the direct-Gemini key) through a proxy the
+    # operator never chose for megacook.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_REPLY_BYTES + 1)
             used = resp.headers.get("X-Megacook-Model") or target["model"]
     except urllib.error.HTTPError as e:
-        # Never include the body: it can echo the spec or prompt.
+        # Never include the body: it can echo the spec or prompt. Close it
+        # without reading so an error body cannot buffer unbounded either.
+        e.close()
         raise ReviewError(f"{target['name']}: HTTP {e.code}") from e
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise ReviewError(f"{target['name']}: {type(e).__name__}") from e
+    if len(raw) > MAX_REPLY_BYTES:
+        raise ReviewError(
+            f"{target['name']}: reply too large "
+            f"(over {MAX_REPLY_BYTES} bytes, refused)")
     try:
         data = json.loads(raw)
         message = data["choices"][0]["message"]

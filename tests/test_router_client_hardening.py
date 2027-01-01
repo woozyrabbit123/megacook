@@ -170,7 +170,7 @@ def test_vibe_reply_exactly_at_cap_is_parsed(monkeypatch):
 
 
 def test_batch_over_cap_reply_refused_with_capped_read():
-    cap = batch_mod.MAX_ROUTER_RESPONSE_BYTES
+    cap = batch_mod.MAX_REPLY_BYTES
     resp = _Resp(b"x" * (cap + 100))
     client = RouterBatchClient(LOOPBACK)
     client._opener = _Opener(resp)
@@ -181,7 +181,7 @@ def test_batch_over_cap_reply_refused_with_capped_read():
 
 
 def test_batch_over_cap_error_body_not_buffered_or_leaked():
-    cap = batch_mod.MAX_ROUTER_RESPONSE_BYTES
+    cap = batch_mod.MAX_ERROR_BODY_BYTES
     secret = "TOPSECRET"
     raw = json.dumps({"error": {"code": "free_lanes_exhausted",
                                  "message": secret},
@@ -202,7 +202,7 @@ def test_batch_over_cap_error_body_not_buffered_or_leaked():
         client("prompt", "t")
     assert exc.value.status == 429
     assert secret not in str(exc.value)
-    assert read_sizes == [cap + 1]
+    assert read_sizes == [cap]
 
 
 def test_batch_small_error_body_still_parsed():

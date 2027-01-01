@@ -4,10 +4,10 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from .router import RequestError, Stream
+from .store import NodeLimitError, clean_node_capabilities
 
 log = logging.getLogger("megacook")
 
@@ -191,6 +192,8 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
             if flags.get("compaction"):
                 self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+            if flags.get("priority"):
+                self.send_header("X-Megacook-Priority", str(flags["priority"]))
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, str(value))
             self.end_headers()
@@ -230,10 +233,28 @@ def make_server(router, port=None):
             payload = {"error": {"message": str(e), "type": "megacook_error", "code": e.code}}
             extra = None
             retry_after = getattr(e, "retry_after", None)
-            if e.code == "free_lanes_exhausted_queued" and retry_after:
+            if retry_after:
+                # Any error carrying retry_after (queue exhaustion and
+                # priority_reserve alike) emits the header + body field.
                 payload["retry_after"] = retry_after
                 extra = {"Retry-After": retry_after}
             self.send_json(e.status, payload, extra_headers=extra)
+
+        def client_gone(self):
+            """Best-effort disconnect probe for a queued request (issue #246).
+
+            Only consulted while queued, before any response bytes. Any
+            probe error means "not gone": a buggy probe must never drop a
+            live client.
+            """
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(
+                    1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except (OSError, ValueError):
+                return False
 
         def do_GET(self):
             try:
@@ -351,19 +372,6 @@ def make_server(router, port=None):
             if not ok:
                 raise RequestError(403, "invalid node join token", "forbidden")
 
-        @staticmethod
-        def _json_safe_value(v):
-            """JSON-safe scalar: reject NaN/Infinity and oversized strings."""
-            if v is None or isinstance(v, bool):
-                return v
-            if isinstance(v, str):
-                return v if len(v) <= 256 else None
-            if isinstance(v, int):
-                return v if -(2 ** 63) <= v < 2 ** 63 else None
-            if isinstance(v, float):
-                return v if math.isfinite(v) else None
-            return None
-
         def _register_node(self, body):
             if not isinstance(body, dict):
                 raise RequestError(400, "request body must be a JSON object")
@@ -372,34 +380,30 @@ def make_server(router, port=None):
             if not isinstance(name, str) or not NODE_NAME_RE.fullmatch(name):
                 raise RequestError(400, "name must match [A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
             addr = body.get("addr")
-            if addr is not None and (not isinstance(addr, str) or len(addr) > 256):
-                raise RequestError(400, "addr must be a short string")
+            if addr is not None and (not isinstance(addr, str) or len(addr) > 256
+                                     or any(ord(c) < 0x20 or ord(c) == 0x7F
+                                            or 0xD800 <= ord(c) <= 0xDFFF
+                                            for c in addr)):
+                # Surrogates used to pass here then 500 in sqlite; control
+                # chars would be stored and echoed to operator terminals.
+                raise RequestError(400, "addr must be a short printable string")
             caps = body.get("capabilities")
             if caps is None:
                 caps = {}
             if not isinstance(caps, dict):
                 raise RequestError(400, "capabilities must be an object")
-            # Keep capabilities small and JSON-safe; drop non-finite numbers,
-            # NaN/Inf, nested objects and unknown keys instead of coercing them.
-            clean = {}
-            for k, v in caps.items():
-                if not isinstance(k, str) or len(k) > 64:
-                    continue
-                safe = self._json_safe_value(v)
-                if safe is not None:
-                    clean[k] = safe
-                elif isinstance(v, dict):
-                    inner = {}
-                    for ik, iv in v.items():
-                        if isinstance(ik, str) and len(ik) <= 64:
-                            isafe = self._json_safe_value(iv)
-                            if isafe is not None:
-                                inner[ik] = isafe
-                    if inner:
-                        clean[k] = inner
+            # Keep capabilities small and JSON-safe (shared cleaner with the
+            # store): drop non-finite numbers, control/surrogate strings,
+            # excess entries and oversized payloads instead of coercing them.
+            clean = clean_node_capabilities(caps)
             node_id = str(uuid.uuid4())
             token = secrets.token_urlsafe(24)
-            node = router.store.register_node(node_id, name, token, addr, clean)
+            try:
+                node = router.store.register_node(node_id, name, token, addr, clean)
+            except NodeLimitError:
+                raise RequestError(409, "node registry is full", "nodes_full") from None
+            except ValueError:
+                raise RequestError(400, "invalid node registration") from None
             node["token"] = token
             self.send_json(200, {"ok": True, "node": node})
 
@@ -410,13 +414,22 @@ def make_server(router, port=None):
             token = body.get("node_token")
             if not isinstance(token, str) or not token:
                 raise RequestError(400, "node_token is required")
+            if len(token) > 512:
+                raise RequestError(403, "invalid node token", "forbidden")
             try:
                 token.encode("utf-8")
             except UnicodeEncodeError:
                 raise RequestError(403, "invalid node token", "forbidden") from None
             return token
 
+        @staticmethod
+        def _check_node_id(node_id):
+            if not node_id or len(node_id) > 128 or "/" in node_id or any(
+                    ord(c) < 0x20 or ord(c) == 0x7F for c in node_id):
+                raise RequestError(404, "node not found", "not_found")
+
         def _heartbeat_node(self, node_id, body):
+            self._check_node_id(node_id)
             self._require_node_auth(body)
             token = self._node_token(body)
             node, status = router.store.heartbeat_node(node_id, token)
@@ -427,6 +440,7 @@ def make_server(router, port=None):
             self.send_json(200, {"ok": True, "node": node})
 
         def _delete_node(self, node_id, body):
+            self._check_node_id(node_id)
             if not isinstance(body, dict):
                 body = {}
             self._require_node_auth(body)
@@ -531,7 +545,8 @@ def make_server(router, port=None):
                     headers=self.headers,
                     task_id=self.task_header("X-Megacook-Task-Id", TASK_ID_RE),
                     role=self.task_header("X-Megacook-Task", ROLE_RE),
-                    session=self.task_header("X-Megacook-Session", TASK_ID_RE))
+                    session=self.task_header("X-Megacook-Session", TASK_ID_RE),
+                    client_gone=self.client_gone)
                 if isinstance(result, dict):
                     self.send_json(200, result, selected)
                     return
@@ -547,6 +562,8 @@ def make_server(router, port=None):
                     self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
                 if flags.get("compaction"):
                     self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
+                if flags.get("priority"):
+                    self.send_header("X-Megacook-Priority", str(flags["priority"]))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

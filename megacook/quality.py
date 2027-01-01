@@ -1,0 +1,616 @@
+"""Quality-aware routing: measured per-model, per-task-class quality scores.
+
+`auto` ranking historically used only observed success rate and latency, so a
+fast model returning plausible-but-wrong answers still counted as a success.
+This module adds a deterministic evaluation set (graded by the existing
+``evalset`` oracles, plus a tool-call oracle), a persistent score store, and
+the opt-in reordering maths used by ``[ranking] quality_aware``.
+
+Invariants:
+- Scores only ever *reorder* candidates; callers apply ``quality_order`` to
+  models that already passed every policy gate (free allowlist, privacy,
+  task-class, training-data, kill switch). Nothing here can admit a model.
+- No prompt or response text is stored: only model, category, numeric score,
+  source, case id and timestamps.
+- Evaluation calls are pinned to an explicit model through the loopback
+  router; a response served by a different model is recorded as skipped and
+  never credited to the intended model.
+- Everything is offline-testable: the eval runner takes a caller callable.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .config import state_dir
+from .evalset import EvalSetError, grade_row, validate_oracle
+from .private_fs import atomic_write_text
+
+# Eval categories are task classes (see routing.TASK_CLASSES) plus the
+# distinct tool_calling class, so scores line up with `rank --task <class>`.
+CATEGORY_ALIASES = {
+    "coding": "code",
+    "structured_extraction": "extraction",
+    "summarisation": "summarising",
+    "summarization": "summarising",
+    "tool-calling": "tool_calling",
+    "tools": "tool_calling",
+}
+_CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_CASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+
+PRIOR_QUALITY = 0.5
+PRIOR_WEIGHT = 1.0
+CATASTROPHIC_WEIGHT = 3.0
+CATASTROPHIC_MIN = 2
+CATASTROPHIC_FACTOR = 0.5
+MAX_EVENTS_PER_BUCKET = 500
+
+
+def normalize_category(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    name = value.strip().lower().replace("-", "_").replace(" ", "_")
+    name = CATEGORY_ALIASES.get(name, name)
+    return name if _CATEGORY_RE.match(name) else ""
+
+
+_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+
+# Fixed, public, deterministic checks: at least coding, structured
+# extraction, reasoning, tool calling and summarisation. Every answer is
+# graded by a deterministic oracle; no model judges another model.
+BUILTIN_CASES = [
+    {
+        "id": "code-add-function",
+        "category": "code",
+        "prompt": "Reply with only a Python function definition `def add(a, b):` "
+                  "that returns a + b. No explanation, no markdown fences.",
+        "oracle": {"type": "regex",
+                   "pattern": r"def add\(a, b\):\s*\n\s+return a \+ b"},
+    },
+    {
+        "id": "code-fix-off-by-one",
+        "category": "code",
+        "prompt": "This Python should return the last element of a list but is "
+                  "wrong: `def last(xs): return xs[len(xs)]`. Reply with only "
+                  "the corrected one-line function.",
+        "oracle": {"type": "regex",
+                   "pattern": r"def last\(xs\): return xs\[-1\]|def last\(xs\): return xs\[len\(xs\) ?- ?1\]"},
+    },
+    {
+        "id": "extract-json-fields",
+        "category": "extraction",
+        "prompt": "Extract the fields from this text as a single-line JSON object "
+                  "with keys name, age and city, and reply with only that JSON: "
+                  "'Ada Lovelace is 36 and lives in London.'",
+        "oracle": {"type": "equals",
+                   "expected": '{"name": "Ada Lovelace", "age": 36, "city": "London"}'},
+    },
+    {
+        "id": "extract-list-fields",
+        "category": "extraction",
+        "prompt": "Reply with only the comma-separated list of colours mentioned, "
+                  "in order, lowercase: 'The flag is red, white and blue, with "
+                  "a red stripe.'",
+        "oracle": {"type": "equals", "expected": "red, white, blue"},
+    },
+    {
+        "id": "reason-arithmetic",
+        "category": "reasoning",
+        "prompt": "A train travels 60 km in 45 minutes. Reply with only its speed "
+                  "in km/h as a whole number.",
+        "oracle": {"type": "equals", "expected": "80"},
+    },
+    {
+        "id": "reason-logic",
+        "category": "reasoning",
+        "prompt": "All bloops are razzies. All razzies are lazzies. Are all "
+                  "bloops lazzies? Reply with only yes or no.",
+        "oracle": {"type": "equals", "expected": "yes"},
+    },
+    {
+        "id": "tool-weather-call",
+        "category": "tool_calling",
+        "prompt": "What is the weather in Paris? Use the get_weather tool.",
+        "tools": [_TOOL],
+        "oracle": {"type": "tool_call", "name": "get_weather",
+                   "arguments": {"city": "Paris"}},
+    },
+    {
+        "id": "summarise-key-facts",
+        "category": "summarising",
+        "prompt": "Summarise in one sentence, mentioning the year, the city and "
+                  "the outcome: 'In 1969, after years of work in Houston, the "
+                  "Apollo programme landed astronauts on the Moon and returned "
+                  "them safely to Earth.'",
+        "oracle": {"type": "contains", "all": ["1969", "Houston", "Moon"]},
+    },
+]
+
+
+class QualityError(ValueError):
+    """Raised when an eval case file or quality record is invalid."""
+
+
+class EvalCallError(Exception):
+    """One evaluation call failed (quota exhaustion, router refusal, ...)."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def validate_case(case, where="case"):
+    if not isinstance(case, dict):
+        raise QualityError(f"{where}: each case must be a JSON object")
+    extra = set(case) - {"id", "prompt", "category", "oracle", "tools", "notes",
+                         "difficulty"}
+    if extra:
+        raise QualityError(f"{where}: unknown field(s) {sorted(extra)}")
+    cid = case.get("id")
+    if not isinstance(cid, str) or not _CASE_ID_RE.match(cid):
+        raise QualityError(f"{where}: id must match {_CASE_ID_RE.pattern}")
+    if not isinstance(case.get("prompt"), str) or not case["prompt"].strip():
+        raise QualityError(f"case {cid}: prompt must be a non-empty string")
+    category = normalize_category(case.get("category"))
+    if not category:
+        raise QualityError(f"case {cid}: invalid category {case.get('category')!r}")
+    oracle = case.get("oracle")
+    if isinstance(oracle, dict) and oracle.get("type") == "tool_call":
+        extra = set(oracle) - {"type", "name", "arguments"}
+        if extra:
+            raise QualityError(f"case {cid}: oracle unknown field(s) {sorted(extra)}")
+        if not isinstance(oracle.get("name"), str) or not oracle["name"]:
+            raise QualityError(f"case {cid}: tool_call oracle needs a tool name")
+        if not isinstance(oracle.get("arguments", {}), dict):
+            raise QualityError(f"case {cid}: tool_call arguments must be an object")
+    else:
+        try:
+            validate_oracle(oracle, cid)
+        except EvalSetError as exc:
+            raise QualityError(str(exc)) from exc
+    tools = case.get("tools")
+    if tools is not None and (
+            not isinstance(tools, list)
+            or any(not isinstance(t, dict) or t.get("type") != "function"
+                   for t in tools)):
+        raise QualityError(f"case {cid}: tools must be a list of function tools")
+    out = dict(case)
+    out["category"] = category
+    return out
+
+
+def load_cases(path=None, *, include_builtin=True):
+    """Built-in cases, optionally extended by a user JSONL file.
+
+    User cases use the same schema (id, prompt, category, oracle, optional
+    tools). Duplicate ids across the combined set are refused so a user file
+    cannot silently shadow a fixed check.
+    """
+    cases = []
+    seen = set()
+    if include_builtin:
+        for case in BUILTIN_CASES:
+            checked = validate_case(case)
+            checked["_builtin"] = True
+            cases.append(checked)
+            seen.add(checked["id"])
+    if path:
+        p = Path(path)
+        if not p.is_file():
+            raise QualityError(f"eval set file not found: {p}")
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise QualityError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
+            checked = validate_case(row, where=f"{p}:{lineno}")
+            if checked["id"] in seen:
+                raise QualityError(f"duplicate case id {checked['id']!r}")
+            seen.add(checked["id"])
+            cases.append(checked)
+    if not cases:
+        raise QualityError("eval set is empty")
+    return cases
+
+
+def set_fingerprint(cases) -> str:
+    payload = json.dumps(
+        [{k: c.get(k) for k in ("id", "prompt", "category", "oracle", "tools")}
+         for c in cases],
+        sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _response_message(response):
+    choices = response.get("choices") if isinstance(response, dict) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            return message
+    return {}
+
+
+def grade_response(case, response):
+    """(passed, reason, catastrophic) for one model response.
+
+    A tool-calling case answered without a valid, correctly-shaped tool call
+    is catastrophic: repeated invalid tool calls are the failure mode that
+    breaks agent loops, so they weigh more and can demote a model for that
+    task class only.
+    """
+    oracle = case["oracle"]
+    message = _response_message(response)
+    if oracle.get("type") == "tool_call":
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            return False, "no tool call returned", True
+        for call in calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict) or fn.get("name") != oracle["name"]:
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    return False, "tool call arguments are not valid JSON", True
+            if not isinstance(args, dict):
+                return False, "tool call arguments are not an object", True
+            expected = oracle.get("arguments") or {}
+            if all(args.get(k) == v for k, v in expected.items()):
+                return True, "ok", False
+            return False, "tool call arguments mismatch", True
+        return False, "wrong tool called", True
+    content = message.get("content")
+    if not isinstance(content, str):
+        content = ""
+    # grade_row expects an evalset task; difficulty is irrelevant to grading.
+    task = {"id": case["id"], "prompt": case["prompt"],
+            "category": "planning", "difficulty": "easy", "oracle": oracle}
+    ok, reason = grade_row(task, {"id": case["id"], "output": content})
+    return ok, reason, False
+
+
+class QualityStore:
+    """JSON score store: per-model, per-category events + eval completion.
+
+    Only numeric outcomes are kept — never prompt or response text.
+    """
+
+    def __init__(self, path, clock=time.time):
+        self.path = Path(path)
+        self.clock = clock
+        self._data = None
+
+    @classmethod
+    def for_config(cls, cfg, clock=time.time):
+        return cls(state_dir(cfg) / "quality.json", clock=clock)
+
+    def _load(self):
+        if self._data is None:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            scores = raw.get("scores")
+            completed = raw.get("completed")
+            self._data = {
+                "version": 1,
+                "scores": scores if isinstance(scores, dict) else {},
+                "completed": completed if isinstance(completed, dict) else {},
+            }
+        return self._data
+
+    def _save(self):
+        atomic_write_text(self.path,
+                          json.dumps(self._data, indent=2, sort_keys=True) + "\n",
+                          mkdir=True)
+
+    def record(self, model, category, score, *, source="eval", case_id=None,
+               catastrophic=False, ts=None):
+        category = normalize_category(category)
+        if not category or not isinstance(model, str) or not model:
+            raise QualityError("model and a valid category are required")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) \
+                or not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise QualityError("score must be a number in [0, 1]")
+        data = self._load()
+        bucket = data["scores"].setdefault(model, {}).setdefault(category, [])
+        event = {"ts": float(self.clock() if ts is None else ts),
+                 "score": float(score), "source": str(source)}
+        if case_id:
+            event["case_id"] = str(case_id)
+        if catastrophic:
+            event["catastrophic"] = True
+        bucket.append(event)
+        del bucket[:-MAX_EVENTS_PER_BUCKET]
+        self._save()
+        return event
+
+    def summary(self, model, category, *, now=None, half_life_seconds=604800.0,
+                min_samples=3):
+        """Decayed quality for one model/category.
+
+        Older events decay toward the neutral prior, so a stale perfect
+        record fades instead of pinning a model forever; effective_samples
+        decays with them, dropping the model back below the minimum-sample
+        gate until it is measured again.
+        """
+        category = normalize_category(category)
+        now = float(self.clock() if now is None else now)
+        half = float(half_life_seconds) if half_life_seconds else 604800.0
+        events = []
+        if category:
+            events = (self._load()["scores"].get(model) or {}).get(category) or []
+        weight = weighted = 0.0
+        catastrophic = 0
+        last_at = None
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            try:
+                ts = float(event["ts"])
+                score = float(event["score"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            w = 0.5 ** (max(0.0, now - ts) / half)
+            if event.get("catastrophic"):
+                catastrophic += 1
+                w *= CATASTROPHIC_WEIGHT
+            weight += w
+            weighted += w * min(1.0, max(0.0, score))
+            last_at = ts if last_at is None else max(last_at, ts)
+        quality = (weighted + PRIOR_WEIGHT * PRIOR_QUALITY) / (weight + PRIOR_WEIGHT)
+        samples = sum(1 for e in events if isinstance(e, dict))
+        return {
+            "model": model, "category": category,
+            "quality": round(quality, 6),
+            "samples": samples,
+            "effective_samples": round(weight, 4),
+            "catastrophic": catastrophic,
+            "last_at": last_at,
+            "sufficient": weight >= float(min_samples),
+        }
+
+    def is_completed(self, key):
+        return key in self._load()["completed"]
+
+    def mark_completed(self, key, status, *, model, case_id, category):
+        data = self._load()
+        data["completed"][key] = {
+            "status": status, "model": model, "case_id": case_id,
+            "category": normalize_category(category), "ts": float(self.clock()),
+        }
+        self._save()
+
+
+def _ranking_cfg(cfg):
+    ranking = (cfg or {}).get("ranking") or {}
+    return ranking if isinstance(ranking, dict) else {}
+
+
+def explain_order(candidates, *, category, quality_store, base_scores=None,
+                  health=None, latencies=None, availability=None, cfg=None,
+                  now=None):
+    """Rows explaining the quality-aware order for one task class.
+
+    ``candidates`` is the already-gated (provider, model) list in its
+    existing order. Availability and provider demotion stay primary (a
+    quality score never promotes a cooling/demoted lane over a healthy one);
+    within a tier, combined = base (success+latency ranking score) x health
+    factor x quality factor. Models below the minimum sample size get the
+    neutral quality factor, so they keep their existing relative order and
+    are neither promoted nor punished on thin evidence (bounded passive
+    exploration: they still serve in base order and accrue live outcomes).
+    """
+    ranking = _ranking_cfg(cfg)
+    try:
+        weight = float(ranking.get("quality_weight", 0.5))
+    except (TypeError, ValueError):
+        weight = 0.5
+    weight = min(1.0, max(0.0, weight))
+    try:
+        min_samples = float(ranking.get("quality_min_samples", 3))
+    except (TypeError, ValueError):
+        min_samples = 3.0
+    try:
+        half = float(ranking.get("quality_half_life_seconds", 604800.0))
+    except (TypeError, ValueError):
+        half = 604800.0
+    base_scores = base_scores or {}
+    health = health or {}
+    latencies = latencies or {}
+    rows = []
+    for index, (provider, mid) in enumerate(candidates):
+        model = f"{provider}/{mid}"
+        info = quality_store.summary(model, category, now=now,
+                                     half_life_seconds=half,
+                                     min_samples=min_samples)
+        quality = info["quality"] if info["sufficient"] else PRIOR_QUALITY
+        quality_factor = (1.0 - weight) + weight * quality
+        catastrophic_factor = 1.0
+        if info["sufficient"] and info["catastrophic"] >= CATASTROPHIC_MIN:
+            catastrophic_factor = CATASTROPHIC_FACTOR
+        provider_health = health.get(provider) or {}
+        health_score = provider_health.get("score", 0.8)
+        try:
+            health_score = float(health_score)
+        except (TypeError, ValueError):
+            health_score = 0.8
+        health_factor = 0.75 + 0.25 * min(1.0, max(0.0, health_score))
+        base = base_scores.get(model, 0.8)
+        try:
+            base = float(base)
+        except (TypeError, ValueError):
+            base = 0.8
+        combined = base * health_factor * quality_factor * catastrophic_factor
+        rows.append({
+            "model": model, "provider": provider, "id": mid,
+            "category": info["category"],
+            "base_score": round(base, 6),
+            "health_score": round(health_score, 6),
+            "health_factor": round(health_factor, 6),
+            "demoted": bool(provider_health.get("demoted")),
+            "available": (availability or {}).get(model, True) is not False,
+            "p50_latency_seconds": latencies.get(model),
+            "quality": info["quality"],
+            "quality_factor": round(quality_factor, 6),
+            "samples": info["samples"],
+            "effective_samples": info["effective_samples"],
+            "sufficient": info["sufficient"],
+            "catastrophic": info["catastrophic"],
+            "catastrophic_factor": catastrophic_factor,
+            "last_at": info["last_at"],
+            "combined": round(combined, 6),
+            "_index": index,
+        })
+    rows.sort(key=lambda r: (not r["available"], r["demoted"],
+                             -r["combined"], r["_index"]))
+    for row in rows:
+        del row["_index"]
+    return rows
+
+
+def quality_order(candidates, **kwargs):
+    return [(row["provider"], row["id"])
+            for row in explain_order(candidates, **kwargs)]
+
+
+def run_eval(models, cases, *, max_calls, quality_store, caller, force=False):
+    """Run cases against pinned models, resumably, under a hard call cap.
+
+    ``caller(model, case)`` returns an OpenAI-style response dict (optionally
+    with ``_megacook_model`` set from the router's X-Megacook-Model header)
+    or raises EvalCallError. Already-completed (set, model, case) triples
+    are skipped without spending a call, so a run stopped by quota
+    exhaustion or the cap resumes where it left off. A response served by a
+    different model than pinned (failover) is skipped, not credited, and not
+    marked completed, so a later resume can retry it.
+    """
+    if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
+        raise QualityError("--max-calls must be a positive integer")
+    models = list(models)
+    if not models:
+        raise QualityError("at least one --models entry is required")
+    fingerprint = set_fingerprint(cases)
+    summary = {"calls": 0, "passed": 0, "failed": 0, "skipped_completed": 0,
+               "skipped_mismatch": 0, "errors": 0, "stopped_reason": "complete",
+               "set_fingerprint": fingerprint, "results": []}
+    total = len(models) * len(cases)
+    done = 0
+    for model in models:
+        for case in cases:
+            key = f"{fingerprint}|{model}|{case['id']}"
+            if not force and quality_store.is_completed(key):
+                summary["skipped_completed"] += 1
+                done += 1
+                continue
+            if summary["calls"] >= max_calls:
+                summary["stopped_reason"] = "max_calls"
+                summary["remaining"] = total - done
+                return summary
+            summary["calls"] += 1
+            try:
+                response = caller(model, case)
+            except EvalCallError as exc:
+                summary["errors"] += 1
+                summary["stopped_reason"] = (
+                    "quota_exhausted" if exc.status in (429, 503) else "error")
+                summary["error"] = str(exc)
+                summary["remaining"] = total - done
+                return summary
+            served = None
+            if isinstance(response, dict):
+                served = response.get("_megacook_model") or response.get("model")
+            bare = model.split("/", 1)[1] if "/" in model else model
+            if served and served not in (model, bare):
+                summary["skipped_mismatch"] += 1
+                summary["results"].append(
+                    {"model": model, "case_id": case["id"],
+                     "category": case["category"], "status": "skipped_mismatch",
+                     "served_by": served})
+                done += 1
+                continue
+            passed, reason, catastrophic = grade_response(case, response)
+            quality_store.record(model, case["category"], 1.0 if passed else 0.0,
+                                 source="eval", case_id=case["id"],
+                                 catastrophic=catastrophic)
+            quality_store.mark_completed(
+                key, "passed" if passed else "failed", model=model,
+                case_id=case["id"], category=case["category"])
+            summary["passed" if passed else "failed"] += 1
+            summary["results"].append(
+                {"model": model, "case_id": case["id"],
+                 "category": case["category"],
+                 "status": "passed" if passed else "failed",
+                 "reason": reason, "catastrophic": catastrophic})
+            done += 1
+    summary["remaining"] = total - done
+    return summary
+
+
+def loopback_caller(cfg, timeout=120):
+    """Caller that pins each eval case to its model via the loopback router.
+
+    Going through the router keeps every existing gate in force (kill
+    switch, £0/free allowlist, privacy, sendguard, yes-gate): an eval call
+    is an ordinary explicit-model request for a fixed public prompt.
+    """
+    port = int(cfg["server"]["port"])
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(model, case):
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": case["prompt"]}],
+            "max_tokens": 512,
+            "temperature": 0,
+        }
+        if case.get("tools"):
+            body["tools"] = case["tools"]
+        headers = {"Content-Type": "application/json",
+                   "X-Megacook-Task": case["category"]}
+        if case.get("_builtin"):
+            # Fixed public prompts may use training-on-data free lanes.
+            headers["X-Megacook-Content-Source"] = "technical"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(body).encode(), headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode() or "{}")
+                selected = resp.headers.get("X-Megacook-Model")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:300]
+            raise EvalCallError(f"router HTTP {exc.code}: {detail}",
+                                status=exc.code) from None
+        except (OSError, ValueError) as exc:
+            raise EvalCallError(f"loopback router unreachable: {exc}") from None
+        if isinstance(payload, dict) and selected:
+            payload["_megacook_model"] = selected
+        return payload
+
+    return call

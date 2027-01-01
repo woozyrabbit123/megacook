@@ -185,10 +185,38 @@ megacook record-crash --unit megacook-router.service
 ## megacook rank
 
 `megacook rank` shows the measured model rankings. `--json` prints the ranking
-as JSON instead of a table.
+as JSON instead of a table. `--task <class>` (e.g. `code`, `extraction`,
+`reasoning`, `tool_calling`, `summarising`) explains the quality-aware order
+for that task class, showing quality, sample counts, base score, provider
+health and p50 latency per model.
 
 ```bash
 megacook rank --json
+megacook rank --task code
+```
+
+## megacook eval run
+
+`megacook eval run` measures which free models are good at each task class.
+It runs a fixed, public, deterministic eval set (coding, structured
+extraction, reasoning, tool calling and summarisation checks graded by
+deterministic oracles) through the loopback router, pinning every call to
+the named model; a response served by a different model is skipped rather
+than credited. `--max-calls` is required and caps the run; completed
+(model, case) pairs are skipped on re-run, so a run stopped by quota
+exhaustion resumes where it left off (`--force` re-runs everything).
+`--set <file.jsonl>` extends the built-in set with user cases
+(`{"id", "prompt", "category", "oracle"}` per line, optional `tools`);
+`--set-only` runs only that file. Scores are stored per model and category
+with sample counts and timestamps in the state directory; no prompt or
+response text is stored. Enable `[ranking] quality_aware` to let `auto`
+use the scores, and `[ranking] quality_live_outcomes` to let
+`POST /v1/megacook/task` outcomes (with `model` and `task_class` fields)
+update them too.
+
+```bash
+megacook eval run --models groq/openai/gpt-oss-20b --max-calls 20
+megacook eval run --models a/model,b/model --set my-cases.jsonl --max-calls 50 --json
 ```
 
 ## megacook opencode run

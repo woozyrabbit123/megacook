@@ -720,6 +720,41 @@ class Router:
             ordered = adaptive_order(self.cfg, self.store, ranked)
         return [(p, m) for p, m in ordered if (p, m) not in pinned and p != "cohere"]
 
+    def _quality_rows(self, candidates, task):
+        """Quality/health/latency explanation rows for gated candidates."""
+        from .quality import QualityStore, explain_order
+        ranking = {r["model"]: r for r in self.store.ranking(candidates)}
+        health = self.store.provider_health([p for p, _ in candidates])
+        return explain_order(
+            candidates, category=task,
+            quality_store=QualityStore.for_config(self.cfg, clock=self.store.clock),
+            base_scores={m: r["score"] for m, r in ranking.items()},
+            health=health,
+            availability={f"{p}/{m}": self.store.status(p, m)["available"]
+                          for p, m in candidates},
+            latencies={m: r["p50_latency_seconds"] for m, r in ranking.items()},
+            cfg=self.cfg, now=self.store.clock())
+
+    def _quality_order(self, candidates, task):
+        try:
+            rows = self._quality_rows(candidates, task)
+        except Exception:
+            # A damaged quality store must never break routing: fall back to
+            # the existing health/latency order.
+            log.warning("quality-aware ordering failed; using base order",
+                        exc_info=True)
+            return list(candidates)
+        return [(r["provider"], r["id"]) for r in rows]
+
+    def explain_rank(self, task):
+        """`megacook rank --task <class>` rows over all configured free models."""
+        ranked = self.resolve("auto")
+        if (self.cfg.get("routing") or {}).get("enabled", True):
+            ordered = order_for_task(self.cfg, self.store, self.models(), ranked, task)
+        else:
+            ordered = adaptive_order(self.cfg, self.store, ranked)
+        return self._quality_rows(ordered, task)
+
     def _cooling(self, provider, mid):
         """True when the provider or model is in a cooldown right now."""
         until = self.store.status(provider, mid).get("cooling_until")
@@ -950,6 +985,12 @@ class Router:
             raise RequestError(
                 403, "request refused: provider requires a non-personal content label",
                 "personal_context_refused")
+        if requested == "auto" and (self.cfg.get("ranking") or {}).get("quality_aware"):
+            # Quality scores only reorder models that already passed every
+            # policy gate above (free allowlist, privacy, task class,
+            # training-data); explicit-model requests never reach here.
+            quality_task = "tool_calling" if tools else task
+            candidates = self._quality_order(candidates, quality_task)
         if primary and retry_enabled and len(candidates) == primary and not pinned_cohere:
             # An explicitly requested model stays first; the rest of the free chain
             # follows as failover targets for a transient 429/503. They passed the

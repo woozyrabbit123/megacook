@@ -339,6 +339,20 @@ def validate(cfg: dict) -> dict:
         _num(r, "latency_penalty", 0)
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
+        # Quality-aware routing is opt-in; existing configs keep the old order.
+        r.setdefault("quality_aware", False)
+        r.setdefault("quality_min_samples", 3)
+        r.setdefault("quality_half_life_seconds", 604800.0)
+        r.setdefault("quality_weight", 0.5)
+        r.setdefault("quality_live_outcomes", False)
+        for key in ("quality_aware", "quality_live_outcomes"):
+            if not isinstance(r[key], bool):
+                raise ConfigError(f"ranking.{key} must be boolean")
+        _num(r, "quality_min_samples", 0, True)
+        _num(r, "quality_half_life_seconds", 0, True)
+        _num(r, "quality_weight", 0)
+        if r["quality_weight"] > 1:
+            raise ConfigError("ranking.quality_weight must be <= 1")
 
         ad = cfg.get("adaptive")
         if ad is None:

@@ -254,6 +254,55 @@ def _opencode(cfg, args):
     return 2
 
 
+def _eval_command(cfg, args):
+    """`megacook eval run`: pinned, capped, resumable quality measurement."""
+    from .config import check_free
+    from .quality import (QualityError, QualityStore, load_cases,
+                          loopback_caller, run_eval)
+    models = []
+    for chunk in args.models:
+        models.extend(m.strip() for m in chunk.split(",") if m.strip())
+    configured = set()
+    for name, provider in cfg["providers"].items():
+        if not provider.get("enabled", True):
+            continue
+        for spec in provider.get("models") or []:
+            if spec.get("enabled", True) and spec.get("paid") is not True:
+                check_free(name, spec, extra=cfg["providers"])
+                configured.add(f"{name}/{spec['id']}")
+    unknown = [m for m in models if m not in configured]
+    if unknown:
+        print("megacook: not configured free model(s): " + ", ".join(unknown),
+              file=sys.stderr)
+        return 2
+    if args.set_only and not args.eval_set:
+        print("megacook: --set-only requires --set <file>", file=sys.stderr)
+        return 2
+    try:
+        cases = load_cases(args.eval_set, include_builtin=not args.set_only)
+        summary = run_eval(models, cases, max_calls=args.max_calls,
+                           quality_store=QualityStore.for_config(cfg),
+                           caller=loopback_caller(
+                               cfg, timeout=cfg["server"]["timeout_seconds"]),
+                           force=args.force)
+    except (QualityError, ValueError) as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"eval: {summary['calls']} call(s), {summary['passed']} passed, "
+              f"{summary['failed']} failed, "
+              f"{summary['skipped_completed']} already done, "
+              f"{summary['skipped_mismatch']} skipped (model mismatch), "
+              f"{summary['errors']} error(s); stopped: {summary['stopped_reason']}, "
+              f"{summary['remaining']} remaining")
+        for row in summary["results"]:
+            print(f"  {row['status']:16} {row['model']} {row['case_id']} "
+                  f"({row['category']})")
+    return 0 if summary["stopped_reason"] in ("complete", "max_calls") else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
@@ -265,6 +314,22 @@ def main(argv=None):
     auto.add_argument("--once", action="store_true", help="run one cycle")
     rank = sub.add_parser("rank", help="show measured model rankings")
     rank.add_argument("--json", action="store_true")
+    rank.add_argument("--task", help="explain the quality-aware order for a task class "
+                                     "(e.g. code, extraction, reasoning, tool_calling, summarising)")
+    ev = sub.add_parser("eval", help="measure free-model quality per task class")
+    evsub = ev.add_subparsers(dest="eval_command", required=True)
+    ev_run = evsub.add_parser("run", help="run the deterministic eval set through the loopback router")
+    ev_run.add_argument("--models", action="append", required=True,
+                        help="provider/model-id to pin each call to (repeatable, comma-separated)")
+    ev_run.add_argument("--set", dest="eval_set",
+                        help="user JSONL file extending the built-in set")
+    ev_run.add_argument("--set-only", action="store_true",
+                        help="run only the --set file, without the built-in cases")
+    ev_run.add_argument("--max-calls", type=int, required=True,
+                        help="hard cap on router calls for this run (required)")
+    ev_run.add_argument("--force", action="store_true",
+                        help="re-run cases already completed for this set")
+    ev_run.add_argument("--json", action="store_true")
     sub.add_parser("stats", help="show ranking, quotas and last autoscaler decision")
     use = sub.add_parser("usage", help="show token usage per model")
     use.add_argument("--json", action="store_true")
@@ -459,6 +524,8 @@ def main(argv=None):
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)
         cfg = load(args.config)
+        if args.command == "eval":
+            return _eval_command(cfg, args)
         if args.command == "check-config":
             if cfg.get("heartbeat", {}).get("takeover_command"):
                 from .heartbeat import SPLIT_BRAIN_WARNING
@@ -568,6 +635,34 @@ def main(argv=None):
             print(f"{args.provider} hard-disable cleared")
         elif args.command == "stats":
             print(json.dumps(live_or_local(cfg, router), indent=2))
+        elif args.command == "rank" and args.task:
+            from .quality import normalize_category
+            task = normalize_category(args.task)
+            if not task:
+                print(f"megacook: invalid task class {args.task!r}", file=sys.stderr)
+                return 2
+            rows = router.explain_rank(task)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                print(f"quality-aware order for task class: {task} "
+                      f"(quality_aware={'on' if cfg['ranking'].get('quality_aware') else 'off'})")
+                print(f"{'MODEL':55} {'COMBINED':>8} {'QUALITY':>7} {'N':>4} "
+                      f"{'BASE':>6} {'HEALTH':>6} {'P50(s)':>7}  NOTES")
+                for r in rows:
+                    notes = []
+                    if not r["sufficient"]:
+                        notes.append("too few samples: existing order kept")
+                    if r["catastrophic"]:
+                        notes.append(f"catastrophic x{r['catastrophic']}")
+                    if r["demoted"]:
+                        notes.append("provider demoted")
+                    if not r["available"]:
+                        notes.append("unavailable")
+                    p50 = "-" if r["p50_latency_seconds"] is None else f"{r['p50_latency_seconds']:.3f}"
+                    print(f"{r['model']:55} {r['combined']:8.3f} {r['quality']:7.3f} "
+                          f"{r['samples']:4d} {r['base_score']:6.3f} "
+                          f"{r['health_score']:6.3f} {p50:>7}  {', '.join(notes)}")
         elif args.command == "rank":
             rows = live_or_local(cfg, router)["models"]
             if args.json:

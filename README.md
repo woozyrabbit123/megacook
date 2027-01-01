@@ -160,6 +160,17 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Quality-aware routing (opt-in).** `megacook eval run --models <provider/model> --max-calls <n>`
+  runs a fixed, public, deterministic eval set (coding, structured extraction, reasoning,
+  tool calling, summarisation; extend it with `--set <file.jsonl>`) through the loopback
+  router, pinned to each model, and grades answers with deterministic oracles — no model
+  judges another. Runs are capped by the required `--max-calls`, resumable after quota
+  exhaustion, and a response served by a different model than pinned is skipped, never
+  credited. With `[ranking] quality_aware = true`, `auto` combines the per-task-class
+  quality scores with health and latency; scores decay, models with too few samples keep
+  their existing order, and repeated invalid tool calls demote a model for tool calling
+  only. Quality only reorders models that already passed every policy gate, and
+  explicit-model requests are unchanged. `megacook rank --task <class>` explains the order.
 - **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
   and latency for the whole provider. `auto` moves a provider behind healthy free ones
   after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over

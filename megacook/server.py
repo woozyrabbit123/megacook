@@ -290,8 +290,34 @@ def make_server(router, port=None):
                 raise RequestError(400, "success must be boolean")
             if role is not None and (not isinstance(role, str) or not ROLE_RE.fullmatch(role)):
                 raise RequestError(400, "role must match [A-Za-z0-9._-]{1,32}")
+            # Optional quality feedback: only a configured free model id and a
+            # task class are accepted, and only when the owner opted in via
+            # [ranking] quality_live_outcomes. Prompt/response text is never
+            # read or stored here.
+            model = body.get("model")
+            task_class = body.get("task_class") or body.get("category") or role
+            invalid_tool_call = body.get("invalid_tool_call", False)
+            if model is not None and not isinstance(model, str):
+                raise RequestError(400, "model must be a string")
+            if not isinstance(invalid_tool_call, bool):
+                raise RequestError(400, "invalid_tool_call must be boolean")
             router.store.record_task(task_id, success, role)
-            self.send_json(200, {"ok": True, "task_id": task_id, "success": success})
+            quality_recorded = False
+            ranking = router.cfg.get("ranking") or {}
+            if model and ranking.get("quality_live_outcomes"):
+                from .quality import QualityStore, normalize_category
+                category = normalize_category(task_class)
+                known = {f"{p}/{m}" for p, m in router.models()}
+                if category and model in known:
+                    QualityStore.for_config(
+                        router.cfg, clock=router.store.clock).record(
+                        model, category, 1.0 if success else 0.0,
+                        source="live", catastrophic=invalid_tool_call)
+                    quality_recorded = True
+            payload = {"ok": True, "task_id": task_id, "success": success}
+            if model is not None:
+                payload["quality_recorded"] = quality_recorded
+            self.send_json(200, payload)
 
         def _node_join_token(self):
             if router.cfg_error:

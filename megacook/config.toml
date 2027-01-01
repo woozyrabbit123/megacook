@@ -50,6 +50,21 @@ backoff_max_seconds = 300.0
 half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
+# Quality-aware routing (opt-in): `megacook eval run` measures which free
+# models are actually good at each task class with deterministic checks, and
+# `auto` then combines those scores with health/latency for the current task
+# class. Scores only reorder models that already passed every policy gate;
+# explicit-model requests are unchanged. Models with fewer than
+# quality_min_samples (decayed) samples keep their existing order. Older
+# scores decay with quality_half_life_seconds. quality_live_outcomes also
+# lets POST /v1/megacook/task outcomes update scores (model + task_class
+# fields; no prompt/response text is stored). Explain with
+# `megacook rank --task <class>`.
+quality_aware = false
+quality_min_samples = 3
+quality_half_life_seconds = 604800.0
+quality_weight = 0.5
+quality_live_outcomes = false
 
 # Adaptive provider ordering (auto model only; free allowlist unchanged).
 # The per-provider ledger decays recent outcomes with half_life_seconds and moves

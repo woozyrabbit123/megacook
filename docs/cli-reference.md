@@ -1,10 +1,17 @@
 # CLI reference: config checks and worker fleets
 
 Configuration discovery checks an explicit `--config` path, then
-`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml`, and
+`MEGACOOK_CONFIG`, `/etc/megacook/config.toml` (the `--system` layout),
+`$XDG_CONFIG_HOME/megacook/config.toml`, and
 `~/.config/megacook/config.toml`, before falling back to the packaged config.
-The explicit and environment override paths are selected as given; the XDG and
-home locations are used when their config files exist.
+The explicit and environment override paths are selected as given and bypass
+the system layout. Otherwise the system config is probed first, fail-closed:
+if `/etc/megacook/` exists but its `config.toml` is missing, discovery raises
+instead of downgrading to a user config or the packaged config, and a
+candidate that is dangling, non-regular or blocked by a non-directory
+component likewise raises rather than falling through. The XDG and home
+locations are used when their config files exist and no system layout is
+present.
 
 ## megacook check-config
 
@@ -277,7 +284,8 @@ megacook backup
 
 `megacook router` runs the local OpenAI-compatible router. It takes no
 subcommand-specific flags; the global `--config` option selects the
-configuration file (default: XDG discovery, then the packaged config).
+configuration file (default: `/etc/megacook/config.toml` when a system layout
+exists, then XDG/home discovery, then the packaged config).
 
 ```bash
 megacook --config ~/.config/megacook/config.toml router

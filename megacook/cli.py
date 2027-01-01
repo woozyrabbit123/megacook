@@ -5,6 +5,7 @@ import sqlite3
 import fcntl
 import json
 import logging
+import math
 import os
 import sys
 import uuid
@@ -14,6 +15,37 @@ from . import __version__
 from .config import ConfigError, config_path, load, state_dir
 from .private_fs import open_private_lock
 from .store import QuotaStateError
+
+
+# Generous ceiling for CLI durations: a week.  Anything larger is a typo or
+# an attempt to defeat the bound the flag exists to enforce (and huge finite
+# values overflow time.sleep / subprocess timeouts downstream).
+_MAX_CLI_SECONDS = 7 * 24 * 3600.0
+
+
+def _seconds(*, allow_zero):
+    """argparse type for duration flags: finite, bounded seconds.
+
+    Plain ``type=float`` accepts nan/inf/1e999/1e308 and negatives; handed
+    downstream a NaN/inf timeout never fires and an inf wait deadline never
+    exhausts, silently defeating the bound.  Reject at parse time instead.
+    ``allow_zero`` preserves flags where 0 already meant "use the default"
+    or "no wait".
+    """
+    def parse(value):
+        try:
+            seconds = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"invalid seconds value: {value!r}") from None
+        low = "at least 0" if allow_zero else "greater than 0"
+        if not math.isfinite(seconds) or seconds > _MAX_CLI_SECONDS \
+                or seconds < 0 or (seconds == 0 and not allow_zero):
+            raise argparse.ArgumentTypeError(
+                f"must be {low} and at most {_MAX_CLI_SECONDS:g} seconds, "
+                f"got {value!r}")
+        return seconds
+    return parse
 
 
 def live_or_local(cfg, router):
@@ -331,6 +363,7 @@ def _batch_command(args):
     common = {}
     if getattr(args, "batch_command", None) in ("run", "resume", "document"):
         if args.concurrency < 1 or (args.max_calls is not None and args.max_calls < 1) \
+                or not math.isfinite(args.max_wait_seconds) \
                 or args.max_wait_seconds < 0:
             raise batch_mod.BatchError("--concurrency and --max-calls must be >= 1 and "
                                        "--max-wait-seconds must be >= 0")
@@ -483,7 +516,7 @@ def main(argv=None):
     nj.add_argument("router_url", help="router base URL, e.g. http://127.0.0.1:8787")
     nj.add_argument("--name", help="node name (default: hostname)")
     nj.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
-    nj.add_argument("--interval", type=float, default=30.0, help="heartbeat interval seconds")
+    nj.add_argument("--interval", type=_seconds(allow_zero=True), default=30.0, help="heartbeat interval seconds")
     nj.add_argument("--once", action="store_true", help="register and send one heartbeat, then exit")
     nl = nsub.add_parser("leave", help="remove a node registration from the router")
     nl.add_argument("router_url")
@@ -510,7 +543,7 @@ def main(argv=None):
     oc_run.add_argument("prompt")
     oc_run.add_argument("--model", help="opencode/<id> (default: next Zen free model in rotation)")
     oc_run.add_argument("--workdir", help="working directory for the worker")
-    oc_run.add_argument("--timeout", type=float, help="seconds before the worker is killed")
+    oc_run.add_argument("--timeout", type=_seconds(allow_zero=True), help="seconds before the worker is killed")
     oc_run.add_argument("--json", action="store_true", help="print the JSON result record")
     oc_pool = osub.add_parser("pool", help="drain the opencode job queue with concurrent workers")
     oc_pool.add_argument("--once", action="store_true", help="drain the queue once and exit")
@@ -577,9 +610,9 @@ def main(argv=None):
                              "instead of the free opencode worker (still sandboxed)")
     vbuild.add_argument("--model", action="append", default=None,
                         help="opencode/<free-model> to use, repeatable")
-    vbuild.add_argument("--timeout", type=float, default=900.0,
+    vbuild.add_argument("--timeout", type=_seconds(allow_zero=False), default=900.0,
                         help="per worker run timeout in seconds")
-    vbuild.add_argument("--test-timeout", type=float, default=900.0,
+    vbuild.add_argument("--test-timeout", type=_seconds(allow_zero=False), default=900.0,
                         help="per declared-test timeout in seconds")
     vbuild.add_argument("--work-root", default=None,
                         help="where task/integration worktrees live "
@@ -603,7 +636,7 @@ def main(argv=None):
         parser_.add_argument("--concurrency", type=int, default=4, help="bounded parallel calls (default: 4)")
         parser_.add_argument("--max-calls", type=int, default=max_calls_default,
                              help="maximum model calls for this batch, including retries (default: 1000)")
-        parser_.add_argument("--max-wait-seconds", type=float, default=3600.0,
+        parser_.add_argument("--max-wait-seconds", type=_seconds(allow_zero=True), default=3600.0,
                              help="overall limit for waiting out quota Retry-After (default: 3600)")
         parser_.add_argument("--new-batch", action="store_true",
                              help="discard any checkpoint and start a new batch (required after inputs change)")

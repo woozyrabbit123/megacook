@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
@@ -83,6 +84,15 @@ def _reject_constant(name):
     raise ValueError(f"non-finite JSON constant {name}")
 
 
+def _finite_float(text):
+    # parse_constant fires only for NaN/Infinity tokens; an overflow
+    # literal like 1e999 would otherwise parse silently to inf.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ScoreboardError(f"non-finite JSON number {text}")
+    return value
+
+
 def _check_depth(obj, what: str) -> None:
     stack = [(obj, 0)]
     while stack:
@@ -97,7 +107,8 @@ def _check_depth(obj, what: str) -> None:
 
 def _strict_decoder() -> json.JSONDecoder:
     return json.JSONDecoder(object_pairs_hook=_no_duplicate_keys,
-                            parse_constant=_reject_constant)
+                            parse_constant=_reject_constant,
+                            parse_float=_finite_float)
 
 
 def parse_json_answer(text, required_keys=()):
@@ -159,13 +170,21 @@ def append_row(path: Path, row: dict) -> None:
     """Append one row, refusing a planted link/non-regular scoreboard.
 
     The row is serialised (strictly) before the file is touched, so a
-    non-finite or non-dict row writes nothing. ``O_NOFOLLOW|O_NONBLOCK``
-    means a symlink is never followed and a FIFO never blocks the writer.
+    non-finite or non-dict row writes nothing. A row (or existing file
+    plus row) over ``MAX_SCOREBOARD_BYTES`` is refused before writing,
+    so append can never write a scoreboard ``read_rows`` then rejects.
+    ``O_NOFOLLOW|O_NONBLOCK`` means a symlink is never followed and a
+    FIFO never blocks the writer; a hardlinked file (``st_nlink != 1``)
+    is refused so appends cannot write into a planted target inode.
     """
     if not isinstance(row, dict):
         raise ScoreboardError("scoreboard row must be a JSON object")
     _check_depth(row, "scoreboard row")
     data = (canonical_json(row) + "\n").encode("utf-8")
+    if len(data) > MAX_SCOREBOARD_BYTES:
+        raise ScoreboardError(
+            f"scoreboard row is {len(data)} bytes, over the "
+            f"{MAX_SCOREBOARD_BYTES}-byte cap")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK
@@ -175,8 +194,16 @@ def append_row(path: Path, row: dict) -> None:
     except OSError as e:
         raise ScoreboardError(f"scoreboard {path} cannot be opened safely: {e}") from e
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ScoreboardError(f"scoreboard {path} is not a regular file")
+        if info.st_nlink != 1:
+            raise ScoreboardError(
+                f"scoreboard {path} has {info.st_nlink} links, refusing")
+        if info.st_size + len(data) > MAX_SCOREBOARD_BYTES:
+            raise ScoreboardError(
+                f"scoreboard {path} is {info.st_size} bytes; appending "
+                f"{len(data)} would exceed the {MAX_SCOREBOARD_BYTES}-byte cap")
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
@@ -241,7 +268,8 @@ def read_rows(path=None):
             continue
         try:
             row = json.loads(raw, object_pairs_hook=_no_duplicate_keys,
-                             parse_constant=_reject_constant)
+                             parse_constant=_reject_constant,
+                             parse_float=_finite_float)
         except (ValueError, RecursionError) as e:
             raise ScoreboardError(
                 f"scoreboard {path} line {lineno} is corrupt: {e}") from e

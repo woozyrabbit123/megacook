@@ -26,9 +26,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from council import common  # noqa: E402
 
 
+# A single arm of one council task cannot legitimately run for a week
+# or make a million model calls; caps keep finite per-row values from
+# summing to inf (or overflowing float conversion) in the roll-up.
+MAX_TIME_S = 7 * 24 * 3600
+MAX_CALLS_USED = 1_000_000
+
+
 def _finite_number(value) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # Ints are always finite; math.isfinite(huge_int) raises OverflowError.
+    return isinstance(value, int) or math.isfinite(value)
 
 
 def _validate_row(row, index: int) -> None:
@@ -74,15 +83,16 @@ def _validate_row(row, index: int) -> None:
         if not isinstance(calls, dict):
             bad("calls_used must be an object")
         for key, value in calls.items():
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                bad(f"calls_used.{key} must be a non-negative int")
+            if not isinstance(value, int) or isinstance(value, bool) \
+                    or not 0 <= value <= MAX_CALLS_USED:
+                bad(f"calls_used.{key} must be an int in [0, {MAX_CALLS_USED}]")
     times = row.get("time_s")
     if times is not None:
         if not isinstance(times, dict):
             bad("time_s must be an object")
         for key, value in times.items():
-            if not _finite_number(value) or value < 0:
-                bad(f"time_s.{key} must be a finite non-negative number")
+            if not _finite_number(value) or not 0 <= value <= MAX_TIME_S:
+                bad(f"time_s.{key} must be a finite number in [0, {MAX_TIME_S}]")
     models = row.get("models")
     if models is not None:
         if not isinstance(models, dict) or not all(
@@ -240,6 +250,8 @@ def build_rollup(rows):
             "falsifier_verdict": verdict or None, "arbiter_changed": changed,
         })
 
+    if not all(math.isfinite(v) for v in secs.values()):
+        raise ValueError("scoreboard time_s totals are not finite")
     n = len(scored)
     decisive = counts["council"] + counts["solo"]
 
@@ -408,7 +420,8 @@ def main(argv=None):
         print("no scoreboard rows at", args.inp, file=sys.stderr)
         return 1
     r = build_rollup(rows)
-    Path(args.json_out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
+    Path(args.json_out).write_text(
+        json.dumps(r, indent=1, allow_nan=False) + "\n", encoding="utf-8")
     Path(args.md_out).write_text(render_md(r), encoding="utf-8")
     print(render_md(r))
     return 0

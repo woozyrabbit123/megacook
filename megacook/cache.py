@@ -25,9 +25,10 @@ def cache_opt_out(body, headers) -> bool:
     """True when the caller refuses a cached answer (read or write).
 
     ``no-store`` forbids storage, ``no-cache`` demands revalidation (this
-    cache cannot revalidate, so it must not replay), and ``max-age=0``
-    declares any stored response already stale. Directives are matched as
-    whole tokens, so lookalikes such as ``x-no-cache`` do not opt out.
+    cache cannot revalidate, so it must not replay), and a zero
+    ``max-age``/``s-maxage`` declares any stored response already stale.
+    Directives are matched as whole tokens, so lookalikes such as
+    ``x-no-cache`` do not opt out.
     """
     if isinstance(body, dict) and body.get("cache") is False:
         return True
@@ -36,10 +37,16 @@ def cache_opt_out(body, headers) -> bool:
     items = {str(k).lower(): str(v) for k, v in headers.items()} if hasattr(headers, "items") else {}
     for directive in items.get("cache-control", "").lower().split(","):
         name, _, value = directive.strip().partition("=")
+        name = name.strip()
         if name in ("no-store", "no-cache"):
             return True
-        if name == "max-age" and value.strip().strip('"') == "0":
-            return True
+        # delta-seconds is numeric, so every all-zero spelling ("0",
+        # "00", quoted or not) is zero; checking the digits directly
+        # also avoids int() on an arbitrarily long header value.
+        if name in ("max-age", "s-maxage"):
+            value = value.strip().strip('"').strip()
+            if value and set(value) == {"0"}:
+                return True
     flag = items.get("x-megacook-cache", "").strip().lower()
     return flag in ("bypass", "no", "off", "0", "false", "no-store", "no-cache")
 

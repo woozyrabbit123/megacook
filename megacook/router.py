@@ -598,6 +598,7 @@ class SendToolStream:
         policy = self.router.cfg.get("security", {}).get("send_tool_policy", "enforce")
         held = []
         chunks = []
+        unparseable_held = False
         saw_done = False
         for event in self.inner:
             if policy == "off":
@@ -612,6 +613,12 @@ class SendToolStream:
                 held.append(event)
                 if obj is not None:
                     chunks.append(obj)
+                else:
+                    # Held only by the raw-substring fallback: the event
+                    # did not parse strictly, so its tool calls cannot be
+                    # checked.  It must be refused below, never forwarded
+                    # unchecked for want of assembled calls.
+                    unparseable_held = True
                 continue
             yield event
         if policy == "off":
@@ -619,7 +626,11 @@ class SendToolStream:
         if held:
             calls = assemble_tool_calls(chunks)
             patterns = self.router.cfg.get("security", {}).get("send_tool_patterns")
-            blocked = False
+            blocked = unparseable_held
+            if unparseable_held:
+                from .sendtools import alert
+                alert(self.router.send_alerts, "",
+                      "unparseable tool-call event refused")
             for call in calls:
                 name = call.get("name") or ""
                 if not is_send_tool(name, patterns):

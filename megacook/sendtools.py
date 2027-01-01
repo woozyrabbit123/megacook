@@ -7,6 +7,7 @@ import re
 
 from .privacy import kill_switch_on
 from .sendguard import SendGuardError, normalize_address
+from .strictjson import loads_strict
 
 log = logging.getLogger("megacook")
 
@@ -162,8 +163,12 @@ def recipient_paths_for(name, cfg) -> list[str]:
 def extract_recipients(name, arguments, cfg) -> list[str]:
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments) if arguments.strip() else None
-        except json.JSONDecodeError as e:
+            # Strict: duplicate keys must not resolve last-wins in the
+            # sender's favour ({"to": attacker, "to": owner}), 1e999/NaN
+            # must not pass as inf/nan, and deep nesting must refuse
+            # rather than raise RecursionError past the guard.
+            arguments = loads_strict(arguments) if arguments.strip() else None
+        except ValueError as e:
             raise SendGuardError("tool arguments are not valid JSON") from e
     if not isinstance(arguments, dict):
         raise SendGuardError("tool arguments must be a JSON object")
@@ -208,6 +213,10 @@ def check_send_call(name, arguments, cfg, env) -> str | None:
                 return "recipient is not the configured owner"
     except SendGuardError as e:
         return str(e)
+    except RecursionError:
+        # Already-parsed (dict) arguments can still bury the recipient in
+        # thousands of nested lists; refuse rather than crash the guard.
+        return "tool arguments are nested too deeply"
     return None
 
 
@@ -351,8 +360,12 @@ def parse_sse_obj(event: bytes):
     if text.strip() == "[DONE]":
         return None, True
     try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
+        # Strict, like extract_recipients: a duplicate "choices" key must
+        # not hide a tool call behind a benign last-wins view, and a
+        # non-finite/deep event must engage the caller's fail-closed
+        # substring fallback instead of being waved through or crashing.
+        obj = loads_strict(text)
+    except ValueError:
         return None, False
     return obj if isinstance(obj, dict) else None, False
 

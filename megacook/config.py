@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .local_models import normalise_section as _normalise_local_models
 from .privacy import DEFAULT_PRIVATE_PATTERNS
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
@@ -438,6 +439,57 @@ def validate(cfg: dict) -> dict:
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
         cfg["roles"] = roles
+
+        # [local_models]: literal-loopback llama.cpp/Ollama lane. Each enabled
+        # endpoint is synthesised as an anonymous provider (local, local-2, ...)
+        # plus a matching [extra_providers] entry, so every existing gate --
+        # free allowlist, privacy/private_providers, kill switch, sendguard,
+        # streaming -- applies to it unchanged. Synthesis is idempotent:
+        # providers marked local_models from a previous validate() are dropped
+        # and rebuilt, never treated as operator-defined conflicts.
+        try:
+            local = _normalise_local_models(cfg.get("local_models"))
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        cfg["local_models"] = local
+        if isinstance(cfg.get("providers"), dict):
+            for name in list(cfg["providers"]):
+                spec = cfg["providers"][name]
+                if isinstance(spec, dict) and spec.get("local_models") is True:
+                    del cfg["providers"][name]
+        if local["enabled"]:
+            if not isinstance(cfg.get("providers"), dict):
+                raise ConfigError("providers must be a table")
+            extra_raw = cfg.setdefault("extra_providers", {})
+            if not isinstance(extra_raw, dict):
+                raise ConfigError("extra_providers must be a table of provider name = base_url")
+            for ep in local["endpoints"]:
+                name = ep["provider"]
+                if name in cfg["providers"] or name in OFFICIAL or name in PAID_PROVIDERS:
+                    raise ConfigError(
+                        f"local_models: provider name {name} is already defined; "
+                        "remove the manual [providers.local] stanza")
+                if name in extra_raw and str(extra_raw[name]).rstrip("/") != ep["url"]:
+                    raise ConfigError(
+                        f"local_models: [extra_providers] {name} conflicts with "
+                        f"the local endpoint {ep['url']}")
+                extra_raw[name] = ep["url"]
+                cfg["providers"][name] = {
+                    "enabled": True,
+                    "anonymous": True,
+                    "local_models": True,
+                    "base_url": ep["url"],
+                    "max_concurrency": local["max_concurrency"],
+                    "queue_timeout_seconds": local["queue_timeout_seconds"],
+                    "recheck_seconds": local["recheck_seconds"],
+                    "timeout_seconds": local["timeout_seconds"],
+                    # A local server has no quota; the buckets exist only so
+                    # the shared consume/cooldown machinery works. They are
+                    # excluded from autoscaler capacity (remaining_capacity).
+                    "models": [{"id": mid, "free": True, "rpm": 100000,
+                                "daily": 10000000, "max_output_tokens": 8192}
+                               for mid in ep["models"]],
+                }
 
         allowed = {**OFFICIAL, **_extra_providers(cfg)}
         providers = cfg["providers"]

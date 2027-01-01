@@ -347,6 +347,25 @@ extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
 second_opinion = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
 review = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
 
+# Built-in local model lane (opt-in, off by default): a literal-loopback
+# llama.cpp/Ollama OpenAI-compatible server, no key needed. Hostnames (even
+# localhost), non-loopback addresses and cloud-backed model ids (Ollama
+# "-cloud" models) are refused. policy = "fallback" uses local after the
+# cloud free lanes; "prefer" uses it first. A request may ask for local-only
+# routing with model "local" or header x-megacook-local-only: 1; it then
+# fails without contacting a cloud provider. Private requests use this lane
+# only if "local" is also listed in security.private_providers below.
+# `megacook local discover` probes configured/standard loopback ports and
+# prints a proposed snippet; it never rewrites this file or downloads models.
+# [local_models]
+# enabled = true
+# policy = "fallback"
+# endpoints = ["http://127.0.0.1:11434/v1"]
+# models = ["llama3.1:8b"]
+# max_concurrency = 1
+# queue_timeout_seconds = 5
+# recheck_seconds = 30
+
 # Adapter commands in this file run via /bin/sh -c. The config file and its
 # directory must be owned by the operator and not group- or world-writable.
 # Keep this file out of agent-writable paths.

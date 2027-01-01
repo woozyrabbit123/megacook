@@ -323,6 +323,54 @@ def _batch_command(args):
     return 0 if summary.get("status") == "complete" else 1
 
 
+def _local_command(args):
+    """`megacook local discover`: probe loopback only, print, never write."""
+    from .local_models import STANDARD_ENDPOINTS, discover, proposed_snippet
+
+    cfg = None
+    try:
+        cfg = load(args.config)
+    except (ConfigError, OSError, ValueError) as e:
+        if getattr(args, "config", None):
+            print(f"megacook: cannot read config {args.config}: {e}", file=sys.stderr)
+            return 2
+        # No readable default config: a keyless machine can still discover
+        # a running local server on the standard loopback ports.
+    section = (cfg or {}).get("local_models") or {}
+    configured = [ep["url"] for ep in section.get("endpoints") or []
+                  if isinstance(ep, dict) and ep.get("url")]
+    endpoints = list(dict.fromkeys(configured + list(STANDARD_ENDPOINTS)))
+    timeout = args.timeout if args.timeout is not None else section.get(
+        "probe_timeout_seconds", 1)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not 0 < timeout <= 30:
+        print("megacook: --timeout must be between 0 and 30 seconds", file=sys.stderr)
+        return 2
+    try:
+        results = discover(endpoints, timeout=float(timeout))
+    except ValueError as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"endpoints": results,
+                          "proposed_config": proposed_snippet(results)}, indent=2))
+        return 0
+    if not results:
+        print("no local model server answered on the configured/standard "
+              "loopback ports (llama.cpp :8080, Ollama :11434)")
+        return 0
+    for r in results:
+        print(f"{r['url']}: " + (", ".join(r["models"]) or "no usable models"))
+        for mid in r["rejected_cloud_models"]:
+            print(f"  refused cloud-backed model: {mid}")
+    if any(r["models"] for r in results):
+        print()
+        print("Proposed config (paste into the read-only config yourself; "
+              "discover never rewrites it):")
+        print(proposed_snippet(results), end="")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
@@ -342,6 +390,13 @@ def main(argv=None):
                          help="diagnose env, keys (present/absent), providers and GPU")
     doc.add_argument("--json", action="store_true", help="print the report as redacted JSON")
     sub.add_parser("freekeys", help="list the free providers, the env var name for each and where to get a free key")
+    local = sub.add_parser("local", help="built-in local model lane (llama.cpp / Ollama)")
+    lsub = local.add_subparsers(dest="local_command", required=True)
+    ldiscover = lsub.add_parser(
+        "discover",
+        help="probe configured/standard loopback ports for local models and print a proposed config snippet (never rewrites config, never downloads models)")
+    ldiscover.add_argument("--json", action="store_true", help="print results as JSON")
+    ldiscover.add_argument("--timeout", type=float, help="per-endpoint probe timeout seconds")
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
@@ -571,6 +626,8 @@ def main(argv=None):
             from .freekeys import render_guide
             print(render_guide())
             return 0
+        if args.command == "local":
+            return _local_command(args)
         if args.command == "node":
             # Node join/leave talks to a router over HTTP; no local config required.
             return _node_command(args)

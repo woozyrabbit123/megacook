@@ -256,7 +256,7 @@ makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever
   are never printed), every inference route goes through the gateway's pinned verified
   endpoints, and the paid-spend field is populated (0 in £0 mode).
 - `£0 mode: WARN` - the proof passes but no free key is configured yet (a detected GPU
-  can size a local model tier, but no local model lane is wired into the router yet);
+  can size a local model tier; enable `[local_models]` to wire it into the router);
   megacook starts, but requests are refused until a free key is configured.
 - `£0 mode: NOT READY` - a proof check failed, with the reason: a paid or
   non-allowlisted provider/model is enabled, a paid API key name is present in the
@@ -281,8 +281,11 @@ OpenAI-compatible model is optional: it is a lane of its own, and the only lane 
 private work may use.
 
 **Adding more.** `megacook doctor` lists what each addition unlocks. A GPU is detected
-automatically and sized to a local model tier (no local model lane is wired into the
-router yet); more free keys add lanes (free first). Paid providers are hard-denied on
+automatically and sized to a local model tier (enable the opt-in `[local_models]`
+lane — literal-loopback llama.cpp/Ollama, `megacook local discover` prints a proposed
+config snippet — to route to it, as fallback or preferred, with local-only requests
+via model `local` or the `x-megacook-local-only` header); more free keys add lanes
+(free first). Paid providers are hard-denied on
 the free allowlist — a paid or trial key cannot be used as a booster. Another machine
 as a worker node is not wired to capacity yet (`megacook doctor` says "not yet wired").
 Removing any of it falls back to the same £0 mode.

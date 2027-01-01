@@ -19,6 +19,7 @@ from .context import (
 )
 from . import __version__
 from .config import ConfigError, check_free
+from .local_models import local_providers
 from .privacy import (
     agent_identity, classify_trust, content_source_label, kill_switch_on, load_denylist,
     local_only_private, no_personal_context_ok, personal_source_markers, redact_messages,
@@ -872,6 +873,10 @@ class Router:
 
     def resolve(self, requested):
         models = self.models()
+        if requested == "local":
+            # Local-only alias: every enabled local-lane model, never cloud.
+            local = local_providers(self.cfg)
+            return [(p, m) for p, m in models if p in local]
         if requested == "auto":
             ranking = self.store.ranking(models)
             return [(r["provider"], r["id"]) for r in ranking]
@@ -941,6 +946,39 @@ class Router:
             )
         return payload, neurons
 
+    def _local_only(self, headers, requested) -> bool:
+        """Local-only routing: model="local" or x-megacook-local-only: 1/true/yes.
+
+        A local-only request must fail without contacting a cloud provider.
+        An unrecognised header value is a 400, never silently ignored.
+        """
+        if requested == "local":
+            return True
+        if headers and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() == "x-megacook-local-only":
+                    v = str(value).strip().lower()
+                    if v in ("1", "true", "yes"):
+                        return True
+                    if v in ("0", "false", "no", ""):
+                        return False
+                    raise RequestError(400, "x-megacook-local-only must be 1/true/yes or 0/false/no")
+        return False
+
+    def _apply_local_policy(self, candidates):
+        """Order local-lane candidates per [local_models] policy (auto only).
+
+        fallback: local after every cloud free lane. prefer: local first.
+        Relative order within each group is preserved.
+        """
+        local = local_providers(self.cfg)
+        if not local or not any(p in local for p, _ in candidates):
+            return candidates
+        policy = (self.cfg.get("local_models") or {}).get("policy", "fallback")
+        mine = [c for c in candidates if c[0] in local]
+        rest = [c for c in candidates if c[0] not in local]
+        return mine + rest if policy == "prefer" else rest + mine
+
     def complete(self, body, headers=None, task_id=None, role=None, session=None):
         if session is None:
             session = header_session(headers)
@@ -955,8 +993,16 @@ class Router:
             requested.startswith("cohere/") or requested in {
                 m["id"] for m in self.cfg["providers"].get("cohere", {}).get("models", [])
             })
+        local_only_request = self._local_only(headers, requested)
         candidates = self._cohere_candidates(requested, self.resolve(requested))
-        if requested == "auto" and role:
+        if local_only_request:
+            local = local_providers(self.cfg)
+            candidates = [c for c in candidates if c[0] in local]
+            if not candidates:
+                raise RequestError(
+                    503, "local-only request refused: no local model lane is available",
+                    "local_model_unavailable")
+        if requested == "auto" and role and not local_only_request:
             role_model = ((self.cfg.get("roles") or {}).get(role) or {}).get("model")
             if role_model:
                 try:
@@ -1015,6 +1061,8 @@ class Router:
         candidates = [(p, m) for p, m in candidates if provider_allows(self.cfg, p, task)]
         if requested == "auto":
             candidates = self._spread(candidates, task)
+            if not local_only_request:
+                candidates = self._apply_local_policy(candidates)
         if requested != "auto" and not pinned_cohere:
             primary = len(candidates)
         if not candidates:
@@ -1081,7 +1129,8 @@ class Router:
             raise RequestError(
                 403, "request refused: provider requires a non-personal content label",
                 "personal_context_refused")
-        if primary and retry_enabled and len(candidates) == primary and not pinned_cohere:
+        if primary and retry_enabled and len(candidates) == primary and not pinned_cohere \
+                and not local_only_request:
             # An explicitly requested model stays first; the rest of the free chain
             # follows as failover targets for a transient 429/503. They passed the
             # same policy gates as the requested model just did.
@@ -1099,6 +1148,9 @@ class Router:
         use_cache = (
             bool(cache_cfg.get("enabled", True)) and not streaming
             and not cache_opt_out(body, headers) and has_agent
+            # A cached cloud answer must never satisfy a local-only request,
+            # and a local-only answer must not enter the shared cache.
+            and not local_only_request
         )
         slot = None
         ckey = None
@@ -1249,6 +1301,41 @@ class Router:
                 "free_lanes_exhausted_queued", retry_after=math.ceil(delay))
         raise RequestError(status, message, "no_free_model_available")
 
+    def _acquire_slot(self, provider, spec):
+        """Acquire the provider concurrency slot; returns (slot, admitted).
+
+        Cloud lanes never queue here (the candidate chain moves on). A local
+        server is usually single-flight, so local-lane requests queue briefly
+        (``queue_timeout_seconds``) instead of failing over instantly. The
+        wait happens outside the state lock; after acquiring, the slot is
+        re-checked against the published generation so a config reload can
+        never admit work on a stale, higher-limit semaphore.
+        """
+        queue = 0.0
+        if provider in local_providers(self.cfg):
+            try:
+                queue = max(0.0, float(spec.get("queue_timeout_seconds", 0) or 0))
+            except (TypeError, ValueError):
+                queue = 0.0
+        deadline = time.monotonic() + queue
+        while True:
+            with self._state_lock:
+                slot = self._slots.get(provider)
+                if slot is None or slot.acquire(blocking=False):
+                    return slot, True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return slot, False
+            if not slot.acquire(timeout=remaining):
+                return slot, False
+            with self._state_lock:
+                if self._slots.get(provider) is slot:
+                    return slot, True
+            slot.release()  # generation changed while queued; retry on the new slot
+            if time.monotonic() >= deadline:
+                with self._state_lock:
+                    return self._slots.get(provider), False
+
     def _attempt_pass(self, work, candidates, streaming, errors, task_id=None, role=None,
                       max_attempts=6, pinned_cohere=False, session=None, primary=0,
                       retry_pass=False):
@@ -1303,14 +1390,10 @@ class Router:
                     retryable_only = False
                     break
                 continue
-            # Pick and acquire the slot under the same lock reload_config() uses,
-            # after every path that may still skip this provider, so no early
-            # continue can leak a slot. A reload cannot land between choosing a
-            # slot and admitting the request: new work always acquires from the
-            # published generation, never an old higher-limit semaphore.
-            with self._state_lock:
-                slot = self._slots.get(provider)
-                admitted = slot is None or slot.acquire(blocking=False)
+            # Acquire after every path that may still skip this provider, so
+            # no early continue can leak a slot (see _acquire_slot for the
+            # reload-generation guarantee and local-lane queueing).
+            slot, admitted = self._acquire_slot(provider, spec)
             if not admitted:
                 errors.append(f"{provider}: concurrency limit reached")
                 continue
@@ -1348,8 +1431,9 @@ class Router:
                     # stable session id per conversation (a missing header is HTTP 400).
                     req_headers["x-opencode-session"] = opencode_session_id(work, session, task_id)
                 chat_path = spec.get("chat_path") or "/chat/completions"
+                timeout = spec.get("timeout_seconds") or self.cfg["server"]["timeout_seconds"]
                 resp = self.transport(provider, base + chat_path, payload, req_headers,
-                                      self.cfg["server"]["timeout_seconds"])
+                                      timeout)
                 status = getattr(resp, "status", 200)
                 if status != 200:
                     raise UpstreamError(status, header(resp, "Retry-After"))
@@ -1586,6 +1670,15 @@ class Router:
             if status in (400, 413, 422):
                 log.warning("%s failed: %s", model_key(provider, mid), message)
                 return message
+        if provider in local_providers(self.cfg) and status in (0, 502, 503):
+            # A stopped local server is marked down for the recheck window:
+            # later requests skip it with no added delay, and the first
+            # request after the window passively rechecks it.
+            spec = self.cfg["providers"].get(provider) or {}
+            try:
+                minimum = max(minimum, float(spec.get("recheck_seconds", 30) or 30))
+            except (TypeError, ValueError):
+                minimum = max(minimum, 30)
         delay = self.store.cool(target, retry, self.rand(), minimum)
         log.warning("%s failed: %s; %s cooling for %.1fs", model_key(provider, mid), message, target, delay)
         return message
@@ -1860,7 +1953,10 @@ def remaining_capacity(cfg, store, env=None):
     now = store.clock()
     pools = []
     a = cfg["autoscaler"]
+    local = local_providers(cfg)
     for provider, p in cfg["providers"].items():
+        if provider in local:
+            continue  # local lane has no quota and must not inflate capacity
         if not p.get("enabled", True) or not credentials(cfg, provider, env)[0]:
             continue
         bs = snap[provider]["buckets"]

@@ -29,6 +29,30 @@ command exits non-zero when a check fails.
 megacook doctor --json
 ```
 
+## megacook local discover
+
+`megacook local discover` probes only the configured `[local_models]`
+endpoints plus the standard loopback ports (Ollama `:11434`, llama.cpp
+`:8080`) with short timeouts, no redirects and no proxy, and prints the
+detected models plus a proposed `[local_models]` config snippet. It never
+rewrites the read-only config and never downloads models. Cloud-backed
+model ids (Ollama `-cloud` models) are reported as refused, never proposed.
+
+```bash
+megacook local discover
+megacook local discover --json
+```
+
+The lane itself is opt-in in config: literal loopback endpoints only
+(hostnames, even `localhost`, are refused), an explicit allowed-model list,
+and `policy = "fallback"` (local after the cloud free lanes) or `"prefer"`
+(local first). Enabled local models appear in `/v1/models` and serve JSON
+and SSE chat completions keylessly. A request can ask for local-only
+routing with model `local` or header `x-megacook-local-only: 1`; if no
+local model is available it fails without contacting a cloud provider.
+Private requests use the lane only when `local` is also listed in
+`security.private_providers`.
+
 ## megacook autoscaler
 
 `megacook autoscaler` runs the worker autoscaler loop. Each cycle reads the job

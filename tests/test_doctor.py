@@ -505,7 +505,7 @@ def test_zero_cost_warn_with_local_gpu_only(tmp_path):
     assert z["ready"] is False
     assert z["local_model_available"] is True
     assert z["requires_paid"] is False
-    assert "no local model lane is wired into the router" in z["reason"]
+    assert "enable [local_models] to wire it into the router" in z["reason"]
     assert "requests are refused" in z["reason"]
 
 

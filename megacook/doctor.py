@@ -523,8 +523,8 @@ def _zero_cost_report(provider_rows: list, gpu: dict, proof: dict) -> dict:
                            if r["enabled"] and not r["allowed"] and not r["paid_blocked"]]
     local = _local_model_for_gpu(gpu)
     local_available = bool(local["recommended"])
-    # Only a routable free provider key is an active £0 lane: no local model is
-    # wired into Router.models(), so a GPU alone cannot answer a request yet.
+    # Only a routable free provider (or an enabled [local_models] lane, which
+    # synthesises one) is an active £0 lane: a GPU alone cannot answer yet.
     free_lane = bool(routable_free)
     requires_paid = bool(paid_enabled) or bool(enabled_not_allowed)
 
@@ -548,7 +548,7 @@ def _zero_cost_report(provider_rows: list, gpu: dict, proof: dict) -> dict:
         status = "ok"
     else:
         if gpu.get("available"):
-            gpu_note = (f"GPU fits a local model tier ({local['note']}), but no local model lane is wired into the router"
+            gpu_note = (f"GPU fits a local model tier ({local['note']}); enable [local_models] to wire it into the router"
                         if local_available
                         else f"GPU present but fits no local model tier ({local['note']})")
             reason = (f"{gpu_note}; no free key yet - megacook starts, but requests are refused "

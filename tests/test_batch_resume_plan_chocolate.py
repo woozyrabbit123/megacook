@@ -59,13 +59,17 @@ def test_resume_plan_document_keys_and_error_only(tmp_path):
 
 def test_resume_plan_planted_checkpoint_sanitised(tmp_path):
     write_manifest(tmp_path, status="evil\x1b[31m" + "x" * 5000,
-                   out="o\x07" + "y" * 5000, calls_made=10 ** 30,
-                   max_calls=-1, order=['"a"', '"a"', '"c"'])
+                   out="o\x07" + "y" * 5000,
+                   order=['"a"', '"a"', '"c"'])
     plan = resume_plan(tmp_path)
     assert plan["status"] == "unknown" and len(plan["out"]) <= 512
-    assert "\x07" not in plan["out"] and plan["calls_remaining"] is None
-    assert plan["calls_made"] is None and plan["duplicate_order_entries"] == 1
+    assert "\x07" not in plan["out"]
+    assert plan["duplicate_order_entries"] == 1
     assert plan["total"] == 2 and plan["pending_ids"] == ["c"]
+    # Planted out-of-range counters are corrupt, refused fail-closed.
+    write_manifest(tmp_path, calls_made=10 ** 30, max_calls=-1)
+    with pytest.raises(BatchError):
+        resume_plan(tmp_path)
 
 
 def test_resume_plan_oversized_order_refused(tmp_path):

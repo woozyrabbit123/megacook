@@ -27,6 +27,77 @@ import re
 
 CAPABILITIES = frozenset({"tools", "json_object", "json_schema"})
 
+# Bounds on validation output. Errors drive the repair prompt (which uses
+# at most 12), so a hostile or broken completion must not be able to make
+# validation build an unbounded list of unbounded strings. Caps are
+# generous relative to that prompt; hitting one still leaves a non-empty
+# error list, so strict mode repairs/fails over exactly as before.
+MAX_VALIDATION_ERRORS = 100
+MAX_ERROR_CHARS = 500
+
+
+def _truncate(text, limit=MAX_ERROR_CHARS):
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _short_repr(value, limit=200, _depth=0):
+    """Bounded repr that never materialises a huge string.
+
+    A plain ``repr`` of a 1M-char string (or ``str`` of a 5000-digit int,
+    which also trips Python's int-to-string digit limit) would bloat or
+    crash the very error meant to report the problem.
+    """
+    if isinstance(value, str):
+        return _truncate(repr(value[:limit]), limit)
+    if isinstance(value, bool) or value is None or isinstance(value, float):
+        return repr(value)
+    if isinstance(value, int):
+        if value.bit_length() <= 256:
+            return str(value)
+        digits = int(value.bit_length() * 0.30103) + 1
+        sign = "negative " if value < 0 else ""
+        return f"<{sign}integer with about {digits} digits>"
+    if isinstance(value, (list, tuple)):
+        if _depth > 10:  # deeply nested/cyclic: never recurse unbounded
+            return "<nested list>"
+        inner = ", ".join(_short_repr(item, 60, _depth + 1)
+                          for item in value[:10])
+        if len(value) > 10:
+            inner += ", ..."
+        return _truncate(f"[{inner}]", limit)
+    if isinstance(value, dict):
+        if _depth > 10:
+            return "<nested dict>"
+        inner = ", ".join(
+            f"{_short_repr(k, 60, _depth + 1)}: "
+            f"{_short_repr(v, 60, _depth + 1)}"
+            for k, v in list(value.items())[:10])
+        if len(value) > 10:
+            inner += ", ..."
+        return _truncate("{" + inner + "}", limit)
+    return _truncate(repr(value), limit)
+
+
+def _short_name(name, limit=120):
+    """Bounded form of a (possibly huge) key/tool name for paths/errors."""
+    return _truncate(name, limit) if isinstance(name, str) else _short_repr(name, limit)
+
+
+def _add_error(errors, message):
+    """Append one bounded error unless the cap is already reached."""
+    if len(errors) < MAX_VALIDATION_ERRORS:
+        errors.append(_truncate(message))
+
+
+def _extend_errors(errors, new_errors):
+    """Extend with bounded errors up to the cap; True when cap reached."""
+    for message in new_errors:
+        if len(errors) >= MAX_VALIDATION_ERRORS:
+            return True
+        errors.append(_truncate(message))
+    return len(errors) >= MAX_VALIDATION_ERRORS
+
+
 _FENCE_RE = re.compile(r"```([A-Za-z0-9_-]*)\n(.*)\n```", re.S)
 
 # Generous for real schemas/answers (the shipped tests nest ~5 deep) while
@@ -215,16 +286,24 @@ def _type_ok(value, name) -> bool:
 
 
 def _is_number(value) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    # Ints are always finite and compare exactly against int/float bounds;
+    # math.isfinite(huge_int) would raise OverflowError converting to
+    # float, crashing validation on valid JSON such as a 400-digit integer.
+    if isinstance(value, bool):
         return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:  # huge int: finite, but not float-convertible
+    if isinstance(value, int):
         return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
-    """Validate ``value`` against the documented subset; return error strings."""
+    """Validate ``value`` against the documented subset; return error strings.
+
+    At most ``MAX_VALIDATION_ERRORS`` errors, each at most
+    ``MAX_ERROR_CHARS`` long; loops stop once the cap is reached so a huge
+    array/object/tool-call list cannot make validation do unbounded work
+    building errors nobody will read.
+    """
     errors = []
     if _budget is None:
         _budget = [MAX_SCHEMA_NODES]
@@ -237,10 +316,12 @@ def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
                 f"{MAX_SCHEMA_DEPTH} levels"]
     if not isinstance(schema, dict) or not schema:
         return errors
+    path = _truncate(path, 200) if isinstance(path, str) else "$"
 
     if "enum" in schema and isinstance(schema["enum"], list):
         if not any(_json_equal(value, option) for option in schema["enum"]):
-            errors.append(f"{path}: {_bounded_repr(value)} is not one of {_bounded_repr(schema['enum'])}")
+            _add_error(errors, f"{path}: {_short_repr(value)} is not one of "
+                               f"{_short_repr(schema['enum'])}")
             return errors
 
     any_of = schema.get("anyOf")
@@ -248,26 +329,37 @@ def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
         if not any(not validate_schema(value, sub, path, _depth + 1, _budget)
                    for sub in any_of
                    if isinstance(sub, dict)):
-            errors.append(f"{path}: does not match any of the anyOf schemas")
+            _add_error(errors, f"{path}: does not match any of the anyOf schemas")
             return errors
 
     declared = schema.get("type")
     types = declared if isinstance(declared, list) else [declared]
     types = [t for t in types if isinstance(t, str)]
     if types and not any(_type_ok(value, t) for t in types):
-        errors.append(f"{path}: expected type {'/'.join(types)}")
+        _add_error(errors, f"{path}: expected type "
+                           f"{'/'.join(_short_name(t, 60) for t in types[:10])}")
         return errors
 
     if _is_number(value):
         if _is_number(schema.get("minimum")) and value < schema["minimum"]:
-            errors.append(f"{path}: {value} is below minimum {schema['minimum']}")
+            _add_error(errors, f"{path}: {_short_repr(value)} is below minimum "
+                               f"{_short_repr(schema['minimum'])}")
         if _is_number(schema.get("maximum")) and value > schema["maximum"]:
-            errors.append(f"{path}: {value} is above maximum {schema['maximum']}")
+            _add_error(errors, f"{path}: {_short_repr(value)} is above maximum "
+                               f"{_short_repr(schema['maximum'])}")
     if isinstance(value, str):
-        if isinstance(schema.get("minLength"), int) and len(value) < schema["minLength"]:
-            errors.append(f"{path}: shorter than minLength {schema['minLength']}")
-        if isinstance(schema.get("maxLength"), int) and len(value) > schema["maxLength"]:
-            errors.append(f"{path}: longer than maxLength {schema['maxLength']}")
+        # bool is an int subclass but not a JSON number: minLength=true
+        # must not silently enforce 1 (nor maxLength=false enforce 0).
+        min_len = schema.get("minLength")
+        if isinstance(min_len, int) and not isinstance(min_len, bool) \
+                and len(value) < min_len:
+            _add_error(errors, f"{path}: shorter than minLength "
+                               f"{_short_repr(min_len)}")
+        max_len = schema.get("maxLength")
+        if isinstance(max_len, int) and not isinstance(max_len, bool) \
+                and len(value) > max_len:
+            _add_error(errors, f"{path}: longer than maxLength "
+                               f"{_short_repr(max_len)}")
 
     if isinstance(value, dict):
         properties = schema.get("properties")
@@ -276,24 +368,33 @@ def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
         if isinstance(required, list):
             for name in required:
                 if isinstance(name, str) and name not in value:
-                    errors.append(f"{path}.{name}: required field is missing")
+                    _add_error(errors, f"{path}.{_short_name(name)}: "
+                                       "required field is missing")
+                    if len(errors) >= MAX_VALIDATION_ERRORS:
+                        return errors
         additional = schema.get("additionalProperties", True)
         for name, item in value.items():
+            child = f"{path}.{_short_name(name)}"
             if name in properties:
-                errors.extend(validate_schema(
-                    item, properties[name], f"{path}.{name}", _depth + 1, _budget))
+                if _extend_errors(errors, validate_schema(
+                        item, properties[name], child, _depth + 1, _budget)):
+                    return errors
             elif additional is False:
-                errors.append(f"{path}.{name}: additional property is not allowed")
+                _add_error(errors, f"{child}: additional property is not allowed")
+                if len(errors) >= MAX_VALIDATION_ERRORS:
+                    return errors
             elif isinstance(additional, dict):
-                errors.extend(validate_schema(
-                    item, additional, f"{path}.{name}", _depth + 1, _budget))
+                if _extend_errors(errors, validate_schema(
+                        item, additional, child, _depth + 1, _budget)):
+                    return errors
 
     if isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
             for i, item in enumerate(value):
-                errors.extend(validate_schema(
-                    item, items, f"{path}[{i}]", _depth + 1, _budget))
+                if _extend_errors(errors, validate_schema(
+                        item, items, f"{path}[{i}]", _depth + 1, _budget)):
+                    return errors
     return errors
 
 
@@ -314,25 +415,27 @@ def _tool_schemas(body) -> dict:
 
 def _validate_tool_call(name, arguments, schemas, errors):
     if not isinstance(name, str) or name not in schemas:
-        errors.append(f"tool call name {name!r} is not one of the declared tools")
+        _add_error(errors, f"tool call name {_short_repr(name)} is not one of "
+                           "the declared tools")
         return
     if isinstance(arguments, str):
         try:
             parsed = _strict_json_loads(arguments) \
                 if arguments.strip() else None
         except ValueError as exc:
-            errors.append(
-                f"tool call {name}: arguments are not valid JSON ({exc})")
+            _add_error(errors, f"tool call {_short_name(name)}: arguments are "
+                               f"not valid JSON ({_truncate(str(exc), 200)})")
             return
     else:
         parsed = arguments
     if not isinstance(parsed, dict):
-        errors.append(f"tool call {name}: arguments must be a JSON object")
+        _add_error(errors, f"tool call {_short_name(name)}: arguments must be "
+                           "a JSON object")
         return
     schema = schemas.get(name)
     if schema:
-        for err in validate_schema(parsed, schema, f"tool call {name} arguments"):
-            errors.append(err)
+        _extend_errors(errors, validate_schema(
+            parsed, schema, f"tool call {_short_name(name)} arguments"))
 
 
 def validate_completion(obj, body):
@@ -360,8 +463,10 @@ def validate_completion(obj, body):
     calls = message.get("tool_calls")
     calls = calls if isinstance(calls, list) else []
     for call in calls:
+        if len(errors) >= MAX_VALIDATION_ERRORS:
+            break
         if not isinstance(call, dict):
-            errors.append("tool call is not an object")
+            _add_error(errors, "tool call is not an object")
             continue
         fn = call.get("function") if isinstance(call.get("function"), dict) else call
         _validate_tool_call(fn.get("name"), fn.get("arguments"), schemas, errors)
@@ -373,12 +478,13 @@ def validate_completion(obj, body):
     choice = body.get("tool_choice") if isinstance(body, dict) else None
     if schemas and not calls:
         if choice == "required":
-            errors.append("tool_choice is required but the answer has no tool call")
+            _add_error(errors, "tool_choice is required but the answer has no tool call")
         elif isinstance(choice, dict):
             fn = choice.get("function") if isinstance(choice.get("function"), dict) else {}
             if fn.get("name"):
-                errors.append(
-                    f"tool_choice requires {fn['name']!r} but the answer has no tool call")
+                _add_error(errors, f"tool_choice requires "
+                                   f"{_short_repr(fn['name'])} but the answer "
+                                   "has no tool call")
 
     fmt = body.get("response_format") if isinstance(body, dict) else None
     fmt_type = fmt.get("type") if isinstance(fmt, dict) else None
@@ -388,7 +494,7 @@ def validate_completion(obj, body):
             content = "".join(x["text"] for x in content
                               if isinstance(x, dict) and isinstance(x.get("text"), str))
         if not isinstance(content, str) or not content.strip():
-            errors.append("content: expected a JSON string answer")
+            _add_error(errors, "content: expected a JSON string answer")
             return errors, obj
         candidate = content.strip()
         normalised = None
@@ -397,22 +503,22 @@ def validate_completion(obj, body):
         except ValueError:
             inner = strip_single_fence(content)
             if inner is None:
-                errors.append("content: not valid JSON")
+                _add_error(errors, "content: not valid JSON")
                 return errors, obj
             try:
                 parsed = _strict_json_loads(inner)
             except ValueError:
-                errors.append("content: not valid JSON")
+                _add_error(errors, "content: not valid JSON")
                 return errors, obj
             normalised = inner
         if fmt_type == "json_object":
             if not isinstance(parsed, dict):
-                errors.append("content: expected a JSON object")
+                _add_error(errors, "content: expected a JSON object")
         else:
             spec = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
             schema = spec.get("schema") if isinstance(spec, dict) else None
             if isinstance(schema, dict):
-                errors.extend(validate_schema(parsed, schema, "content"))
+                _extend_errors(errors, validate_schema(parsed, schema, "content"))
         if not errors and normalised is not None:
             fixed = copy.deepcopy(obj)
             fixed["choices"][0]["message"]["content"] = normalised
@@ -437,7 +543,10 @@ def repair_work(work, errors, previous_content=None):
         "format. Fix every problem below and return the complete corrected "
         "answer only (valid JSON or valid tool calls, no Markdown fences):",
     ]
-    lines += [f"- {e}" for e in list(errors)[:12]]
+    # Defence in depth: truncate again here so even a caller-supplied
+    # error list cannot bloat the repair prompt.
+    lines += [f"- {_truncate(e) if isinstance(e, str) else _short_repr(e)}"
+              for e in list(errors)[:12]]
     messages.append({"role": "user", "content": "\n".join(lines)})
     fixed["messages"] = messages
     return fixed

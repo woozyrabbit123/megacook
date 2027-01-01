@@ -327,7 +327,7 @@ def test_node_join_heartbeat_403_exits_nonzero(monkeypatch, capsys):
     assert "unauthorized (403)" in capsys.readouterr().err
 
 
-def test_node_join_heartbeat_404_reregisters(monkeypatch, capsys):
+def test_node_join_heartbeat_404_fails_closed_without_reregistering(monkeypatch, capsys):
     from megacook import cli
 
     regs = []
@@ -338,9 +338,7 @@ def test_node_join_heartbeat_404_reregisters(monkeypatch, capsys):
             regs.append(url)
             return {"ok": True, "node": {"node_id": f"n-{len(regs)}", "token": "ntok"}}
         beats.append(url)
-        if len(beats) == 1:
-            raise RuntimeError('HTTP 404: {"error":"unknown node"}')
-        raise KeyboardInterrupt
+        raise RuntimeError('HTTP 404: {"error":"unknown node"}')
 
     monkeypatch.setattr(cli, "_node_http_json", fake_http)
     monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2})
@@ -348,9 +346,31 @@ def test_node_join_heartbeat_404_reregisters(monkeypatch, capsys):
     monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
 
     rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box", "--interval", "1"])
-    assert rc == 0
-    assert len(regs) == 2
-    assert "re-registered node n-2" in capsys.readouterr().err
+    assert rc == 1
+    assert len(regs) == 1  # initial registration only, no silent re-registration
+    assert len(beats) == 1
+    err = capsys.readouterr().err
+    assert "(404)" in err
+    assert "megacook node join" in err
+
+
+def test_node_leave_404_fails_closed_without_reregistering(monkeypatch, capsys):
+    from megacook import cli
+
+    calls = []
+
+    def fake_http(method, url, token, body=None, timeout=10):
+        calls.append((method, url))
+        raise RuntimeError('HTTP 404: {"error":"unknown node"}')
+
+    monkeypatch.setattr(cli, "_node_http_json", fake_http)
+    monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
+
+    rc = cli.main(["node", "leave", "http://127.0.0.1:8787", "n-1",
+                   "--token", "t", "--node-token", "ntok"])
+    assert rc == 1
+    assert calls == [("DELETE", "http://127.0.0.1:8787/v1/nodes/n-1")]
+    assert "(404)" in capsys.readouterr().err
 
 
 def test_node_http_status_parses_codes():

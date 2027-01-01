@@ -99,7 +99,14 @@ enforced by the router.
   derived from the task id. Do not generate a fresh UUID for each attempt. sendguard is
   **at-most-once**: a reserved key is not released after a crash. The caller must send
   the `VettedMessage` verbatim and must not add headers. If MIME is built, CR/LF in the
-  subject or any header value is rejected.
+  subject or any header value is rejected. Non-email sends use
+  `sendguard.reserve_external_send` with the same persisted store: the alert hook,
+  the heartbeat `on_peer_down`/`takeover_command` hooks, and consult browser submits
+  reserve a task-derived key before sending, so a retry cannot go out twice (the key
+  is also passed to hooks as `MEGACOOK_IDEMPOTENCY_KEY`). Remote-queue enqueue
+  deduplicates on a caller-supplied stable job id / `--idempotency-key`. Provider
+  inference POSTs are not delivery sends and are deliberately not at-most-once:
+  retry/failover there is quota-managed by the router.
 - **Cache identity is asserted, not authenticated.** Cache and coalescing keys include
   the caller-supplied agent identity and trust level. That is not per-agent isolation.
 - **Task labels are trusted.** Decision-class blocks rely on honest `X-Megacook-Task` or

@@ -16,8 +16,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .alert import clear_alert, raise_alert
+from .config import state_dir
 from .hooks import run_command, secret_names
 from .private_fs import atomic_write_text
+from .sendguard import reserve_external_send
 
 log = logging.getLogger("megacook")
 
@@ -380,6 +382,20 @@ class Heartbeat:
                                self.h["miss_threshold"], self.h["down_threshold"])
         return "unknown" if status == "healthy" else status
 
+    def _reserve_hook(self, kind):
+        """sendguard reservation for a hook send; None means duplicate, skip it.
+
+        The incident identity is the peer plus when it was last seen (or when
+        watching started), so a restart/retry of the same down incident cannot
+        run the hook twice, while a later incident gets a fresh key.
+        """
+        incident = self.last_peer_ts if self.last_peer_ts is not None else self.watch_started
+        key = f"heartbeat:{kind}:{self.h['peer_id']}:{incident}"
+        if not reserve_external_send(state_dir(self.cfg) / "sendguard.sqlite3", key):
+            log.info("heartbeat %s hook suppressed duplicate for %s", kind, self.h["peer_id"])
+            return None
+        return key
+
     def _on_down(self):
         peer = self.h["peer_id"]
         raise_alert(self.cfg, f"peer-down:{peer}",
@@ -390,7 +406,10 @@ class Heartbeat:
         command = self.h.get("on_peer_down") or ""
         if command:
             try:
-                run_command(command, timeout, env=self.env, extra=extra, hide=hide)
+                key = self._reserve_hook("on-peer-down")
+                if key is not None:
+                    extra["MEGACOOK_IDEMPOTENCY_KEY"] = key
+                    run_command(command, timeout, env=self.env, extra=extra, hide=hide)
             except Exception as e:
                 log.error("heartbeat on_peer_down hook failed (%s)", type(e).__name__)
         self._maybe_takeover()
@@ -430,6 +449,12 @@ class Heartbeat:
             return
         extra = {"MEGACOOK_PEER_ID": self.h["peer_id"], "MEGACOOK_PEER_STATUS": "down"}
         try:
+            key = self._reserve_hook("takeover")
+            if key is None:
+                self.takeover_done = True
+                self._save_state()
+                return
+            extra["MEGACOOK_IDEMPOTENCY_KEY"] = key
             run_command(takeover, self.h["hook_timeout_seconds"], env=self.env,
                         extra=extra, hide=secret_names(self.cfg))
             self.takeover_done = True

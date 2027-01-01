@@ -160,6 +160,36 @@ class KeyStore:
                 raise SendGuardError("idempotency key already used; refusing duplicate send") from None
 
 
+def _validate_key(idempotency_key) -> str:
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip() \
+            or idempotency_key != idempotency_key.strip():
+        raise SendGuardError("idempotency key is required and must be derived from the task id")
+    if "\r" in idempotency_key or "\n" in idempotency_key:
+        raise SendGuardError("idempotency key must not contain CR or LF")
+    return idempotency_key
+
+
+def reserve_external_send(store_path, idempotency_key, kill_switch_path=None) -> bool:
+    """Reserve a non-email external send (hook, webhook, relay, browser submit).
+
+    Same at-most-once store as :meth:`SendGuard.vet`: the key is persisted
+    before the caller sends and is never released, so a retried send with the
+    same task-derived key returns False and must not go out again. Returns
+    True for the first (and only) attempt. The kill switch refuses all sends.
+    """
+    from .privacy import kill_switch_on
+    switch_cfg = {"security": {"kill_switch_path": kill_switch_path or "/etc/megacook/kill-switch"}}
+    if kill_switch_on(switch_cfg) or kill_switch_active(kill_switch_path):
+        raise SendGuardError("kill switch is active; refusing all sends")
+    try:
+        KeyStore(store_path).reserve(_validate_key(idempotency_key))
+    except SendGuardError as e:
+        if "already used" in str(e):
+            return False
+        raise
+    return True
+
+
 class _Txn:
     def __init__(self, db):
         self.db = db

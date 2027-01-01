@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .config import state_dir
 from .hooks import run_command, secret_names
+from .sendguard import reserve_external_send
 
 log = logging.getLogger("megacook")
 
@@ -74,7 +75,8 @@ def raise_alert(cfg, key, message, env=None, clock=time.time) -> bool:
         if isinstance(current, dict) and current.get("open"):
             log.info("alert suppressed duplicate %s", key)
             return False
-        alerts[key] = {"open": True, "at": clock(), "message": message}
+        at = clock()
+        alerts[key] = {"open": True, "at": at, "message": message}
         _write(cfg, alerts)
     finally:
         _unlock(lock)
@@ -82,10 +84,20 @@ def raise_alert(cfg, key, message, env=None, clock=time.time) -> bool:
     hook = (cfg.get("alert") or {}).get("hook", "")
     if hook:
         timeout = (cfg.get("alert") or {}).get("timeout_seconds", 15)
+        # The hook is the external send (Telegram/email/webhook script). Route
+        # it through sendguard: one reservation per incident (key + opened-at),
+        # persisted before the hook runs, so a retry cannot send twice even if
+        # alerts.json is lost. The stable key is passed to the hook as well.
+        idempotency_key = f"alert:{key}:{at}"
         try:
+            if not reserve_external_send(state_dir(cfg) / "sendguard.sqlite3",
+                                         idempotency_key):
+                log.info("alert hook suppressed duplicate %s", key)
+                return True
             run_command(hook, timeout, env=env, extra={
                 "MEGACOOK_ALERT_KEY": key,
                 "MEGACOOK_ALERT_MESSAGE": message,
+                "MEGACOOK_IDEMPOTENCY_KEY": idempotency_key,
             }, hide=secret_names(cfg))
         except Exception as e:
             log.error("alert hook failed (%s)", type(e).__name__)

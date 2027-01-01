@@ -15,6 +15,23 @@
           ["try { localStorage.setItem(KEY, JSON.stringify(habits)); } catch (e) {}", "/* mutant: persistence disabled */"]
         ],
         "expect_fail": ["a01-habit-tracker-survives-reload"]
+      },
+      {
+        "id": "name-innerhtml",
+        "file": "index.html",
+        "replace": [
+          ["name.textContent = habit.name;", "name.innerHTML = habit.name; /* mutant: unescaped habit name (stored XSS) */"]
+        ],
+        "expect_fail": ["a01-habit-tracker-habit-name-escaped"]
+      },
+      {
+        "id": "streak-resets-on-reload",
+        "file": "index.html",
+        "replace": [
+          ["var habits = load();", "var habits = load();\n  var __restored = habits.length > 0; /* mutant: done-flag persisted, streak history lost */"],
+          ["function streakFor(habit) {", "function streakFor(habit) {\n    if (__restored) return 0;"]
+        ],
+        "expect_fail": ["a01-habit-tracker-survives-reload"]
       }
     ]
   }

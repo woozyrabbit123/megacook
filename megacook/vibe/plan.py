@@ -1,10 +1,13 @@
 """Run the INTAKE -> SPEC -> DAG pipeline and check the artifacts on disk."""
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -209,6 +212,96 @@ def _norm_ws(text) -> str:
     return " ".join(str(text or "").split())
 
 
+# Real run artifacts are a few KiB; 1 MiB is generous headroom while keeping
+# a planted artifact from making the verifier read unbounded input.
+_MAX_ARTIFACT_BYTES = 1024 * 1024
+
+
+def _read_artifact(path: Path, name: str) -> tuple[str | None, str | None]:
+    """Read one run artifact as ``(text, problem)``; exactly one is set.
+
+    The open is the check: ``O_NOFOLLOW`` refuses a symlinked artifact
+    instead of reading its target outside the run directory, ``O_NONBLOCK``
+    plus an ``fstat`` regular-file test means a FIFO/device/directory is a
+    problem entry rather than a hang (including one swapped in after any
+    earlier existence check), and the read is capped so an oversized file
+    is reported instead of loaded whole.  A missing artifact keeps the
+    historical ``missing <name>`` wording via the caller-visible problem.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, f"missing {name}"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"{name}: is a symlink, not a regular file in the run directory"
+        return None, f"{name}: unreadable artifact: {exc.strerror or exc}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, f"{name}: not a regular file in the run directory"
+        chunks = []
+        remaining = _MAX_ARTIFACT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        return None, f"{name}: unreadable artifact: {exc.strerror or exc}"
+    finally:
+        os.close(fd)
+    if len(data) > _MAX_ARTIFACT_BYTES:
+        return None, (f"{name}: artifact too large "
+                      f"(exceeds {_MAX_ARTIFACT_BYTES} bytes)")
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"{name}: not valid UTF-8: {exc}"
+
+
+def _strict_json_loads(text: str):
+    """``json.loads`` that refuses what the verifier must not wave through.
+
+    Duplicate keys are last-wins by default, so a second ``acceptance`` key
+    would silently replace the checked one; ``NaN``/``Infinity`` constants
+    and overflowing floats (``1e999``) are accepted by default too.  All
+    raise ``ValueError`` here, as does ordinary malformed JSON; deeply
+    nested input raises ``RecursionError``, which callers report as a
+    problem instead of letting it escape the verifier.
+    """
+    def _object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def _constant(name):
+        raise ValueError(f"non-finite constant {name} is not allowed")
+
+    def _float(raw):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {raw} is not allowed")
+        return value
+
+    return json.loads(text, object_pairs_hook=_object,
+                      parse_constant=_constant, parse_float=_float)
+
+
+def _duplicate_ids(ids) -> list[str]:
+    seen: set[str] = set()
+    dupes: list[str] = []
+    for cid in ids:
+        if cid in seen and cid not in dupes:
+            dupes.append(cid)
+        seen.add(cid)
+    return dupes
+
+
 def check_run_dir(path) -> list[str]:
     """Verify a vibe run directory.
 
@@ -220,50 +313,68 @@ def check_run_dir(path) -> list[str]:
     """
     p = Path(path)
     errs: list[str] = []
-    md_path = p / "spec.md"
-    if not md_path.is_file():
-        return [f"{p}: missing spec.md"]
-    text = md_path.read_text(encoding="utf-8")
+    text, problem = _read_artifact(p / "spec.md", "spec.md")
+    if problem is not None:
+        if problem == "missing spec.md":
+            return [f"{p}: missing spec.md"]
+        return [problem]
     errs += [f"spec.md: {e}" for e in check_spec_md(text)]
     parsed_md = parse_spec_md(text)
 
     spec = None
-    spec_path = p / "02-spec.json"
-    if spec_path.is_file():
+    spec_text, problem = _read_artifact(p / "02-spec.json", "02-spec.json")
+    if problem is not None:
+        errs.append(f"{p}: missing 02-spec.json"
+                    if problem == "missing 02-spec.json" else problem)
+    else:
         try:
-            spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        except ValueError as e:
+            spec = _strict_json_loads(spec_text)
+        except (ValueError, RecursionError) as e:
             errs.append(f"02-spec.json: unreadable JSON: {e}")
             spec = None
         if isinstance(spec, dict):
             errs += [f"02-spec.json: {e}" for e in validate_spec(spec)]
-            json_acc = {a["id"]: a for a in spec.get("acceptance") or []
-                        if isinstance(a, dict) and isinstance(a.get("id"), str)}
-            md_acc = {a["id"]: a for a in parsed_md["acceptance"]}
-            if set(json_acc) != set(md_acc):
-                errs.append("spec.md acceptance-check ids differ from 02-spec.json")
-            else:
-                for cid, row in md_acc.items():
-                    other = json_acc[cid]
-                    if row["tests"] != list(other.get("tests") or []):
-                        errs.append(f"spec.md tests for {cid} differ from 02-spec.json")
-                    if _norm_ws(row["statement"]) != _norm_ws(other.get("statement")):
-                        errs.append(f"spec.md statement for {cid} differs from 02-spec.json")
+            raw_acc = spec.get("acceptance")
+            json_rows = [a for a in raw_acc if isinstance(a, dict)
+                         and isinstance(a.get("id"), str)] \
+                if isinstance(raw_acc, list) else []
+            # Report duplicate ids explicitly before comparing: collapsing
+            # rows into a dict by id first would let the comparison pass (or
+            # blame a statement drift) on a spec that does not match.
+            json_dupes = _duplicate_ids(
+                a["id"].strip().upper() for a in json_rows)
+            md_dupes = _duplicate_ids(a["id"] for a in parsed_md["acceptance"])
+            errs += [f"02-spec.json: duplicate acceptance-check id {cid}"
+                     for cid in json_dupes]
+            errs += [f"spec.md: duplicate acceptance-check id {cid}"
+                     for cid in md_dupes]
+            if not json_dupes and not md_dupes:
+                json_acc = {a["id"].strip().upper(): a for a in json_rows}
+                md_acc = {a["id"]: a for a in parsed_md["acceptance"]}
+                if set(json_acc) != set(md_acc):
+                    errs.append("spec.md acceptance-check ids differ from 02-spec.json")
+                else:
+                    for cid, row in md_acc.items():
+                        other = json_acc[cid]
+                        if row["tests"] != list(other.get("tests") or []):
+                            errs.append(f"spec.md tests for {cid} differ from 02-spec.json")
+                        if _norm_ws(row["statement"]) != _norm_ws(other.get("statement")):
+                            errs.append(
+                                f"spec.md statement for {cid} differs from 02-spec.json")
         elif spec is not None:
             errs.append("02-spec.json: must be a JSON object")
             spec = None
-    else:
-        errs.append(f"{p}: missing 02-spec.json")
 
-    dag_path = p / "dag.json"
-    if not dag_path.is_file():
-        errs.append(f"{p}: missing dag.json")
-        return errs
+    dag_text, problem = _read_artifact(p / "dag.json", "dag.json")
+    if problem is not None:
+        errs.append(f"{p}: missing dag.json"
+                    if problem == "missing dag.json" else problem)
+        return list(dict.fromkeys(errs))
     try:
-        dag = json.loads(dag_path.read_text(encoding="utf-8"))
-    except ValueError as e:
+        dag = _strict_json_loads(dag_text)
+    except (ValueError, RecursionError) as e:
         errs.append(f"dag.json: unreadable JSON: {e}")
-        return errs
+        return list(dict.fromkeys(errs))
     if not isinstance(dag, dict):
         errs.append("dag.json: must be an object with tasks and waves")
         return errs

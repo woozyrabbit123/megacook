@@ -116,10 +116,12 @@ megacook secgate --kind merge --file artifact.txt
 
 `megacook enable-provider <provider>` clears a hard-disable on a provider after
 the owner has checked the account. A disabled provider is skipped by the router
-until it is re-enabled this way; the provider name is the only argument.
+until it is re-enabled this way; the provider name is the only argument. The
+name must be a provider key from the config (e.g. `zai`), not a model id;
+anything else is refused as an unknown provider.
 
 ```bash
-megacook enable-provider deepseek
+megacook enable-provider zai
 ```
 
 ## megacook alert

@@ -788,8 +788,22 @@ class Store:
             return row["value"] if row else None
 
     def mark_unavailable(self, key, ttl_seconds):
-        """Record a temporary unavailable marker that expires after ttl_seconds."""
-        until = self.clock() + max(0.0, float(ttl_seconds))
+        """Record a temporary unavailable marker that expires after ttl_seconds.
+
+        A non-finite TTL must never be written: inf would wedge the marker
+        live forever and NaN would silently expire it at once
+        (``max(0.0, nan) == 0.0``), making a known-unavailable model
+        routable again. Reject it before touching any existing marker.
+        """
+        if isinstance(ttl_seconds, bool):
+            raise ValueError("ttl_seconds must be a finite number")
+        try:
+            ttl = float(ttl_seconds)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("ttl_seconds must be a finite number") from None
+        if not math.isfinite(ttl):
+            raise ValueError("ttl_seconds must be a finite number")
+        until = self.clock() + max(0.0, ttl)
         self.set_state(key, json.dumps({"until": until}))
 
     def unavailable(self, key) -> bool:
@@ -800,8 +814,16 @@ class Store:
         if raw == "1":  # bare marker written without an expiry: treat as live
             return True
         try:
-            until = float(json.loads(raw)["until"])
-        except (ValueError, KeyError, TypeError):
+            parsed = json.loads(raw)["until"]
+            if isinstance(parsed, bool):
+                return True
+            until = float(parsed)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return True
+        # json.loads accepts NaN/Infinity literals. A NaN expiry compares
+        # False against every clock reading and would be cleared as expired;
+        # fail closed like every other corrupt marker instead.
+        if not math.isfinite(until):
             return True
         if self.clock() < until:
             return True

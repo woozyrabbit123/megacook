@@ -5,7 +5,7 @@
 >
 > Every change is judged against four criteria:
 >
-> - **Any rig** — one-command install on any Linux/Mac/WSL; auto-detects CPU/RAM/GPU/VRAM
+> - **Any Linux rig** — one-command install; auto-detects CPU/RAM/GPU/VRAM
 >   and available keys, sets worker counts and local-model use. Raspberry Pi to big server.
 > - **Any task** — research, docs, data jobs, sign-up-free automations and builds through
 >   the same pipeline: spec, DAG, parallel workers, verify, prove.
@@ -208,7 +208,7 @@ Removing any of it falls back to the same £0 mode.
 
 ## Install
 
-One command on Linux, macOS or WSL2 — bash and Python 3.11+, nothing downloaded:
+One command on Linux — bash and Python 3.11+, nothing downloaded:
 
 ```bash
 tar -xzf megacook-0.2.0.tar.gz      # from the releases page; check the published SHA-256
@@ -216,21 +216,17 @@ cd megacook-0.2.0
 bash install.sh
 ```
 
-`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`,
-Apple Silicon unified memory) and which provider keys are already set, prints the plan,
+`install.sh` reads CPU, RAM (container cgroup limits included), GPU/VRAM (`nvidia-smi`) and which provider keys are already set, prints the plan,
 and writes it into `[autoscaler]`: one worker per two logical CPUs, RAM after a reserve,
 hard cap 32 (`max_workers`, `worker_mb`, `reserve_mb`), plus a local-model tier
 (none / ~3B / ~8B / ~32B) reported from VRAM. It writes `~/.config/megacook/config.toml`
 (mode 0444, no sudo) and an empty `~/.config/megacook/env` (mode 0600) for your free-tier
 keys, installs the runtime under `~/.local/share/megacook`, and then:
 
-- **Linux with a systemd user session** (and WSL2 with systemd): installs, enables and
-  starts the user units `megacook-router`, `megacook-autoscaler` and the backup timer
-  (`megacook-heartbeat` is installed but left disabled).
-- **macOS**: writes `~/Library/LaunchAgents/com.megacook.{router,autoscaler}.plist` and
-  bootstraps them.
-- **No service manager** (containers, WSL2 without systemd): installs everything and
-  prints the two commands that start the router and autoscaler by hand.
+- **systemd user session**: installs, enables and starts the user units `megacook-router`,
+  `megacook-autoscaler` and the backup timer (`megacook-heartbeat` is installed but left disabled).
+- **No service manager** (containers): installs everything and prints the two commands that
+  start the router and autoscaler by hand.
 
 `bash install.sh --dry-run` prints detection and plan and writes nothing; `--no-start`
 writes units but starts nothing; `--force-config` rewrites an existing config. Add your
@@ -238,7 +234,7 @@ keys to `~/.config/megacook/env`, restart the services, then
 `~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config` with
 `MEGACOOK_DEV_CONFIG=1` set (the user layout's services set it too). See
 [INSTALL.md](INSTALL.md) for the root-owned `/etc/megacook/config.toml` layout
-(`bash install.sh --system`), the detection table, and WSL and macOS notes.
+(`bash install.sh --system`), and the detection table.
 
 See [PROVIDERS.md](PROVIDERS.md) for the configured providers, endpoints and limits.
 Cohere, Z.ai and OpenCode Go ship disabled. SambaNova is excluded because it requires payment.

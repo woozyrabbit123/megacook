@@ -124,26 +124,8 @@ def probe_nvidia(which=shutil.which, run=subprocess.run) -> list:
     return gpus
 
 
-def probe_apple(machine: str, run=subprocess.run) -> list:
-    """Apple Silicon GPU (unified memory: VRAM is derived from total RAM later)."""
-    if machine not in ("arm64", "aarch64"):
-        return []
-    try:
-        res = run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if getattr(res, "returncode", 1) != 0:
-        return []
-    brand = (getattr(res, "stdout", "") or "").strip()
-    if not brand.startswith("Apple"):
-        return []
-    return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
-
-
 def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
     gpus = probe_nvidia(which=which, run=run)
-    if not gpus and system == "Darwin":
-        gpus = probe_apple(machine, run=run)
     if not gpus:
         return {"vendor": None, "name": None, "count": 0, "vram_mb": None, "vram_source": None}
     first = gpus[0]
@@ -180,14 +162,13 @@ def detect_keys(env=None, env_file=None) -> dict:
 
 def detect(env=None, system=None, machine=None, which=shutil.which, run=subprocess.run,
            read=read_text, exists=_exists, logical=None, env_file=None,
-           darwin_memory=None) -> dict:
+) -> dict:
     """Probe the machine.  Every probe is injectable; defaults read the host."""
     env = os.environ if env is None else env
     system = system or platform.system()
     machine = machine or platform.machine()
-    if system not in ("Linux", "Darwin"):
-        raise RuntimeError(f"unsupported OS {system!r}: megacook installs on Linux, "
-                           "macOS and WSL only")
+    if system != "Linux":
+        raise RuntimeError(f"unsupported OS {system!r}: megacook installs on Linux only")
     if logical is None:
         # Affinity-aware: a container pinned to 4 CPUs reports 4, not the host's count.
         try:
@@ -195,26 +176,14 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
         except (AttributeError, OSError):
             logical = os.cpu_count() or 1
 
-    proc_version = (read("/proc/version") or "").lower()
-    wsl = system == "Linux" and ("microsoft" in proc_version or bool(env.get("WSL_DISTRO_NAME")))
     container = exists("/.dockerenv") or exists("/run/.containerenv") or bool(env.get("container"))
-    if system == "Darwin":
-        init = "launchd"
-        flavor = "macos"
-    else:
-        init = "systemd" if (which("systemctl") and exists("/run/systemd/system")) else "none"
-        flavor = "wsl" if wsl else "linux"
+    init = "systemd" if (which("systemctl") and exists("/run/systemd/system")) else "none"
+    flavor = "linux"
 
-    if system == "Darwin":
-        if darwin_memory is None:
-            from .autoscaler import read_memory_darwin
-            darwin_memory = read_memory_darwin(run=run)
-        mem = darwin_memory
-    else:
-        text = read("/proc/meminfo")
-        if text is None:
-            raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
-        mem = parse_meminfo(text)
+    text = read("/proc/meminfo")
+    if text is None:
+        raise RuntimeError("/proc/meminfo is not readable on Linux; cannot detect memory")
+    mem = parse_meminfo(text)
     cgroup_mb = read_cgroup_limit_mb(read=read)
     total_mb = int(mem.get("total_mb") or 0)
     effective_mb = min(total_mb, cgroup_mb) if cgroup_mb else total_mb
@@ -227,7 +196,6 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
         "flavor": flavor,
         "init": init,
         "container": bool(container),
-        "wsl": wsl,
         "cpu": {"logical": int(logical), "physical": cpuinfo["physical"], "model": cpuinfo["model"]},
         "memory": {"total_mb": total_mb, "available_mb": int(mem.get("available_mb") or 0),
                    "swap_total_mb": int(mem.get("swap_total_mb") or 0),

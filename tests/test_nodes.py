@@ -427,6 +427,34 @@ def test_node_capabilities_drop_nan_and_inf(cfg, router, local_server):
     assert json.dumps(caps, allow_nan=False)  # strictly valid JSON
 
 
+def test_node_capabilities_drop_huge_int_without_500(cfg, router, local_server):
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    hdrs = {"Authorization": "Bearer secret-join"}
+    status, body = call(local_server, "/v1/nodes/register", {
+        "name": "box",
+        "capabilities": {"cpu": 4, "huge": 10 ** 400,
+                         "nested": {"vram": 8192, "huge": 10 ** 400},
+                         "neg_huge": -(10 ** 400)},
+    }, headers=hdrs)
+    assert status == 200
+    caps = body["node"]["capabilities"]
+    assert caps == {"cpu": 4, "nested": {"vram": 8192}}
+    assert json.dumps(caps, allow_nan=False)
+
+
+@pytest.mark.parametrize("caps", [[], 0, False, ""])
+def test_node_falsy_non_dict_capabilities_refused(cfg, router, local_server, caps):
+    only(cfg, "openrouter")
+    cfg["nodes"]["join_token"] = "secret-join"
+    hdrs = {"Authorization": "Bearer secret-join"}
+    status, body = call(local_server, "/v1/nodes/register", {
+        "name": "box", "capabilities": caps,
+    }, headers=hdrs)
+    assert status == 400
+    assert "capabilities must be an object" in str(body)
+
+
 def test_node_whitespace_only_join_token_refused(cfg, router, local_server):
     from megacook.config import ConfigError, validate
     only(cfg, "openrouter")

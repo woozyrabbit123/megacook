@@ -168,7 +168,7 @@ def _node_command(args):
     backoff = interval
     max_backoff = max(300.0, interval * 8)
     failures = 0
-    max_failures = 40  # bounded failure budget, ~20 min at the 30s default
+    max_failures = 40  # bounded failure budget, ~3.1 h at the 30s default (30+60+120+240+36*300 = 11250 s)
     print(f"megacook: node {node_id} heartbeating every {interval:.0f}s (Ctrl-C to stop)", file=sys.stderr)
     try:
         while True:

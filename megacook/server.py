@@ -330,7 +330,9 @@ def make_server(router, port=None):
                 return v
             if isinstance(v, str):
                 return v if len(v) <= 256 else None
-            if isinstance(v, (int, float)):
+            if isinstance(v, int):
+                return v if -(2 ** 63) <= v < 2 ** 63 else None
+            if isinstance(v, float):
                 return v if math.isfinite(v) else None
             return None
 
@@ -344,7 +346,9 @@ def make_server(router, port=None):
             addr = body.get("addr")
             if addr is not None and (not isinstance(addr, str) or len(addr) > 256):
                 raise RequestError(400, "addr must be a short string")
-            caps = body.get("capabilities") or {}
+            caps = body.get("capabilities")
+            if caps is None:
+                caps = {}
             if not isinstance(caps, dict):
                 raise RequestError(400, "capabilities must be an object")
             # Keep capabilities small and JSON-safe; drop non-finite numbers,

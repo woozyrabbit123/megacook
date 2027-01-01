@@ -380,21 +380,58 @@ def test_opencode_worker_fails_closed_without_bwrap(tmp_path):
 def test_validate_workdir_refuses_a_masked_or_containing_path(tmp_path, monkeypatch):
     """A workdir that is, contains, or sits inside a masked path is refused."""
     from megacook.selfbuild import sandbox
-    # /tmp is the allowed scratch home for a worktree (when it is not an
-    # ancestor of the run's home and holds no masked path).
-    assert sandbox.validate_workdir("/tmp", home="/home/someone") == Path("/tmp")
+    # Shared scratch roots are masked too; only a dedicated subdirectory under
+    # them may be a worktree, so host scratch itself is never re-exposed.
+    for scratch in ("/tmp", "/var/tmp"):
+        with pytest.raises(sandbox.SandboxError):
+            sandbox.validate_workdir(scratch, home="/home/someone")
+    scratch_wt = Path("/tmp") / "megacook-test-worktree-only"
+    assert sandbox.validate_workdir(scratch_wt, home="/home/someone") == scratch_wt
     creds = tmp_path / "megacook-creds"
     creds.mkdir()
     monkeypatch.setattr(sandbox, "CREDENTIAL_MASKS", (str(creds),))
     for bad in (creds, creds / "work", tmp_path):      # equal, inside, contains
         with pytest.raises(sandbox.SandboxError):
             sandbox.validate_workdir(bad, home=str(tmp_path / "home"))
-    # /run is masked; /tmp and the run's own home are the designed worktree homes.
+    # /run is masked; a dedicated /tmp subdir and the run's own home are the
+    # designed worktree homes.
     with pytest.raises(sandbox.SandboxError):
         sandbox.validate_workdir("/run/user/1000", home=str(tmp_path / "home"))
     ok = tmp_path / "home" / "wt"
     ok.mkdir(parents=True)
     assert sandbox.validate_workdir(ok, home=str(tmp_path / "home")) == ok.resolve()
+
+
+def test_validate_workdir_under_home_inside_a_masked_sibling_home(tmp_path, monkeypatch):
+    """Worktrees under a sibling-home mask containing the run's home are allowed.
+
+    On the rig TMPDIR lives under the real /home/<user>, so masked_paths() adds
+    /home/<user> as a sibling mask while the run's home is beneath it.  bwrap
+    recreates the parent dirs inside that tmpfs and the worktree bind comes
+    after the masks, so a dedicated workdir under it is safe; the ancestor mask
+    itself and other (non-home) masks inside it remain refused.
+    """
+    from megacook.selfbuild import sandbox
+    parent_mask = tmp_path / "home" / "zenith"
+    home = parent_mask / ".hermes" / "cache" / "scratch" / "runhome"
+    wt = home / "wt"
+    wt.mkdir(parents=True)
+    other = parent_mask / "other-wt"
+    other.mkdir(parents=True)
+    creds = parent_mask / "megacook-creds"
+    creds.mkdir()
+    monkeypatch.setattr(sandbox, "CREDENTIAL_MASKS", (str(creds),))
+    monkeypatch.setattr(sandbox, "masked_paths",
+                        lambda h=None, *, scratch=True: [parent_mask.resolve(),
+                                                         creds.resolve(), Path("/run")])
+    assert sandbox.validate_workdir(wt, home=home) == wt.resolve()
+    assert sandbox.validate_workdir(other, home=home) == other.resolve()
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(parent_mask, home=home)
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(creds / "work", home=home)
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.validate_workdir(home, home=home)
 
 
 def test_runner_masked_by_sandbox_uses_the_shared_mask_list(tmp_path, monkeypatch):

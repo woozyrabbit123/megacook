@@ -108,24 +108,41 @@ def validate_workdir(workdir, home=None) -> Path:
     ``/``, the home directory, a sibling home, /root, /run or a credential
     directory — or any path that contains one of them or sits inside one —
     would re-expose what the tmpfs hides, so those are rejected after
-    resolving symlinks.  /tmp and /var/tmp are allowed: the worktree bind is
-    meant to win over those two masks.
+    resolving symlinks.  The shared scratch roots (/tmp, /var/tmp) themselves
+    are refused too; only a dedicated subdirectory strictly beneath one of
+    them may be a worktree, so the worktree bind wins over the tmpfs without
+    re-exposing host scratch.
     """
     home_path = resolve_home(home)
     work = Path(workdir).expanduser().resolve()
     if work == Path("/"):
         raise SandboxError(
             f"refusing workdir {str(work)!r}: / would re-expose the whole filesystem")
+    if work.is_file():
+        raise SandboxError(
+            f"refusing workdir {str(work)!r}: a worktree must be a directory")
     if work == home_path or work in home_path.parents:
         raise SandboxError(
             f"refusing workdir {str(work)!r}: the home directory or an ancestor "
             "of it would re-expose the host home directory")
+    for scratch in SCRATCH_MASKS:
+        root = Path(scratch).resolve()
+        if work == root or _under(root, work):
+            raise SandboxError(
+                f"refusing workdir {str(work)!r}: the shared scratch directory "
+                f"{str(root)!r} would re-expose host scratch; use a dedicated "
+                "subdirectory beneath it")
+    strict_masks = {Path("/run").resolve(), Path("/root").resolve()} | {
+        Path(m).resolve() for m in CREDENTIAL_MASKS}
     for mask in masked_paths(home_path, scratch=False):
         mask = mask.resolve()
-        if mask == home_path:
-            # The run's own home is masked, but a worktree inside it is bound
-            # back over the tmpfs by design; only the home itself or an
-            # ancestor of it is refused (just above).
+        if mask not in strict_masks and _under(work, mask) and work != mask:
+            # A dedicated worktree strictly under a home / sibling-home tmpfs
+            # mask (including an ancestor mask containing the run's home, e.g.
+            # TMPDIR under /home/<user>) is bound back over that tmpfs by the
+            # explicit worktree bind at the end of bwrap_argv; everything else
+            # under the mask stays hidden.  The mask itself, ancestors of it,
+            # /run, /root and credential masks are still refused.
             continue
         if _under(work, mask) or _under(mask, work):
             raise SandboxError(

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -26,11 +29,69 @@ def _rate_limiter(args) -> RateLimiter:
     return RateLimiter(home=Path(home).expanduser() if home else None)
 
 
+# Bounds at the CLI edge: a flag must never silently defeat the limit it names
+# (pack cap, answer timeout, poll cadence, send rounds) or dump the ledger.
+MAX_ANSWER_TIMEOUT = 3600.0   # seconds; default 150
+MIN_POLL = 0.1                # seconds; below this the tab poll busy-loops
+MAX_POLL = 60.0               # seconds; default 2
+MAX_ROUNDS = 10               # each round re-sends to every seat
+MAX_READ_BYTES = 1_000_000    # question/claim/evidence/check files (25x pack cap)
+
+
+def _bounded_int(lo: int, hi: int | None = None):
+    def parse(value: str) -> int:
+        try:
+            number = int(value, 10)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"must be an integer, got {value!r}") from None
+        if number < lo or (hi is not None and number > hi):
+            bound = f"between {lo} and {hi}" if hi is not None else f"at least {lo}"
+            raise argparse.ArgumentTypeError(f"must be {bound}, got {number}")
+        return number
+    return parse
+
+
+def _bounded_float(lo: float, hi: float, *, lo_inclusive: bool = True):
+    def parse(value: str) -> float:
+        try:
+            number = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"must be a number, got {value!r}") from None
+        if not math.isfinite(number):
+            raise argparse.ArgumentTypeError(f"must be finite, got {value!r}")
+        if number < lo or (number == lo and not lo_inclusive) or number > hi:
+            left = "[" if lo_inclusive else "("
+            raise argparse.ArgumentTypeError(
+                f"must be in {left}{lo:g}, {hi:g}], got {number:g}")
+        return number
+    return parse
+
+
 def _read_text(path: str, *, label: str) -> str:
+    # Regular files only, size-capped, strict UTF-8: a FIFO/huge/non-UTF-8
+    # question file must be a usage error, never a hang, OOM or traceback.
+    # O_NONBLOCK + fstat closes the stat/open race (FIFO swapped in after a
+    # path check still cannot block the open).
     try:
-        return Path(path).expanduser().read_text(encoding="utf-8")
+        fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK)
     except OSError as exc:
         raise UsageError(f"cannot read {label} {path}: {exc}") from None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise UsageError(f"cannot read {label} {path}: not a regular file")
+            data = handle.read(MAX_READ_BYTES + 1)
+    except OSError as exc:
+        raise UsageError(f"cannot read {label} {path}: {exc}") from None
+    if len(data) > MAX_READ_BYTES:
+        raise UsageError(
+            f"{label} {path} is too large: over the {MAX_READ_BYTES}-byte limit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise UsageError(f"cannot read {label} {path}: not valid UTF-8") from None
 
 
 # -- seats -------------------------------------------------------------------------------
@@ -285,10 +346,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ROLE:SURFACE,... e.g. propose:gemini,attack:perplexity,"
                         "alternatives:deepseek, or auto")
     p.add_argument("--id", help="consult id (default time-based + random)")
-    p.add_argument("--max-chars", type=int, default=MAX_PACK_CHARS)
-    p.add_argument("--answer-timeout", type=float, default=150.0)
-    p.add_argument("--poll", type=float, default=2.0)
-    p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--max-chars", type=_bounded_int(1, MAX_PACK_CHARS),
+                   default=MAX_PACK_CHARS,
+                   help=f"pack cap in chars (1..{MAX_PACK_CHARS})")
+    p.add_argument("--answer-timeout",
+                   type=_bounded_float(0.0, MAX_ANSWER_TIMEOUT, lo_inclusive=False),
+                   default=150.0, help="seconds to wait per seat (0..3600]")
+    p.add_argument("--poll", type=_bounded_float(MIN_POLL, MAX_POLL), default=2.0,
+                   help="seconds between tab polls [0.1..60]")
+    p.add_argument("--rounds", type=_bounded_int(1, MAX_ROUNDS), default=1,
+                   help=f"send rounds (1..{MAX_ROUNDS})")
     p.add_argument("--screens-dir")
     p.add_argument("--dry-run", action="store_true",
                    help="build and check everything, send nothing")
@@ -347,7 +414,8 @@ def build_parser() -> argparse.ArgumentParser:
     q = lg.add_parser("show", help="show one ledger row by id")
     q.add_argument("id")
     q = lg.add_parser("tail", help="show the last N rows")
-    q.add_argument("-n", type=int, default=10)
+    q.add_argument("-n", type=_bounded_int(1), default=10,
+                   help="rows to show (at least 1)")
     p.set_defaults(func=cmd_log)
 
     p = sub.add_parser("hitrate", help="per-chatbot hit rate (hits / consults sat in)")
@@ -362,7 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("check", help="scan files with the hard-limit guard (sends nothing)")
     p.add_argument("files", nargs="+")
-    p.add_argument("--max-chars", type=int, default=MAX_PACK_CHARS)
+    p.add_argument("--max-chars", type=_bounded_int(1), default=MAX_PACK_CHARS,
+                   help="char limit per file (at least 1)")
     p.set_defaults(func=cmd_check)
 
     return parser

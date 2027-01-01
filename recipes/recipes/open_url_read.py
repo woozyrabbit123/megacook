@@ -8,7 +8,9 @@ from rec import chk
 
 VERSION = 2
 DESCRIPTION = "Launch/find BigZ Firefox (Super search), open URL, select-all copy page text"
-INPUTS = {"url": "https://example.com", "out": "/home/big-zenith/bigz-work/recipes/last_page.txt"}
+OUT_DIR = os.path.expanduser("~/bigz-work/recipes")
+OUTPUT = os.path.join(OUT_DIR, "last_page.txt")
+INPUTS = {"url": "https://example.com", "out": OUTPUT}
 
 
 def find_ff():
@@ -18,7 +20,7 @@ def find_ff():
     return None
 
 
-def run(url='https://example.com', out='/home/big-zenith/bigz-work/recipes/last_page.txt'):
+def run(url='https://example.com', out=OUTPUT):
     xdo.switch_desktop(1)
     w = find_ff()
     if w is None:

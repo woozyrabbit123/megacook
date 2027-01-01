@@ -45,12 +45,18 @@ SYSTEM_CONFIG = "/etc/megacook/config.toml"
 SYSTEM_CONFIG_DIR = "/etc/megacook"
 USER_CONFIG_REF = "%h/.config/megacook/config.toml"
 USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
+# Launcher path baked into the shipped unit templates.  The no-venv fallback
+# installs megacook-runner instead, so rendering must substitute the launcher
+# that was actually installed or every unit execs a nonexistent file.
+VENV_LAUNCHER_REF = "%h/.local/share/megacook/venv/bin/megacook"
 
 UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+         "megacook-selfbuild.service",
          "megacook-heartbeat.service", "megacook-backup.service",
          "megacook-backup.timer", "megacook-alert@.service")
 # Units that load the config file: they get the dev-config drop-in in user mode.
 CONFIG_UNITS = ("megacook-router.service", "megacook-autoscaler.service",
+                "megacook-selfbuild.service",
                 "megacook-heartbeat.service", "megacook-backup.service",
                 "megacook-alert@.service")
 LAUNCHD_LABELS = {"router": "com.megacook.router", "autoscaler": "com.megacook.autoscaler"}
@@ -86,12 +92,13 @@ DEV_DROPIN = "[Service]\nEnvironment=MEGACOOK_DEV_CONFIG=1\n"
 # Pure helpers (no filesystem side effects beyond the paths given)
 # --------------------------------------------------------------------------
 
-def render_unit(text: str, config_ref: str) -> str:
-    """Point a unit template at this layout's config file."""
-    return text.replace(SYSTEM_CONFIG, config_ref)
+def render_unit(text: str, config_ref: str, launcher_ref: str = VENV_LAUNCHER_REF) -> str:
+    """Point a unit template at this layout's config file and launcher."""
+    return text.replace(SYSTEM_CONFIG, config_ref).replace(VENV_LAUNCHER_REF, launcher_ref)
 
 
-def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
+def render_units(template_dir, config_ref: str, dev_override: bool,
+                 launcher_ref: str = VENV_LAUNCHER_REF) -> dict:
     """Unit files and drop-ins for ~/.config/systemd/user.
 
     Returns ``{"units": {name: text}, "dropins": {relative_path: text}}``.
@@ -100,7 +107,7 @@ def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
     units, dropins = {}, {}
     for name in UNITS:
         text = (template_dir / name).read_text(encoding="utf-8")
-        units[name] = render_unit(text, config_ref)
+        units[name] = render_unit(text, config_ref, launcher_ref)
         if dev_override and name in CONFIG_UNITS:
             dropins[f"{name}.d/override.conf"] = DEV_DROPIN
     return {"units": units, "dropins": dropins}
@@ -138,22 +145,54 @@ def system_config_text(template_text: str, pl: dict) -> str:
     })
 
 
-def launcher_text(python: str, extra_args=()) -> str:
-    """Executable script that runs megacook.cli with an isolated interpreter."""
+def launcher_text(python: str, extra_args=(), env_defaults=None) -> str:
+    """Executable script that runs megacook.cli with an isolated interpreter.
+
+    ``env_defaults`` are applied with ``os.environ.setdefault`` before the CLI
+    starts, so the installed user layout finds its own config without the
+    operator prefixing every command with MEGACOOK_CONFIG/--config and
+    MEGACOOK_DEV_CONFIG. Anything the caller already set wins.
+    """
     head = f"#!{python}"
     if extra_args:
         head += " " + " ".join(extra_args)
-    return head + "\nfrom megacook.cli import main\nraise SystemExit(main())\n"
+    lines = [head]
+    if env_defaults:
+        lines.append("import os, sys")
+        lines.append("_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+                     "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])")
+        for key, value in env_defaults.items():
+            if key == "MEGACOOK_DEV_CONFIG":
+                # Only a bare user-layout invocation (no explicit --config or
+                # MEGACOOK_CONFIG, even an empty one) gets the dev override.
+                lines.append("if not _explicit_config:")
+                lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+            else:
+                lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+    lines.append("from megacook.cli import main")
+    lines.append("raise SystemExit(main())")
+    return "\n".join(lines) + "\n"
 
 
-def runner_text(site_dir) -> str:
+def runner_text(site_dir, env_defaults=None) -> str:
     """Standalone runner for the no-venv fallback (isolated mode drops sys.path[0])."""
-    return (
-        "import os, sys\n"
-        f"sys.path.insert(0, {str(site_dir)!r})\n"
-        "from megacook.cli import main\n"
-        "raise SystemExit(main())\n"
-    )
+    lines = [
+        "import os, sys",
+        f"sys.path.insert(0, {str(site_dir)!r})",
+        "_explicit_config = 'MEGACOOK_CONFIG' in os.environ or any("
+        "a == '--config' or a.startswith('--config=') for a in sys.argv[1:])",
+    ]
+    for key, value in (env_defaults or {}).items():
+        if key == "MEGACOOK_DEV_CONFIG":
+            lines.append("if not _explicit_config:")
+            lines.append(f"    os.environ.setdefault({key!r}, {str(value)!r})")
+        else:
+            lines.append(f"os.environ.setdefault({key!r}, {str(value)!r})")
+    lines += [
+        "from megacook.cli import main",
+        "raise SystemExit(main())",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def shell_launcher_text(python: str, runner) -> str:
@@ -300,6 +339,17 @@ class Installer:
             shutil.copy2(uninstall, self.share / "uninstall.sh")
             os.chmod(self.share / "uninstall.sh", 0o755)
         python = self._python or sys.executable
+        # User layout: the config lives at ~/.config/megacook/config.toml and the
+        # services run with MEGACOOK_DEV_CONFIG=1 (systemd drop-in). Bake both
+        # defaults into the launcher so `megacook doctor` works straight after
+        # install without --config/prefixes, but only enable the dev override
+        # when no explicit --config or MEGACOOK_CONFIG was supplied (see
+        # launcher_text/runner_text) so explicit configs keep root-owned checks.
+        # --system keeps the /etc/megacook/config.toml default: no defaults baked.
+        env_defaults = None
+        if not self.system_mode:
+            env_defaults = {"MEGACOOK_CONFIG": str(self.user_config),
+                            "MEGACOOK_DEV_CONFIG": "1"}
         use_venv = (self.venv / "bin/python").exists()
         if not use_venv:
             res = self._run([python, "-m", "venv", "--without-pip", str(self.venv)])
@@ -312,7 +362,7 @@ class Installer:
             site.mkdir(parents=True, exist_ok=True)
             copy_package(self.src / "megacook", site)
             launcher = self.venv / "bin/megacook"
-            launcher.write_text(launcher_text(venv_python, ("-I",)), encoding="utf-8")
+            launcher.write_text(launcher_text(venv_python, ("-I",), env_defaults=env_defaults), encoding="utf-8")
             os.chmod(launcher, 0o755)
             self.python = venv_python
             self.launcher = launcher
@@ -322,7 +372,7 @@ class Installer:
             site.mkdir(parents=True, exist_ok=True)
             copy_package(self.src / "megacook", site)
             runner = site / "run_megacook.py"
-            runner.write_text(runner_text(site), encoding="utf-8")
+            runner.write_text(runner_text(site, env_defaults=env_defaults), encoding="utf-8")
             launcher = self.share / "megacook-runner"
             launcher.write_text(shell_launcher_text(python, runner), encoding="utf-8")
             os.chmod(launcher, 0o755)
@@ -425,9 +475,21 @@ class Installer:
             self._print_manual_start()
         return init
 
+    def _launcher_ref(self) -> str:
+        """Installed launcher as a systemd reference (%h-relative under $HOME,
+        so a home path with spaces stays one Exec argument as before)."""
+        if self.launcher is None:
+            return VENV_LAUNCHER_REF
+        try:
+            return "%h/" + self.launcher.relative_to(self.home).as_posix()
+        except ValueError:
+            return str(self.launcher)
+
     def _install_systemd(self):
         conf_ref = SYSTEM_CONFIG if self.system_mode else USER_CONFIG_REF
-        rendered = render_units(self.src / "systemd", conf_ref, dev_override=not self.system_mode)
+        rendered = render_units(self.src / "systemd", conf_ref,
+                                dev_override=not self.system_mode,
+                                launcher_ref=self._launcher_ref())
         self.units_dir.mkdir(parents=True, exist_ok=True)
         for name, text in rendered["units"].items():
             path = self.units_dir / name
@@ -443,11 +505,12 @@ class Installer:
             return
         self.run(["systemctl", "--user", "daemon-reload"])
         self.run(["systemctl", "--user", "enable", "megacook-router.service",
-                  "megacook-autoscaler.service", "megacook-backup.timer"])
+                  "megacook-autoscaler.service", "megacook-selfbuild.service",
+                  "megacook-backup.timer"])
         self.run(["systemctl", "--user", "restart", "megacook-router.service",
-                  "megacook-autoscaler.service"])
+                  "megacook-autoscaler.service", "megacook-selfbuild.service"])
         self.run(["systemctl", "--user", "start", "megacook-backup.timer"])
-        self.out("systemd: enabled and started router + autoscaler (+ backup timer)")
+        self.out("systemd: enabled and started router, autoscaler, selfbuild (+ backup timer)")
         if self._which("loginctl"):
             res = self.run(["loginctl", "enable-linger", self._user_name()], check=False)
             if res.returncode != 0:
@@ -526,6 +589,16 @@ class Installer:
         if not self.system_mode:
             self.out(f"  layout:   user (config read-only; MEGACOOK_DEV_CONFIG=1 in the unit)")
 
+    def step_free_keys(self):
+        """Optional: print where to get a free key. Interactive installs only —
+        silent when stdin is not a TTY and in --dry-run/--no-start (the caller
+        never sees a prompt it cannot answer)."""
+        from .freekeys import render_install_hint
+        lines = render_install_hint(sys.stdin, dry_run=self.dry_run, no_start=self.no_start)
+        for line in lines:
+            self.out(line)
+        return lines
+
     # -- entry point ------------------------------------------------------
 
     def run_all(self) -> int:
@@ -541,6 +614,7 @@ class Installer:
         self.step_config()
         self.step_services()
         self.step_verify()
+        self.step_free_keys()
         self.summary()
         return 0
 

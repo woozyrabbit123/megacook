@@ -240,6 +240,9 @@
     var t = d.tokens || {};
     var w = d.workers || {};
     var paidBlock = d.paid || null;
+    // paid spend is always reported (explicit 0 in £0 mode); only a named
+    // paid model means a paid lane exists.
+    var paidModel = paidBlock && paidBlock.model ? paidBlock : null;
     var tokens = t.total || 0;
     var paidTokens = (t.paid && t.paid.tokens) || 0;
     var freeTokens = (t.free && t.free.tokens) || 0;
@@ -252,7 +255,7 @@
     var modeChip = $("mode-chip");
     if (modeChip) {
       modeChip.textContent = d.free_only
-        ? (paidBlock ? "FREE + PAID BRAIN" : "FREE ONLY")
+        ? (paidModel ? "FREE + PAID BRAIN" : "FREE ONLY")
         : "MODE UNKNOWN";
       modeChip.classList.remove("ok", "warn");
       modeChip.classList.add(d.free_only ? "ok" : "warn");
@@ -291,7 +294,7 @@
 
     // KPI: paid
     var spentLifetime = paidBlock && isNum(paidBlock.spent_lifetime_usd) ? paidBlock.spent_lifetime_usd : 0;
-    if (paidBlock) {
+    if (paidModel) {
       setText("k-paid", fmtInt(paidTokens));
       setText("k-paid-sub", "paid tokens · " + fmtUsd(spentLifetime) + " lifetime · " +
               fmtUsd(paidBlock.spent_today_usd) + " today");
@@ -299,7 +302,8 @@
       $("kpi-paid").classList.add(paidTokens > 0 || spentLifetime > 0 ? "warn" : "ok");
     } else {
       setText("k-paid", "0");
-      setText("k-paid-sub", "no paid model configured — free-only router");
+      setText("k-paid-sub", "no paid model configured — free-only router · " +
+              fmtUsd(spentLifetime) + " lifetime paid spend");
       $("kpi-paid").classList.remove("ok", "warn", "bad");
       $("kpi-paid").classList.add(t.paid && t.paid.tokens > 0 ? "bad" : "ok");
     }
@@ -338,13 +342,13 @@
       leg.appendChild(el("div", "muted", "no usage recorded yet"));
     }
     var splitNote = $("split-note");
-    if (paidBlock) {
+    if (paidModel) {
       splitNote.textContent = "paid model: " + (paidBlock.model || "?") + " · caps " +
         fmtUsd(paidBlock.daily_usd) + "/day, " + fmtUsd(paidBlock.lifetime_usd) + " lifetime · spent today " +
         fmtUsd(paidBlock.spent_today_usd);
     } else if (t.paid && t.paid.models && t.paid.models.length) {
       splitNote.textContent = "paid usage recorded for " + t.paid.models.join(", ") +
-        " but no paid model is configured now (paid block is null)";
+        " but no paid model is configured now (paid spend reported as 0)";
       splitNote.className = "note warn";
     } else {
       splitNote.textContent = "free-only router — every recorded token came from the free routes; no paid model is configured.";

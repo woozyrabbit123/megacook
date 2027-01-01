@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
+import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -34,6 +37,59 @@ from pathlib import Path
 from ..private_fs import atomic_write_text, open_private_lock
 from .checkpoint import CheckpointError, JobStore, job_id_for, utc_now
 from .runner import BuildConfig, run_job
+
+# Claim-command bounds: only the tail is ever reported, so retain no more.
+_CLAIM_TAIL_BYTES = 64 * 1024
+_CLAIM_REAP_SECONDS = 5.0
+# Grace for output pipes to reach EOF after the claim itself exits; a
+# grandchild still holding them past this is killed with the group.
+_CLAIM_PIPE_GRACE_SECONDS = 0.5
+_CLAIM_SECRET_RE = re.compile(
+    r"API_KEY|ACCESS_KEY|PRIVATE_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL")
+_CLAIM_ENV_PREFIXES = ("MEGACOOK_", "HERMES_", "BIGZ_", "GH_", "GITHUB_", "ZENITH_")
+# NOTIFY_SOCKET/WATCHDOG_* would let a claim command spoof systemd
+# READY/WATCHDOG datagrams; PYTHONPATH/LD_PRELOAD would hijack its imports.
+_CLAIM_ENV_DROP = frozenset({
+    "NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID",
+    "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH",
+})
+
+
+def _claim_env() -> dict:
+    """Service environment minus secrets and systemd/import hijack vars."""
+    return {name: value for name, value in os.environ.items()
+            if name not in _CLAIM_ENV_DROP
+            and not name.startswith(_CLAIM_ENV_PREFIXES)
+            and not _CLAIM_SECRET_RE.search(name.upper())}
+
+
+def _kill_claim_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the claim's whole process group (it is a session leader)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _drain_tail(stream, sink: bytearray) -> None:
+    """Drain a pipe to EOF retaining only the last _CLAIM_TAIL_BYTES.
+
+    Draining (rather than not reading) is what stops a spewing claim from
+    deadlocking on a full pipe; the cap stops it OOMing the service.
+    """
+    try:
+        while True:
+            chunk = os.read(stream.fileno(), 65536)
+            if not chunk:
+                return
+            sink += chunk
+            if len(sink) > _CLAIM_TAIL_BYTES:
+                del sink[:len(sink) - _CLAIM_TAIL_BYTES]
+    except OSError:
+        return
 
 
 def sd_notify(state: str, *, sock_path: str | None = None) -> bool:
@@ -91,7 +147,13 @@ class ServiceStop(Exception):
 class SelfbuildService:
     def __init__(self, store: JobStore, cfg: BuildConfig, worker, *, inbox=None,
                  poll: float = 5.0, watchdog_interval: float = 15.0, notify_fn=sd_notify,
-                 claim_cmd=None, once: bool = False, log=None):
+                 claim_cmd=None, claim_timeout: float = 60.0,
+                 once: bool = False, log=None):
+        if (isinstance(claim_timeout, bool)
+                or not isinstance(claim_timeout, (int, float))
+                or not math.isfinite(claim_timeout)
+                or not 0 < claim_timeout <= 3600):
+            raise ValueError("claim_timeout must be a finite number in (0, 3600]")
         self.store = store
         self.cfg = cfg
         self.worker = worker
@@ -103,6 +165,7 @@ class SelfbuildService:
         self.watchdog_interval = float(watchdog_interval)
         self.notify_fn = notify_fn
         self.claim_cmd = claim_cmd
+        self.claim_timeout = float(claim_timeout)
         self.once = bool(once)
         self.log = log or (lambda msg: print(f"[selfbuild] {msg}", flush=True))
         self._stopping = False
@@ -117,20 +180,124 @@ class SelfbuildService:
         raise ServiceStop(f"signal {signum}")
 
     # -- work source -----------------------------------------------------
+    def _move_request(self, src: Path, dest_dir: Path, name: str | None = None) -> Path:
+        """Move a request file into ``dest_dir`` without ever overwriting one.
+
+        A bare rename silently replaces an earlier request of the same name
+        (e.g. the parked request a human was meant to read).  Claim the
+        destination with ``os.link``/``O_EXCL`` instead, suffixing
+        ``-1``, ``-2`` ... until a free name is found; the copy fallback
+        covers a custom inbox on another filesystem (``EXDEV``), where a
+        rename would raise and crash-loop the service.
+        """
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        name = name or src.name
+        stem, suffix = (name[:-len(".request")], ".request") \
+            if name.endswith(".request") else (Path(name).stem, Path(name).suffix)
+        for n in range(1000):
+            dest = dest_dir / (name if n == 0 else f"{stem}-{n}{suffix}")
+            if dest.is_dir() and not dest.is_symlink():
+                raise IsADirectoryError(f"destination is a directory: {dest}")
+            try:
+                os.link(src, dest)
+            except FileExistsError:
+                continue
+            except OSError:
+                try:
+                    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+                try:
+                    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                        shutil.copyfileobj(inp, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    raise
+            try:
+                src.unlink()
+            except OSError:
+                dest.unlink(missing_ok=True)
+                raise
+            return dest
+        raise OSError(f"no free request filename in {dest_dir} for {name}")
+
+    def _park_request_file(self, req: Path, reason: str) -> None:
+        """Move a bad request to parked/; a failed move must not brick the loop."""
+        self.log(f"bad request {req.name}: {reason}")
+        try:
+            self._move_request(req, self.parked_dir)
+        except OSError as e:
+            # Leave it in the inbox for the next poll rather than crashing;
+            # later requests still get processed in this pass.
+            self.log(f"could not park {req.name}: {e}")
+
     def _claim(self, job: dict) -> bool:
-        """Optional external claim (e.g. zc) before work starts."""
+        """Optional external claim (e.g. zc) before work starts.
+
+        The claim runs in its own session with stdin from /dev/null, a
+        secret-scrubbed environment and output drained into a bounded tail.
+        On timeout the whole process group is killed: killing only the
+        direct child would leave a grandchild holding the output pipes,
+        which blocks EOF (and thus the service) past the timeout and lets
+        the grandchild act unsupervised.  A grandchild still holding the
+        pipes after a clean exit gets a short grace, then the same kill.
+        """
         if not self.claim_cmd:
             return True
         args = [part.replace("{id}", job["id"]).replace("{branch}", job["branch"])
                 for part in self.claim_cmd]
         try:
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=_claim_env(),
+                start_new_session=True)
+        except OSError as e:
             self.store.event(job, "claim_failed", error=str(e)[:200])
             return False
-        if proc.returncode != 0:
-            self.store.event(job, "claim_failed", rc=proc.returncode,
-                             output=((proc.stdout or "") + (proc.stderr or ""))[-200:])
+        tails = [bytearray(), bytearray()]
+        readers = [threading.Thread(target=_drain_tail, args=(stream, sink),
+                                     daemon=True)
+                   for stream, sink in zip((proc.stdout, proc.stderr), tails)]
+        for reader in readers:
+            reader.start()
+
+        def finish_readers(grace: float) -> None:
+            deadline = time.monotonic() + grace
+            for reader in readers:
+                reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if any(reader.is_alive() for reader in readers):
+                # A grandchild inherited the pipes; kill the group so EOF
+                # arrives, then close our ends if one escaped the group.
+                _kill_claim_group(proc)
+                deadline = time.monotonic() + _CLAIM_REAP_SECONDS
+                for reader in readers:
+                    reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        try:
+            rc = proc.wait(timeout=self.claim_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_claim_group(proc)
+            try:
+                proc.wait(timeout=_CLAIM_REAP_SECONDS)
+            except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL reap
+                pass
+            finish_readers(_CLAIM_REAP_SECONDS)
+            self.store.event(
+                job, "claim_failed",
+                error=f"claim timed out after {self.claim_timeout:g}s")
+            return False
+        finish_readers(_CLAIM_PIPE_GRACE_SECONDS)
+        if rc != 0:
+            output = b"".join(bytes(tail) for tail in tails)
+            self.store.event(job, "claim_failed", rc=rc,
+                             output=output.decode("utf-8", "replace")[-200:])
             return False
         return True
 
@@ -152,30 +319,47 @@ class SelfbuildService:
         for req in requests:
             try:
                 text = req.read_text(encoding="utf-8")
+            except UnicodeDecodeError as e:
+                # Poison file: letting this escape crash-loops the service
+                # (systemd Restart=always) on the same file forever, blocking
+                # every later job.  Park it like any other bad request.
+                self._park_request_file(req, f"not valid UTF-8: {e}")
+                continue
             except OSError:
                 continue
             try:
                 job = self.store.create(text, repo=self.cfg.repo, base=self.cfg.base,
                                         base_branch=self.cfg.base_branch)
             except CheckpointError as e:
-                self.log(f"bad request {req.name}: {e}")
-                req.rename(self.parked_dir / req.name)
+                self._park_request_file(req, str(e))
                 continue
             if job.get("status") != "active":
                 # Same request already finished or parked: don't build it twice.
                 self.log(f"duplicate request {job['id']} ({job.get('status')}); moving to done/")
-                req.rename(self.done_dir / req.name)
+                try:
+                    self._move_request(req, self.done_dir)
+                except OSError as e:
+                    self.log(f"could not move duplicate {req.name} to done/: {e}")
                 continue
             if not self._claim(job):
                 job["status"] = "parked"
                 job["parked_reason"] = "claim refused"
                 job["result"] = {"status": "parked", "reason": "claim refused"}
                 self.store.event(job, "parked", reason="claim refused")
-                req.rename(self.parked_dir / f"{job['id']}.request")
+                try:
+                    self._move_request(req, self.parked_dir, f"{job['id']}.request")
+                except OSError as e:
+                    self.log(f"could not park {req.name}: {e}")
                 self.log(f"{job['id']} parked: claim refused")
                 continue
-            dest = self.active_dir / f"{job['id']}.request"
-            req.rename(dest)
+            try:
+                dest = self._move_request(req, self.active_dir, f"{job['id']}.request")
+            except OSError as e:
+                # The checkpoint is active and the claim already ran; build
+                # the job anyway rather than crashing and re-claiming on
+                # restart.  The request file stays where it is.
+                self.log(f"could not move {req.name} to active/: {e}")
+                dest = req
             job["request_file"] = str(dest)
             self.store.event(job, "queued", request_file=str(dest))
             self.log(f"{job['id']} picked up: {job['title']}")
@@ -187,9 +371,8 @@ class SelfbuildService:
         if not src or not src.exists():
             return
         dest_dir = self.done_dir if job.get("status") == "done" else self.parked_dir
-        dest = dest_dir / f"{job['id']}.request"
         try:
-            src.rename(dest)
+            dest = self._move_request(src, dest_dir, f"{job['id']}.request")
             job["request_file"] = str(dest)
             self.store.save(job)
         except OSError:

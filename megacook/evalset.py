@@ -45,7 +45,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
+import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -63,6 +67,24 @@ FLAG_CHARS = set("imsx")
 
 RESULT_KEYS = {"id", "output", "files"}
 
+# Combined stdout+stderr cap for a command oracle.  The verify script only
+# needs to report pass/fail; anything beyond this is a candidate trying to
+# flood the grader, so the grade fails instead of buffering it.
+MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
+
+# Hard cap on a set/results JSONL file read into memory.  The shipped
+# nightly set is ~11 KiB; 64 MiB is generous headroom, not a target.
+MAX_JSONL_BYTES = 64 * 1024 * 1024
+
+# How much of the capped oracle output a cap-failure reason may show.
+_ORACLE_TAIL_CHARS = 200
+
+# Environment variables a command oracle may inherit.  Candidate files are
+# the untrusted side of this boundary (a verify script can import candidate
+# modules), so provider keys and every other grader secret stay out; HOME
+# and TMPDIR are pointed at the oracle temp dir in _oracle_env().
+_ORACLE_ENV_ALLOWLIST = ("LANG", "LC_ALL", "LC_CTYPE")  # PATH sanitised separately
+
 
 class EvalSetError(ValueError):
     """Raised when an eval set or results file violates the schema."""
@@ -71,10 +93,29 @@ class EvalSetError(ValueError):
 def _rel_path(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise EvalSetError(f"{where}: path must be a non-empty string")
-    p = Path(value)
-    if p.is_absolute() or ".." in p.parts:
-        raise EvalSetError(f"{where}: path must be relative with no '..': {value!r}")
+    # Canonical relative paths only: no absolute paths, no NUL, and no
+    # empty/'.'/'..' components, so two spellings of one file cannot
+    # silently overwrite each other when written to the oracle temp dir.
+    parts = value.split("/")
+    if value.startswith("/") or "\x00" in value or any(
+            part in ("", ".", "..") for part in parts):
+        raise EvalSetError(
+            f"{where}: path must be a canonical relative path: {value!r}")
     return value
+
+
+def _check_path_conflicts(files: dict, where: str) -> None:
+    """Reject a file set where one path is also a directory of another."""
+    paths = sorted(files)
+    seen: set[str] = set()
+    for path in paths:
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            if "/".join(parts[:i]) in seen:
+                raise EvalSetError(
+                    f"{where}: conflicting file paths: "
+                    f"{'/'.join(parts[:i])!r} is both a file and a directory")
+        seen.add(path)
 
 
 def validate_oracle(oracle: Any, task_id: str) -> None:
@@ -169,6 +210,9 @@ def validate_oracle(oracle: Any, task_id: str) -> None:
     if (
         not isinstance(timeout_s, (int, float))
         or isinstance(timeout_s, bool)
+        # NaN passes both range comparisons and subprocess treats a NaN
+        # timeout as no timeout at all: the oracle could hang forever.
+        or not math.isfinite(timeout_s)
         or timeout_s <= 0
         or timeout_s > 120
     ):
@@ -180,6 +224,7 @@ def validate_oracle(oracle: Any, task_id: str) -> None:
         _rel_path(path, where)
         if not isinstance(content, str):
             raise EvalSetError(f"{where}: file {path!r} content must be a string")
+    _check_path_conflicts(files, where)
 
 
 def validate_set(tasks: Any) -> list[dict]:
@@ -219,8 +264,19 @@ def _read_jsonl(path: str | Path) -> list[Any]:
     p = Path(path)
     if not p.is_file():
         raise EvalSetError(f"file not found: {p}")
+    try:
+        with p.open("rb") as fh:
+            raw = fh.read(MAX_JSONL_BYTES + 1)
+    except OSError as exc:
+        raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
+    if len(raw) > MAX_JSONL_BYTES:
+        raise EvalSetError(f"{p}: file exceeds {MAX_JSONL_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
     rows = []
-    for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
@@ -238,31 +294,36 @@ def load_set(path: str | Path) -> list[dict]:
     return validate_set(rows)
 
 
+def _validate_result_row(row: Any, where: str) -> dict:
+    if not isinstance(row, dict):
+        raise EvalSetError(f"{where} must be a JSON object")
+    extra = set(row) - RESULT_KEYS
+    if extra:
+        raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
+    rid = row.get("id")
+    if not isinstance(rid, str) or not rid:
+        raise EvalSetError(f"{where}: id must be a non-empty string")
+    if "output" in row and not isinstance(row["output"], str):
+        raise EvalSetError(f"{where}: output must be a string")
+    files = row.get("files", {})
+    if not isinstance(files, dict):
+        raise EvalSetError(f"{where}: files must be an object")
+    for p, c in files.items():
+        _rel_path(p, where)
+        if not isinstance(c, str):
+            raise EvalSetError(f"{where}: file {p!r} content must be a string")
+    return row
+
+
 def load_results(path: str | Path) -> list[dict]:
     rows = _read_jsonl(path)
     seen: set[str] = set()
     for i, row in enumerate(rows, 1):
         where = f"{path}: result #{i}"
-        if not isinstance(row, dict):
-            raise EvalSetError(f"{where} must be a JSON object")
-        extra = set(row) - RESULT_KEYS
-        if extra:
-            raise EvalSetError(f"{where}: unknown field(s) {sorted(extra)}")
-        rid = row.get("id")
-        if not isinstance(rid, str) or not rid:
-            raise EvalSetError(f"{where}: id must be a non-empty string")
-        if rid in seen:
-            raise EvalSetError(f"{where}: duplicate result id {rid!r}")
-        seen.add(rid)
-        if "output" in row and not isinstance(row["output"], str):
-            raise EvalSetError(f"{where}: output must be a string")
-        files = row.get("files", {})
-        if not isinstance(files, dict):
-            raise EvalSetError(f"{where}: files must be an object")
-        for p, c in files.items():
-            _rel_path(p, where)
-            if not isinstance(c, str):
-                raise EvalSetError(f"{where}: file {p!r} content must be a string")
+        _validate_result_row(row, where)
+        if row["id"] in seen:
+            raise EvalSetError(f"{where}: duplicate result id {row['id']!r}")
+        seen.add(row["id"])
     return rows
 
 
@@ -272,15 +333,121 @@ def _row_files(row: dict) -> dict[str, str]:
 
 
 def _write_files(root: Path, files: dict[str, str]) -> None:
+    root_resolved = root.resolve()
     for rel, content in files.items():
         target = root / rel
+        # Defence in depth behind _rel_path: never write outside the
+        # oracle temp root, whatever spelling reached here.
+        if root_resolved not in target.resolve().parents:
+            raise EvalSetError(f"path escapes oracle directory: {rel!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+
+
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    """JSON equality where bool is not int (``true`` must not pass as ``1``).
+
+    Int/float equivalence is kept (``1`` == ``1.0``): JSON has one number
+    type, so that spelling difference is not a candidate error.
+    """
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return (set(actual) == set(expected) and all(
+            _strict_json_equal(actual[k], expected[k]) for k in actual))
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_json_equal(a, e) for a, e in zip(actual, expected))
+    if type(actual) is not type(expected) and not (
+            isinstance(actual, (int, float))
+            and isinstance(expected, (int, float))):
+        return False
+    return actual == expected
+
+
+def _oracle_env(root: Path) -> dict[str, str]:
+    env = {k: os.environ[k] for k in _ORACLE_ENV_ALLOWLIST if k in os.environ}
+    # Sanitised PATH: absolute entries only, so an empty/relative entry
+    # (which means "current directory") cannot shadow python3/node with
+    # a candidate-planted binary in the oracle temp dir.
+    entries: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry.startswith("/") and entry not in entries:
+            entries.append(entry)
+    env["PATH"] = os.pathsep.join(entries) if entries else "/usr/local/bin:/usr/bin:/bin"
+    env["HOME"] = str(root)
+    env["TMPDIR"] = str(root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def _run_command_oracle(argv, root: Path, timeout_s):
+    """Run a command oracle with scrubbed env and bounded captured output.
+
+    Output goes to a temp file under RLIMIT_FSIZE instead of a pipe buffer,
+    so a flooding candidate is stopped by the kernel (SIGXFSZ / EFBIG) at
+    the cap rather than buffered unbounded in grader memory or on disk.
+    Returns (returncode, output_text, exceeded_cap).
+    """
+    cap = MAX_COMMAND_OUTPUT_BYTES
+
+    def _limit_output() -> None:  # runs in the child, Linux only
+        # cap+1 so output of exactly cap bytes is not mistaken for excess
+        resource.setrlimit(resource.RLIMIT_FSIZE, (cap + 1, cap + 1))
+
+    with tempfile.TemporaryFile(dir=root) as sink:
+        # Own process group: a timeout (or output-cap) kill must take
+        # grandchildren spawned by candidate code with it, not just the
+        # direct child.  RLIMIT_FSIZE still bounds even a setsid-escaped
+        # grandchild's writes, since limits are inherited across setsid.
+        proc = subprocess.Popen(
+            argv,
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            env=_oracle_env(root),
+            preexec_fn=_limit_output,
+            start_new_session=True,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_oracle_group(proc)
+            raise
+        sink.seek(0, os.SEEK_END)
+        size = sink.tell()
+        if size > cap:
+            _kill_oracle_group(proc)
+        sink.seek(0)
+        output = sink.read(cap).decode("utf-8", errors="replace")
+    return returncode, output, size > cap
+
+
+def _kill_oracle_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
     if row is None:
         return False, "missing result"
+    try:
+        # grade_row is a public entry point: a malformed candidate row
+        # (bad path, non-string output/files) fails the row, it must not
+        # crash grading.  grade_results still raises for whole-file
+        # shape errors before grading.
+        _validate_result_row(row, "result")
+    except EvalSetError as exc:
+        return False, str(exc)
     oracle = task["oracle"]
     kind = oracle["type"]
     output = row.get("output", "")
@@ -330,7 +497,7 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
             actual = json.loads(files[path])
         except json.JSONDecodeError as exc:
             return False, f"file is not valid JSON: {path}: {exc}"
-        if actual == oracle["expected"]:
+        if _strict_json_equal(actual, oracle["expected"]):
             return True, "ok"
         return False, f"JSON mismatch in {path}"
 
@@ -338,37 +505,59 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
         argv = list(oracle["argv"])
         expect_exit = oracle.get("expect_exit", 0)
         timeout_s = oracle.get("timeout_s", 10)
+        # Re-validate the merged overlay here, not only in the loaders:
+        # an unvalidated task's oracle path like '../x' would otherwise
+        # be written outside the oracle temp root.  Same-path oracle
+        # overlay still wins.
+        oracle_files = oracle.get("files", {})
+        try:
+            if not isinstance(oracle_files, dict):
+                raise EvalSetError("oracle files must be an object")
+            for path, content in oracle_files.items():
+                _rel_path(path, "oracle")
+                if not isinstance(content, str):
+                    raise EvalSetError(
+                        f"oracle: file {path!r} content must be a string")
+            merged = dict(files)
+            merged.update(oracle_files)
+            _check_path_conflicts(merged, f"task {task['id']}: files")
+        except EvalSetError as exc:
+            return False, str(exc)
         with tempfile.TemporaryDirectory(prefix="evalset-oracle-") as tmp:
             root = Path(tmp)
-            _write_files(root, files)
-            _write_files(root, oracle.get("files", {}))
             try:
-                proc = subprocess.run(
-                    argv,
-                    cwd=root,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                )
+                _write_files(root, merged)
+            except (EvalSetError, OSError) as exc:
+                return False, f"could not write oracle files: {exc}"
+            try:
+                returncode, output, exceeded = _run_command_oracle(
+                    argv, root, timeout_s)
             except FileNotFoundError as exc:
                 return False, f"command not found: {exc}"
             except subprocess.TimeoutExpired:
                 return False, f"command timed out after {timeout_s}s"
-            if proc.returncode == expect_exit:
+            if exceeded:
+                tail = output.strip()[-_ORACLE_TAIL_CHARS:]
+                return False, (
+                    f"command output exceeded {MAX_COMMAND_OUTPUT_BYTES} "
+                    f"bytes: ...{tail}")
+            if returncode == expect_exit:
                 return True, "ok"
-            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = output.strip().splitlines()
             tail = detail[-1] if detail else ""
-            return False, f"command exit {proc.returncode} != {expect_exit}: {tail}"
+            return False, f"command exit {returncode} != {expect_exit}: {tail}"
 
     raise EvalSetError(f"task {task['id']}: unsupported oracle type {kind!r}")  # pragma: no cover
 
 
 def grade_results(tasks: list[dict], rows: list[dict]) -> dict:
     validate_set(tasks)
+    if not isinstance(rows, list):
+        raise EvalSetError("results must be a list of result objects")
     by_id: dict[str, dict] = {}
-    for row in rows:
-        rid = row.get("id")
+    for i, row in enumerate(rows, 1):
+        _validate_result_row(row, f"result #{i}")
+        rid = row["id"]
         if rid in by_id:
             raise EvalSetError(f"duplicate result id {rid!r}")
         by_id[rid] = row

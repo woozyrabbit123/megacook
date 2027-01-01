@@ -374,7 +374,7 @@ def test_post_stream_request_error_after_started_writes_sse_error(router, live_s
 
     stream = FailingStream()
 
-    def fake_complete(body, headers=None, task_id=None, role=None, session=None):
+    def fake_complete(body, headers=None, task_id=None, role=None, session=None, client_gone=None):
         return "fake/model", stream
 
     monkeypatch.setattr(router, "complete", fake_complete)
@@ -390,7 +390,7 @@ def test_post_stream_request_error_after_started_writes_sse_error(router, live_s
     assert b'"code": "upstream_error"' in body and b"upstream failed" in body
     assert stream.closed is True
 
-    def bad_model(body, headers=None, task_id=None, role=None, session=None):
+    def bad_model(body, headers=None, task_id=None, role=None, session=None, client_gone=None):
         raise RequestError(400, "bad model requested", "bad_request")
 
     monkeypatch.setattr(router, "complete", bad_model)
@@ -404,7 +404,7 @@ def test_post_stream_request_error_after_started_writes_sse_error(router, live_s
 def test_post_broken_pipe_and_generic_error_before_stream(router, live_server, monkeypatch):
     server, port = live_server
 
-    def broken(body, headers=None, task_id=None, role=None, session=None):
+    def broken(body, headers=None, task_id=None, role=None, session=None, client_gone=None):
         raise BrokenPipeError("client went away")
 
     monkeypatch.setattr(router, "complete", broken)
@@ -412,7 +412,7 @@ def test_post_broken_pipe_and_generic_error_before_stream(router, live_server, m
                                 {"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
     assert status == 0 and body == b""
 
-    def boom(body, headers=None, task_id=None, role=None, session=None):
+    def boom(body, headers=None, task_id=None, role=None, session=None, client_gone=None):
         raise RuntimeError("router exploded")
 
     monkeypatch.setattr(router, "complete", boom)
@@ -474,7 +474,7 @@ def test_post_stream_error_write_failure_is_swallowed(router, monkeypatch):
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
             stream = FailingStream(failure)
 
-            def fake_complete(body_arg, headers=None, task_id=None, role=None, session=None):
+            def fake_complete(body_arg, headers=None, task_id=None, role=None, session=None, client_gone=None):
                 return "fake/model", stream
 
             monkeypatch.setattr(router, "complete", fake_complete)

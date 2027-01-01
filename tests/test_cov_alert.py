@@ -10,17 +10,28 @@ from megacook.alert import clear_alert, raise_alert, read_alerts
 
 
 def test_read_alerts_missing_corrupt_and_non_dict(cfg):
+    # Contract changed in #279: corrupt state used to read as {} ("no
+    # incidents"), which re-fired the external hook for an already-open
+    # incident. Present-but-untrustworthy state now raises AlertStateError;
+    # only a genuinely absent file reads as {}.
     assert read_alerts(cfg) == {}
 
     path = Path(cfg["server"]["state_dir"]) / "alerts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json")
-    assert read_alerts(cfg) == {}
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
 
     path.write_text('["not", "a", "dict"]')
-    assert read_alerts(cfg) == {}
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
 
+    # Records must carry the full schema raise_alert writes.
     path.write_text('{"k": {"open": true}}')
+    with pytest.raises(alert_mod.AlertStateError):
+        read_alerts(cfg)
+
+    path.write_text('{"k": {"open": true, "at": 1.0, "message": "m"}}')
     assert read_alerts(cfg)["k"]["open"] is True
 
 
@@ -75,8 +86,10 @@ def test_alert_hook_failure_is_logged_and_alert_still_open(cfg, monkeypatch, cap
 
     assert calls and calls[0]["command"] == ["/bin/true"]
     assert calls[0]["timeout"] == 7
-    assert calls[0]["extra"] == {"MEGACOOK_ALERT_KEY": "unit-failed:z.service",
-                                 "MEGACOOK_ALERT_MESSAGE": "boom"}
+    assert calls[0]["extra"]["MEGACOOK_ALERT_KEY"] == "unit-failed:z.service"
+    assert calls[0]["extra"]["MEGACOOK_ALERT_MESSAGE"] == "boom"
+    assert calls[0]["extra"]["MEGACOOK_IDEMPOTENCY_KEY"].startswith(
+        "alert:unit-failed:z.service:")
     assert "OPENROUTER_API_KEY" in calls[0]["hide"]
     assert "alert hook failed (RuntimeError)" in caplog.text
     assert read_alerts(cfg)["unit-failed:z.service"]["open"] is True

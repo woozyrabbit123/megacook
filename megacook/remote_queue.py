@@ -53,10 +53,12 @@ import argparse
 import contextlib
 import fcntl
 import hmac
+import http.client
 import http.server
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -702,7 +704,15 @@ class QueueClient:
     def job(self, job_id):
         return self.request("GET", "/job?id=" + urllib.parse.quote(str(job_id), safe=""))
 
-    def enqueue(self, prompt, **fields):
+    def enqueue(self, prompt, idempotency_key=None, **fields):
+        # A stable idempotency key (task-derived) becomes the job id: the
+        # store deduplicates on it, so a retried enqueue returns the existing
+        # job instead of dispatching the prompt twice. Without a key/id each
+        # call is a new job, by design (identical prompts may be intentional).
+        if idempotency_key is not None:
+            if fields.get("id") not in (None, idempotency_key):
+                raise ValueError("id and idempotency_key disagree")
+            fields["id"] = idempotency_key
         return self.request("POST", "/enqueue", {"prompt": prompt, **fields})
 
     def claim(self, node, worker_id, cap=1, accept_models=None):
@@ -722,6 +732,17 @@ class QueueClient:
 
 
 # --------------------------------------------------------------------- worker
+class LlmWallClockTimeout(QueueError):
+    """The entire LLM request + response read exceeded the wall-clock budget."""
+
+    def __init__(self, seconds):
+        super().__init__(
+            "llm_timeout",
+            "llm call exceeded %.2fs wall-clock timeout" % seconds,
+            http_status=504)
+        self.seconds = float(seconds)
+
+
 class RemoteQueueWorker:
     """Claims jobs from the shared queue and runs each with one LLM call.
 
@@ -754,6 +775,8 @@ class RemoteQueueWorker:
         self.cap = max(1, int(cap))
         self.accept_models = list(accept_models) if accept_models else None
         self.llm_timeout = float(llm_timeout)
+        if not (self.llm_timeout > 0) or self.llm_timeout != self.llm_timeout:
+            raise ValueError("llm_timeout must be a positive number of seconds")
         self.poll_seconds = float(poll_seconds)
         self.out_dir = out_dir
         self.log = log
@@ -763,6 +786,38 @@ class RemoteQueueWorker:
         if self.log:
             record = {"at": utcnow(), "event": event, **fields}
             self.log(json.dumps(record))
+
+    @staticmethod
+    def _deadline_opener(sockets):
+        """Build a no-proxy opener that publishes each live connection socket.
+
+        urllib's ``timeout`` is a per-socket idle timeout, not a wall-clock
+        deadline.  Recording the live socket lets ``_chat`` cap every read to
+        the *remaining* budget and interrupt a stalled header/body read when
+        the deadline expires.
+        """
+        def connection_class(base):
+            class _DeadlineConnection(base):
+                def getresponse(self):
+                    resp = super().getresponse()
+                    if self.sock is not None and self.sock not in sockets:
+                        sockets.append(self.sock)
+                    return resp
+            return _DeadlineConnection
+
+        http_conn = connection_class(http.client.HTTPConnection)
+        https_conn = connection_class(http.client.HTTPSConnection)
+
+        class _HTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(http_conn, req)
+
+        class _HTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(https_conn, req)
+
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _HTTPHandler(), _HTTPSHandler())
 
     def _chat(self, job):
         model = job.get("model") or self.model
@@ -775,14 +830,61 @@ class RemoteQueueWorker:
         req = urllib.request.Request(
             self.llm_url + "/chat/completions", data=json.dumps(body).encode("utf-8"),
             headers=headers, method="POST")
+
+        deadline = time.monotonic() + self.llm_timeout
+        sockets = []
+        opener = self._deadline_opener(sockets)
+        expired = threading.Event()
+
+        def _expire():
+            expired.set()
+            for sock in list(sockets):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def _timeout():
+            return LlmWallClockTimeout(self.llm_timeout)
+
+        def _remaining():
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise _timeout()
+            return deadline - time.monotonic()
+
+        def _read_bounded(resp):
+            chunks = []
+            while True:
+                left = _remaining()
+                for sock in list(sockets):
+                    try:
+                        sock.settimeout(left)
+                    except OSError:
+                        pass
+                # read1 performs at most one underlying socket read, so the
+                # deadline is re-checked even on a trickling response.
+                chunk = resp.read1(65536)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+
+        timer = threading.Timer(self.llm_timeout, _expire)
+        timer.daemon = True
+        timer.start()
         try:
-            with self._opener.open(req, timeout=self.llm_timeout) as resp:
-                data = json.loads(resp.read() or b"{}")
+            with opener.open(req, timeout=self.llm_timeout) as resp:
+                data = json.loads(_read_bounded(resp) or b"{}")
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:300].decode("utf-8", "replace")
             raise RuntimeError("llm HTTP %d: %s" % (exc.code, raw))
+        except LlmWallClockTimeout:
+            raise
         except (urllib.error.URLError, OSError, ValueError) as exc:
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise _timeout() from exc
             raise RuntimeError("llm call failed: %s" % exc)
+        finally:
+            timer.cancel()
         try:
             answer = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
@@ -1003,8 +1105,8 @@ def _cmd_submit(args):
     if not prompt:
         raise SystemExit("submit needs a prompt or --prompt-file")
     fields = {}
-    for key in ("id", "kind", "model", "max_attempts", "max_tokens"):
-        value = getattr(args, key)
+    for key in ("id", "kind", "model", "max_attempts", "max_tokens", "idempotency_key"):
+        value = getattr(args, key, None)
         if value is not None:
             fields[key] = value
     answer = client.enqueue(prompt, **fields)
@@ -1102,6 +1204,9 @@ def build_parser():
     submit.add_argument("--prompt-file")
     submit.add_argument("--id", help="job id (1-128 chars: letters, digits, '.', "
                                      "'_', '-'; no path separators or '..')")
+    submit.add_argument("--idempotency-key", dest="idempotency_key",
+                        help="stable task-derived key; a retried submit with the "
+                             "same key returns the existing job instead of a duplicate")
     submit.add_argument("--kind", default="prompt")
     submit.add_argument("--model")
     submit.add_argument("--max-attempts", type=int)
@@ -1133,7 +1238,9 @@ def build_parser():
     work.add_argument("--accept-model", action="append", metavar="MODEL",
                       help="only claim jobs whose model hint is empty or in this list (repeatable)")
     work.add_argument("--cap", type=int, default=1, help="max concurrent jobs this worker wants")
-    work.add_argument("--llm-timeout", type=float, default=180.0)
+    work.add_argument("--llm-timeout", type=float, default=180.0,
+                      help="total wall-clock budget in seconds for the whole LLM "
+                           "request and response read (default: 180.0)")
     work.add_argument("--poll-seconds", type=float, default=2.0)
     work.add_argument("--out-dir", help="write <job_id>.json records here")
     work.add_argument("--once", action="store_true", help="one claim attempt then exit")

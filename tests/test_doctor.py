@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
 
 import megacook.cli as cli_mod
 from megacook import doctor
-from megacook.config import DEFAULT_TEMPLATE, load, validate
+from megacook.config import DEFAULT_TEMPLATE, config_path, load, validate
+from megacook import privacy
 
 SECRET = "sk-or-canary-VALUE-9f3a2b7c1111"
 
@@ -94,6 +96,51 @@ def test_report_structure_keys_present_absent_and_no_values(tmp_path):
             assert set(st) <= {"name", "state", "source", "note"}
 
 
+def test_xdg_config_is_reported_and_its_custom_kill_switch_is_honored(
+        tmp_path, monkeypatch):
+    config_dir = tmp_path / "xdg" / "megacook"
+    config_dir.mkdir(parents=True)
+    switch_dir = tmp_path / "switches"
+    switch_dir.mkdir()
+    switch_path = switch_dir / "kill-switch"
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        _template_text().replace(
+            'kill_switch_path = "/etc/megacook/kill-switch"',
+            f'kill_switch_path = "{switch_path}"',
+        ),
+        encoding="utf-8",
+    )
+    config_file.chmod(0o444)
+    config_dir.chmod(0o555)
+    switch_dir.chmod(0o555)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    monkeypatch.setenv("MEGACOOK_DEV_CONFIG", "1")
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH", str(tmp_path / "system-switch"))
+
+    try:
+        assert config_path() == config_file
+        cfg = load()
+        assert privacy.kill_switch_on(cfg) is False
+        report = doctor.run_doctor(
+            env=dict(os.environ), env_file=str(tmp_path / "missing-env"),
+            gpu_probe=_fake_gpu,
+        )
+        assert report["config"]["path"] == str(config_file)
+        assert str(config_file) in doctor.render(report)
+
+        switch_dir.chmod(0o755)
+        switch_path.write_text("1\n", encoding="utf-8")
+        switch_path.chmod(0o444)
+        switch_dir.chmod(0o555)
+        assert privacy.kill_switch_on(cfg) is True
+    finally:
+        switch_dir.chmod(0o755)
+        config_dir.chmod(0o755)
+
+
 def test_zero_routable_providers_fails(tmp_path):
     report = doctor.run_doctor(
         config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
@@ -151,6 +198,35 @@ def test_missing_key_file_is_info_not_failure(tmp_path):
     assert row["status"] == "info"
     assert "not found" in row["detail"]
     assert report["ok"] is True
+
+
+def test_doctor_reports_user_unit_installation_and_activity(tmp_path, monkeypatch):
+    unit_dir = tmp_path / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    for unit in doctor.USER_SERVICE_UNITS:
+        (unit_dir / unit).write_text("[Service]\n", encoding="utf-8")
+
+    def systemctl(args, **kwargs):
+        state = "enabled" if args[2] == "is-enabled" else "active"
+        return SimpleNamespace(returncode=0, stdout=state, stderr="")
+
+    unit_status = doctor._user_unit_status
+    monkeypatch.setattr(
+        doctor, "_user_unit_status",
+        lambda env: unit_status(env, which=lambda name: "/usr/bin/systemctl", run=systemctl),
+    )
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"HOME": str(tmp_path)},
+        env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu,
+    )
+
+    assert report["services"] == [
+        {"unit": unit, "installed": True, "enabled": True, "active": True, "error": None}
+        for unit in doctor.USER_SERVICE_UNITS
+    ]
+    for unit in doctor.USER_SERVICE_UNITS:
+        assert _rows(report, f"service.{unit}")[0]["status"] == "ok"
+        assert f"service.{unit}" in doctor.render(report)
 
 
 def test_invalid_config_fails_but_still_reports_parsed_providers(tmp_path):
@@ -428,10 +504,237 @@ def test_run_cli_json_redacts_structure_before_dumps(canary, monkeypatch, capsys
 
     # Text mode keeps its existing behaviour for the same canary.
     assert doctor.run_cli(as_json=False) == 0
-    text = capsys.readouterr().out
-    assert "oops [redacted] end" in text
+
+    out = capsys.readouterr().out
+    assert "oops [redacted] end" in out
     if canary != "true":
-        assert canary not in text
+        assert canary not in out
+
+
+def test_zero_cost_ready_when_free_key_present(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE),
+        env={"GROQ_API_KEY": "gsk-test-value-1234"},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: READY"
+    assert z["status"] == "ok"
+    assert z["ok"] is True
+    assert "groq" in z["free_providers_routable"]
+    assert z["paid_providers_enabled"] == []
+    assert z["requires_paid"] is False
+    assert z["default_template_zero_cost"]["ok"] is True
+    row = _rows(report, "zero_cost.mode")[0]
+    assert row["status"] == "ok"
+    assert "£0 mode: READY" in row["detail"]
+
+
+def test_zero_cost_warn_when_no_free_key(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["status"] == "warn"
+    assert z["ok"] is True  # verdict itself is not a FAIL
+    assert z["requires_paid"] is False
+    assert "no free key yet" in z["reason"]
+    assert "megacook starts, but requests are refused" in z["reason"]
+    row = _rows(report, "zero_cost.mode")[0]
+    assert row["status"] == "warn"
+    # the shipped default template is still £0-valid even with no keys configured
+    assert z["default_template_zero_cost"]["ok"] is True
+    dt = _rows(report, "zero_cost.default_template")[0]
+    assert dt["status"] == "ok"
+    assert "zero provider keys" in dt["detail"]
+
+
+def test_zero_cost_fail_when_paid_provider_enabled(tmp_path):
+    text = _template_text() + (
+        "\n[providers.nous]\nenabled = true\n"
+        "base_url = \"https://api.nousresearch.com/v1\"\napi_key_env = \"NOUS_API_KEY\"\n"
+    )
+    path = _write_config(tmp_path, text)
+    report = doctor.run_doctor(config_file=str(path), env={"GROQ_API_KEY": "x"},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: NOT READY"
+    assert z["status"] == "fail"
+    assert z["ok"] is False
+    assert z["requires_paid"] is True
+    assert "nous" in z["paid_providers_enabled"]
+    row = _rows(report, "zero_cost.mode")[0]
+    assert row["status"] == "fail"
+    assert "paid provider enabled" in row["detail"]
+
+
+def test_zero_cost_warn_with_local_gpu_only(tmp_path):
+    # A local GPU can size a tier, but no local model lane is wired into the router
+    # and there is no free key -> WARN, never READY (requests would 403 task_class_refused).
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=_fake_gpu)
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["status"] == "warn"
+    assert z["ready"] is False
+    assert z["local_model_available"] is True
+    assert z["requires_paid"] is False
+    assert "enable [local_models] to wire it into the router" in z["reason"]
+    assert "requests are refused" in z["reason"]
+
+
+def test_zero_cost_warn_on_gpu_below_local_tier(tmp_path):
+    # A GPU that fits no local tier is NOT a £0 lane: 2048 MiB -> WARN, never READY.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": "nvidia-smi",
+                           "devices": [{"name": "Small GPU", "memory": "2048", "driver": "999.1"}]})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["status"] == "warn"
+    assert z["ready"] is False
+    assert z["local_model_available"] is False
+    assert z["requires_paid"] is False
+    assert "no local model tier" in z["reason"]
+    row = _rows(report, "zero_cost.mode")[0]
+    assert row["status"] == "warn"
+    gpu = next(a for a in report["additions"] if a["name"] == "gpu")
+    assert gpu["status"] == "warn"
+    assert "no local model tier" in gpu["unlocks"]
+    assert "unlocks local model sized to VRAM" not in gpu["unlocks"]
+
+
+def test_zero_cost_warn_on_driver_only_gpu_unknown_vram(tmp_path):
+    # Driver present but no devices / VRAM unknown -> no local tier -> WARN, never READY.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={}, env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": None, "devices": []})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: WARN"
+    assert z["ready"] is False
+    assert z["local_model_available"] is False
+    assert "no local model tier" in z["reason"]
+    gpu = next(a for a in report["additions"] if a["name"] == "gpu")
+    assert "unlocks local model sized to VRAM" not in gpu["unlocks"]
+    assert "no local model tier" in gpu["unlocks"]
+
+
+def test_zero_cost_small_gpu_with_free_key_still_ready_via_key(tmp_path):
+    # A sub-tier GPU does not block READY when a free key lane exists.
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "gsk-test-value-1234"},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": True, "tool": "nvidia-smi",
+                           "devices": [{"name": "Small GPU", "memory": "2048", "driver": "999.1"}]})
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: READY"
+    assert z["local_model_available"] is False
+    assert "groq" in z["reason"]
+    assert "local GPU also available" not in z["reason"]
+
+
+def test_zero_cost_non_allowlisted_provider_reason_not_mislabeled_paid(tmp_path):
+    text = _template_text() + "\n[providers.mystery]\nenabled = true\n"
+    path = _write_config(tmp_path, text)
+    report = doctor.run_doctor(config_file=str(path), env={},
+                               env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    z = report["zero_cost"]
+    assert z["verdict"] == "£0 mode: NOT READY"
+    assert z["paid_providers_enabled"] == []
+    assert "non-allowlisted provider enabled (refused): mystery" in z["reason"]
+    assert "paid provider enabled" not in z["reason"]
+
+
+def test_additions_block_content(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE),
+        env={"GROQ_API_KEY": "gsk-test-value-1234"},
+        env_file=str(tmp_path / "missing"),
+        gpu_probe=lambda: {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"})
+    adds = report["additions"]
+    names = [a["name"] for a in adds]
+    assert names == ["gpu", "free_keys", "paid_key", "another_machine", "cpu_ram"]
+    gpu = adds[0]
+    assert "none" in gpu["connected_now"]
+    assert "walk-up" in gpu["unlocks"]
+    assert "local models sized to VRAM" in gpu["unlocks"]
+    keys = adds[1]
+    assert "missing keys for" in keys["connected_now"]
+    assert "openrouter" in keys["connected_now"]  # no key provided
+    # groq has a key so it must not be listed as missing
+    missing_part = keys["connected_now"].split("; ready now")[0]
+    assert "groq" not in missing_part
+    assert "groq" in keys["connected_now"]  # reported as ready now
+    assert "extra free lanes" in keys["unlocks"]
+    paid = adds[2]
+    assert "refused by policy" in paid["connected_now"]
+    assert "hard-denied" in paid["unlocks"]
+    assert "booster" not in paid["unlocks"]
+    assert "trial credit" not in keys["unlocks"]
+    node = adds[3]
+    assert "not yet wired" in node["connected_now"]
+    assert "not yet wired" in node["unlocks"]
+    cpu = adds[4]
+    assert "logical CPU" in cpu["connected_now"]
+    assert "worker plan" in cpu["connected_now"]
+    assert "max_workers=" in cpu["connected_now"]
+    assert "more RAM/CPU" in cpu["unlocks"]
+
+
+def test_additions_gpu_present_reports_size_class(tmp_path):
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"GROQ_API_KEY": "x"},
+        env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu)
+    gpu = next(a for a in report["additions"] if a["name"] == "gpu")
+    assert "connected: 1 GPU(s): Fake RTX (8192 MiB)" == gpu["connected_now"]
+    assert "8B" in gpu["unlocks"]
+    assert "8192 MiB VRAM" in gpu["unlocks"]
+
+
+def test_render_shows_zero_cost_and_additions(tmp_path):
+    report = doctor.run_doctor(config_file=str(DEFAULT_TEMPLATE),
+                               env={"GROQ_API_KEY": "gsk-test-value-1234"},
+                               env_file=str(tmp_path / "missing"),
+                               gpu_probe=lambda: {"available": False, "tool": None, "reason": "nvidia-smi not found; no NVIDIA driver"})
+    text = doctor.render(report)
+    assert "Zero-cost mode" in text
+    assert "£0 mode: READY" in text
+    assert "default template £0-valid: ok" in text
+    assert "ADDITIONS (connected now -> what it unlocks)" in text
+    assert "walk-up" in text
+    assert "not yet wired" in text
+    assert "paid providers are hard-denied" in text
+    assert "optional booster lane" not in text
+    assert "worker plan" in text
+
+
+def test_zero_cost_and_additions_never_leak_secrets(tmp_path, monkeypatch, capsys):
+    secret = "sk-or-canary-LEAK-9999"
+    env_file = tmp_path / "env"
+    env_file.write_text(f"GROQ_API_KEY={secret}\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    monkeypatch.setenv("MEGACOOK_ENV_FILE", str(env_file))
+    for var in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_ACCOUNT_ID", "NVIDIA_API_KEY", "COHERE_API_KEY", "ZAI_API_KEY",
+                "OPENCODE_GO_API_KEY", "NOUS_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    data = json.loads(out)
+    assert data["zero_cost"]["verdict"] == "£0 mode: READY"
+    assert isinstance(data["additions"], list) and data["additions"]
+    assert secret not in out
+
+    rc = cli_mod.main(["doctor", "--config", str(DEFAULT_TEMPLATE)])
+    text = capsys.readouterr().out
+    assert rc == 0
+    assert "£0 mode: READY" in text
+    assert "ADDITIONS" in text
+    assert secret not in text
 
 
 def test_run_cli_reports_internal_error_instead_of_traceback(monkeypatch, capsys):

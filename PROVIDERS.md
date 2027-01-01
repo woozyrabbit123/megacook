@@ -64,6 +64,16 @@ arguments, `response_format` schemas, `stop`, message `name`) are serialised and
 and a conversation with no scannable message text is refused rather than treated as clean. The
 address rule requires a capitalised street name, so prose like "2 minutes each way" passes.
 
+OpenRouter's auto free router, `openrouter/free` (the one openrouter id without a `:free`
+suffix; exact id only), is treated the same way: it picks a free model per call and some free
+models train on prompts, so config requires `training = true` on that model and
+`no_personal_context = true` on `[providers.openrouter]`. The non-personal label gate and the
+hard filter above therefore apply to every request routed through it. Because the router picks
+the real model per call, the router also reads the upstream response's top-level `model` field
+and accepts the answer only when it names a concrete free id (`vendor/model:free`); a paid or
+missing model fails closed — the answer is never returned, the `openrouter/free` model is cooled
+for the normal backoff, and an `auto` request moves on to the next free candidate.
+
 ## Enable a disabled adapter
 
 After confirming the account is on a free or trial plan that matches these limits:

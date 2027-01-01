@@ -341,7 +341,8 @@ def test_private_patterns_filter(router, cfg, upstream):
     private_body = {"messages": [{"role": "user", "content": "status of project-omega"}]}
     model, obj = router.complete(private_body)
     assert obj["choices"]
-    assert model.startswith("openrouter/")
+    # Routed on a public free lane (the load spread may pick any free provider).
+    assert model.split("/")[0] in {p for p, _ in router.models() if p != "cohere"}
     sent = json.dumps(upstream.calls[-1]["body"]["messages"])
     assert "project-omega" not in sent
     assert "[REDACTED]" in sent
@@ -555,13 +556,17 @@ def test_status_report_unreadable_autoscaler_and_paid(router, store, monkeypatch
     store.set_state("autoscaler", "{broken")
     report = router.status_report()
     assert report["workers"]["status"] == "unreadable"
-    assert report["paid"] is None
+    assert report["paid"]["model"] is None
+    assert report["paid"]["spent_today_usd"] == 0
+    assert report["paid"]["spent_lifetime_usd"] == 0
     assert report["free_only"] is True
 
     # A paid model without the store's spend methods must not break the report.
     monkeypatch.setattr(router, "paid_model", lambda: ("nous", {"id": "paid-x"}), raising=False)
     report = router.status_report()
-    assert report["paid"] is None
+    assert report["paid"]["model"] is None
+    assert report["paid"]["spent_today_usd"] == 0
+    assert report["paid"]["spent_lifetime_usd"] == 0
 
     monkeypatch.setattr(store, "paid_spent_since", lambda day: 0.1234567, raising=False)
     monkeypatch.setattr(store, "paid_spent_total", lambda: 1.2345678, raising=False)

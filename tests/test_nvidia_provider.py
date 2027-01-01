@@ -160,6 +160,17 @@ def test_nvidia_without_key_is_skipped_not_called(cfg, clock, upstream):
     assert upstream.calls == []
 
 
+def test_nvidia_min_output_tokens_reaches_upstream_request(nv, upstream):
+    """A small client max_tokens is raised to the model's floor on the wire."""
+    c, st, r = nv
+    upstream.responses[NV] = [{"status": 200}]
+    body = req(NV_MODELS[0], "hi")
+    body["max_tokens"] = 32
+    r.complete(body)
+    assert len(upstream.calls) == 1
+    assert upstream.calls[0]["body"]["max_tokens"] == 512
+
+
 def test_nvidia_routes_with_key_and_bearer(nv, upstream):
     c, st, r = nv
     assert r.models() == [(NV, mid) for mid in NV_MODELS]

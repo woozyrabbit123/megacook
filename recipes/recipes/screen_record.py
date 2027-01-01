@@ -6,16 +6,18 @@ from rec import chk
 
 VERSION = 1
 DESCRIPTION = "Record screen with ffmpeg x11grab + big timer + live caption; verify with ffprobe"
-INPUTS = {"out": "/home/big-zenith/bigz-work/recipes/last_record.mp4",
+OUT_DIR = os.path.expanduser("~/bigz-work/recipes")
+OUTPUT = os.path.join(OUT_DIR, "last_record.mp4")
+INPUTS = {"out": OUTPUT,
           "secs": "4", "caption": "Big Z recipe: screen record", "fps": "12"}
 
 FFMPEG = os.path.expanduser('~/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin/ffmpeg')
 FFPROBE = os.path.expanduser('~/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin/ffprobe')
 FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
-CAP = '/home/big-zenith/bigz-work/recipes/live_caption.txt'
+CAP = os.path.join(OUT_DIR, "live_caption.txt")
 
 
-def run(out='/home/big-zenith/bigz-work/recipes/last_record.mp4', secs='4',
+def run(out=OUTPUT, secs='4',
         caption='Big Z recipe: screen record', fps='12'):
     secs = float(secs); fps = int(fps)
     open(CAP, 'w').write(caption)

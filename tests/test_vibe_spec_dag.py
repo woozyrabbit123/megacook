@@ -414,12 +414,12 @@ def test_vibe_models_are_free_only_and_honour_stage_routes(cfg):
     routed = copy.deepcopy(cfg)
     routed["roles"]["spec"] = {"model": "cloudflare/@cf/openai/gpt-oss-20b"}
     assert stage_candidates("spec", routed)[0] == "cloudflare/@cf/openai/gpt-oss-20b"
-    # once the Go Plus provider is configured, directive routing puts Muse Ember first
+    # once the Go Plus provider is configured, directive routing puts DeepSeek Flash first
     with_go = copy.deepcopy(cfg)
     with_go["providers"]["opencode-go"] = {"enabled": True, "models": [
-        {"id": "muse-ember-1.1", "free": True}, {"id": "deepseek-v4.1-flash", "free": True}]}
-    assert stage_candidates("spec", with_go)[0] == "opencode-go/muse-ember-1.1"
-    assert stage_candidates("dag", with_go)[1] == "opencode-go/deepseek-v4.1-flash"
+        {"id": "hy4-flash", "free": True}, {"id": "deepseek-v4.1-flash", "free": True}]}
+    assert stage_candidates("spec", with_go)[0] == "opencode-go/deepseek-v4.1-flash"
+    assert stage_candidates("dag", with_go)[1] == "opencode-go/hy4-flash"
     # a paid (free=False) or disabled model never becomes a candidate
     paid = copy.deepcopy(cfg)
     for p in paid["providers"].values():
@@ -536,11 +536,11 @@ def test_model_level_enabled_false_is_not_a_candidate(cfg):
 def test_provider_level_enabled_false_is_not_a_candidate(cfg):
     c = copy.deepcopy(cfg)
     c["providers"]["opencode-go"] = {"enabled": True, "models": [
-        {"id": "muse-ember-1.1", "free": True, "enabled": True}]}
-    assert "opencode-go/muse-ember-1.1" in available_free_models(c)
+        {"id": "hy4-flash", "free": True, "enabled": True}]}
+    assert "opencode-go/hy4-flash" in available_free_models(c)
     c["providers"]["opencode-go"]["enabled"] = False
     avail = available_free_models(c)
-    assert "opencode-go/muse-ember-1.1" not in avail
+    assert "opencode-go/hy4-flash" not in avail
     assert all(not m.startswith("opencode-go/") for m in stage_candidates("spec", c))
 
 

@@ -1,8 +1,10 @@
 # CLI reference: config checks and worker fleets
 
-Examples below use the default `/etc/megacook/config.toml` (`--system` layout). In the
-default user layout pass `--config ~/.config/megacook/config.toml` and prefix
-`MEGACOOK_DEV_CONFIG=1`, otherwise the CLI looks in `/etc/megacook/` and fails.
+Configuration discovery checks an explicit `--config` path, then
+`MEGACOOK_CONFIG`, `$XDG_CONFIG_HOME/megacook/config.toml`, and
+`~/.config/megacook/config.toml`, before falling back to the packaged config.
+The explicit and environment override paths are selected as given; the XDG and
+home locations are used when their config files exist.
 
 ## megacook check-config
 
@@ -18,6 +20,13 @@ A valid config prints `configuration OK` and exits 0; a config file that is not
 owned by root is refused with exit code 2. If `heartbeat.takeover_command` is
 set, the split-brain warning is printed as well.
 
+## megacook cache
+
+`megacook cache stats [--json]` shows the persistent response cache's entries,
+bytes and limits; `megacook cache clear` deletes all persisted entries. The
+cache lives in `[cache] dir` (default `<state_dir>/response-cache`, separate
+from quota data) and is only written when `[cache] persistent = true`.
+
 ## megacook doctor
 
 `megacook doctor` diagnoses the local setup: the environment, which API keys
@@ -28,6 +37,30 @@ command exits non-zero when a check fails.
 ```bash
 megacook doctor --json
 ```
+
+## megacook local discover
+
+`megacook local discover` probes only the configured `[local_models]`
+endpoints plus the standard loopback ports (Ollama `:11434`, llama.cpp
+`:8080`) with short timeouts, no redirects and no proxy, and prints the
+detected models plus a proposed `[local_models]` config snippet. It never
+rewrites the read-only config and never downloads models. Cloud-backed
+model ids (Ollama `-cloud` models) are reported as refused, never proposed.
+
+```bash
+megacook local discover
+megacook local discover --json
+```
+
+The lane itself is opt-in in config: literal loopback endpoints only
+(hostnames, even `localhost`, are refused), an explicit allowed-model list,
+and `policy = "fallback"` (local after the cloud free lanes) or `"prefer"`
+(local first). Enabled local models appear in `/v1/models` and serve JSON
+and SSE chat completions keylessly. A request can ask for local-only
+routing with model `local` or header `x-megacook-local-only: 1`; if no
+local model is available it fails without contacting a cloud provider.
+Private requests use the lane only when `local` is also listed in
+`security.private_providers`.
 
 ## megacook autoscaler
 
@@ -116,10 +149,12 @@ megacook secgate --kind merge --file artifact.txt
 
 `megacook enable-provider <provider>` clears a hard-disable on a provider after
 the owner has checked the account. A disabled provider is skipped by the router
-until it is re-enabled this way; the provider name is the only argument.
+until it is re-enabled this way; the provider name is the only argument. The
+name must be a provider key from the config (e.g. `zai`), not a model id;
+anything else is refused as an unknown provider.
 
 ```bash
-megacook enable-provider deepseek
+megacook enable-provider zai
 ```
 
 ## megacook alert
@@ -183,10 +218,38 @@ megacook record-crash --unit megacook-router.service
 ## megacook rank
 
 `megacook rank` shows the measured model rankings. `--json` prints the ranking
-as JSON instead of a table.
+as JSON instead of a table. `--task <class>` (e.g. `code`, `extraction`,
+`reasoning`, `tool_calling`, `summarising`) explains the quality-aware order
+for that task class, showing quality, sample counts, base score, provider
+health and p50 latency per model.
 
 ```bash
 megacook rank --json
+megacook rank --task code
+```
+
+## megacook eval run
+
+`megacook eval run` measures which free models are good at each task class.
+It runs a fixed, public, deterministic eval set (coding, structured
+extraction, reasoning, tool calling and summarisation checks graded by
+deterministic oracles) through the loopback router, pinning every call to
+the named model; a response served by a different model is skipped rather
+than credited. `--max-calls` is required and caps the run; completed
+(model, case) pairs are skipped on re-run, so a run stopped by quota
+exhaustion resumes where it left off (`--force` re-runs everything).
+`--set <file.jsonl>` extends the built-in set with user cases
+(`{"id", "prompt", "category", "oracle"}` per line, optional `tools`);
+`--set-only` runs only that file. Scores are stored per model and category
+with sample counts and timestamps in the state directory; no prompt or
+response text is stored. Enable `[ranking] quality_aware` to let `auto`
+use the scores, and `[ranking] quality_live_outcomes` to let
+`POST /v1/megacook/task` outcomes (with `model` and `task_class` fields)
+update them too.
+
+```bash
+megacook eval run --models groq/openai/gpt-oss-20b --max-calls 20
+megacook eval run --models a/model,b/model --set my-cases.jsonl --max-calls 50 --json
 ```
 
 ## megacook opencode run
@@ -214,7 +277,7 @@ megacook backup
 
 `megacook router` runs the local OpenAI-compatible router. It takes no
 subcommand-specific flags; the global `--config` option selects the
-configuration file (default: `/etc/megacook/config.toml`).
+configuration file (default: XDG discovery, then the packaged config).
 
 ```bash
 megacook --config ~/.config/megacook/config.toml router
@@ -222,8 +285,11 @@ megacook --config ~/.config/megacook/config.toml router
 
 ## megacook usage
 
-`megacook usage` shows token usage per model. `--json` prints the usage report
-as JSON instead of a table.
+`megacook usage` shows token usage per model, plus usage by priority
+(interactive/normal/background) and remaining priority reserve when configured.
+`--json` prints the usage report as JSON instead of a table, including the
+`priority` block (fractions, reserve remaining per bucket, usage by priority,
+provider rate-limit header view).
 
 ```bash
 megacook usage --json
@@ -259,6 +325,45 @@ directory to check.
 megacook vibe check ~/.local/state/megacook/vibe/<run-id>
 ```
 
+## megacook vibe build
+
+`megacook vibe build <plan-dir> --repo <git-repo>` executes a vibe plan. It
+revalidates the plan and refuses to run when the plan is invalid, the target
+repository has uncommitted changes, bubblewrap is missing, or the kill switch
+is active. Each dependency wave runs in parallel (up to `--max-parallel`,
+default 4), every task in its own git worktree based on the completed
+previous wave, using the sandboxed free-model worker (`--worker-cmd` runs a
+scripted command instead, still sandboxed; there is no unsandboxed mode).
+Changes outside a task's declared files — including symlink escapes and
+`.git` tampering — are rejected, and the task's declared test runs inside
+the sandbox. Successful tasks are integrated into a dedicated local branch
+(`--branch`, default `vibe-build/<plan>-<hash>`); a merge conflict or failed
+test gets a bounded retry (`--retries`, default 1), then dependent tasks are
+marked blocked while unrelated tasks continue. State is persisted privately
+in `<plan-dir>/build-state.json` after every task, so re-running resumes
+without repeating completed tasks and safely rebuilds an interrupted one.
+Finally every acceptance check's mapped tests run on the integration branch
+and `<plan-dir>/build-report.json` (mode 600) maps each check to its result;
+the exit code is non-zero unless everything passes. The current branch and
+working tree are never modified, and nothing is pushed or turned into a pull
+request. Other options: `--model` (repeatable `opencode/<free-model>`),
+`--timeout`, `--test-timeout`, `--work-root` (default
+`<plan-dir>/.vibe-build`), `--kill-switch-path`, and `--json`.
+
+```bash
+megacook vibe build ./vibe-demo --repo ~/src/my-app --max-parallel 4
+```
+
+## megacook vibe status
+
+`megacook vibe status <plan-dir>` shows the persisted build state for a plan
+(per-task status and attempts, integration branch); `--json` prints it as
+JSON. Before any build it reports every task as pending.
+
+```bash
+megacook vibe status ./vibe-demo
+```
+
 ## megacook remote-queue
 
 `megacook remote-queue` is a shared lease-based queue for workers on several
@@ -289,3 +394,51 @@ request. Its subcommands are `run`, `serve`, `submit` and `status`. Run
 ```bash
 megacook selfbuild status
 ```
+
+## megacook batch
+
+`megacook batch` runs resumable record and document processing through the
+loopback router (literal `127.0.0.1`/`[::1]` only; `--router-url` overrides
+the config port). It needs no provider keys of its own: the router enforces
+the kill switch, the £0/free-model wall, privacy and approval checks on every
+call. Results are written locally only.
+
+```bash
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch document ./notes --task summarise|extract|translate --out result.json
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl
+megacook batch cancel --out results.jsonl
+```
+
+`run` reads JSONL records, each with a stable string/integer `id`; the prompt
+template supports `{field}` placeholders (and `{{`/`}}` for literal braces)
+with no attribute access, format specs or code evaluation, and a missing
+field fails the batch before any model call. `document` takes a plain-text or
+Markdown file or directory, splits at headings/paragraphs into
+`--chunk-chars` chunks (default 6000), maps each chunk, then hierarchically
+reduces groups of `--reduce-group` (default 4) to one result; extracted items
+keep `source_file`/`chunk`/`chunk_id` references, and `--language` sets the
+translate target (default English). Document output defaults to
+`<name>.megacook-batch.json` in the current directory.
+
+Shared options: `--concurrency N` (default 4), `--max-calls N` (default 1000,
+counting retries; reaching it pauses the batch), `--max-wait-seconds S`
+(default 3600; overall limit for waiting out quota `Retry-After`),
+`--model` (default `auto`), `--state-dir`, and `--new-batch` (discard the
+checkpoint and start over — required after inputs change, since resume
+otherwise refuses changed input/template/document hashes). `run` and
+`document` accept `--dry-run`, which prints record/chunk counts and estimated
+calls (map + reduce) without contacting a model or writing state.
+
+Progress is persisted after every record in `<out>.megacook-batch/`
+(directory 0700, files 0600), output records are written in deterministic
+input order with `id`/`status`/`model`/`result`, and a lock file prevents two
+processes running the same batch. A kill switch turning on mid-run, quota
+exhaustion past the wait limit, the call cap, or `cancel` all pause/cancel
+without losing completed records; `resume` (identified by `--out` or
+`--state-dir`) skips completed records. Exit code is 0 only when the batch
+completes. Symlinks are never followed out of a document input directory,
+input files are never overwritten, output must not be inside the document
+input directory, and writing through an existing output symlink is refused.
+Prompts and upstream error bodies never appear in error messages.

@@ -452,7 +452,7 @@ def test_b02_executes_answer_in_scrubbed_subprocess(monkeypatch):
         "old": "    if now > boundary(today):",
         "new": ('    if __import__("os").environ.get("OPENCODE_GO_API_KEY") '
                 'or __import__("os").environ.get("MEGACOOK_TEST_TOKEN") '
-                'or __import__("os").environ.get("HOME") == "/home/big-zenith": '
+                f'or __import__("os").environ.get("HOME") == {str(Path.home())!r}: '
                 'raise RuntimeError("SECRET LEAKED")'),
     }
     res = verify.verify(task, answer)
@@ -465,7 +465,7 @@ def test_b02_executes_answer_in_scrubbed_subprocess(monkeypatch):
 def test_b02_child_is_sandboxed_from_host_home_and_repo():
     task = _task("b02-day-window-flipped-guard")
     repo = str(common.REPO_ROOT)
-    new = ('    if __import__("os").path.exists("/home/big-zenith/.hermes/.env") '
+    new = (f'    if __import__("os").path.exists({str(Path.home() / ".hermes/.env")!r}) '
            f'or __import__("os").path.exists({repo!r}) '
            'or __import__("os").environ.get("OPENCODE_GO_API_KEY"): '
            'raise RuntimeError("SECRET LEAKED")\n'
@@ -544,7 +544,8 @@ def test_b01_node_runs_with_scrubbed_env(monkeypatch):
     answer = {
         "line": 62,
         "old": "  habit.ticks.push(dateStr);",
-        "new": ('  if (process.env.OPENCODE_GO_API_KEY || process.env.HOME === "/home/big-zenith") '
+        "new": (f'  if (process.env.OPENCODE_GO_API_KEY || process.env.HOME === '
+                f'{json.dumps(str(Path.home()))}) '
                 'throw new Error("SECRET LEAKED"); '
                 'if (!habit.ticks.includes(dateStr)) habit.ticks.push(dateStr);'),
     }

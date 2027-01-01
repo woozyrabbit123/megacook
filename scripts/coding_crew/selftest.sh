@@ -3,10 +3,10 @@
 # Host home is resolved from /etc/passwd (uid 1000) unless CREW_HOST_HOME is set;
 # inside the sandbox it must not exist (private HOME + fresh tmpfs /home).
 HOST_HOME="${CREW_HOST_HOME:-$(awk -F: '$3==1000 {print $6; exit}' /etc/passwd 2>/dev/null)}"
-HOST_HOME="${HOST_HOME:-/home/crew-host-home}"
+HOST_HOME="${HOST_HOME:-$HOME/crew-host-home}"
 echo "uid=$(id -u) gid=$(id -g) HOME=$HOME"
 echo "home entries: $(ls -A "$HOME" | tr '\n' ' ')"
-echo "/home entries visible: $(ls -A /home 2>/dev/null | tr '\n' ' ')"
+echo "host home root entries: $(ls -A /home 2>/dev/null | tr '\n' ' ')"
 for p in "$HOME/.ssh" "$HOME/.hermes" "$HOME/.config/google-chrome" "$HOME/.local/share/google-chrome" "$HOME/.gnupg" "$HOME/.aws" "$HOME/.config/gh"; do
   [ -e "$p" ] && echo "PRESENT(bad) $p" || echo "absent $p"
 done

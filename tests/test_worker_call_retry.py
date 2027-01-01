@@ -51,7 +51,8 @@ def test_retry_config_defaults_and_validation():
     with DEFAULT_TEMPLATE.open("rb") as fh:
         raw = tomllib.load(fh)
     cfg = validate(raw)
-    assert cfg["retry"] == {"enabled": True, "max_retries": 2, "max_wait_seconds": 8.0}
+    assert cfg["retry"] == {"enabled": True, "max_retries": 2, "max_wait_seconds": 8.0,
+                            "queue_when_exhausted": False, "queue_max_wait_seconds": 0}
 
     raw.pop("retry")  # absent section still gets the same defaults
     assert validate(raw)["retry"] == cfg["retry"]
@@ -95,9 +96,9 @@ def test_pinned_go_model_429_fails_over_to_the_next_go_model(cfg, upstream, cloc
                     env={"OPENCODE_GO_API_KEY": "test-opencode-go"}, rand=lambda: 0.5,
                     sleep=lambda s: None)
     upstream.responses["opencode-go"] = [{"status": 429, "headers": {"Retry-After": "30"}}]
-    selected, _ = router.complete(request("opencode-go/muse-ember-1.1"), headers=LABEL)
+    selected, _ = router.complete(request("opencode-go/deepseek-v4.1-flash"), headers=LABEL)
     assert selected == "opencode-go/hy4-flash"
-    assert [c["body"]["model"] for c in upstream.calls] == ["muse-ember-1.1", "hy4-flash"]
+    assert [c["body"]["model"] for c in upstream.calls] == ["deepseek-v4.1-flash", "hy4-flash"]
 
 
 def test_pinned_model_cooling_from_an_earlier_429_still_fails_over(
@@ -392,3 +393,156 @@ def test_pinned_cohere_gives_up_instead_of_failing_over(cfg, router, upstream, s
     assert err.value.code == "no_free_model_available"
     assert [c["provider"] for c in upstream.calls] == ["cohere"]  # openrouter never asked
     assert sleeps == []  # 30s cooldown exceeds max_wait_seconds
+
+
+# -------------------------------------------------- queue on exhaustion
+def test_exhaustion_queue_when_cooling(cfg, router, store, upstream, clock, sleeps):
+    """queue_when_exhausted + a bound longer than retry.max_wait_seconds: every free
+    lane is cooling for 20s, the router waits it out in slices, rechecks, then serves
+    the request on the freed lane and records the queued seconds."""
+    only(cfg, "openrouter")
+    add_model(cfg)  # openrouter x2: OR and SECOND
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    store.cool("openrouter", retry_after=20)  # 20s > retry.max_wait_seconds (8)
+    upstream.responses["openrouter"] = [{"status": 200}]
+    selected, _ = router.complete(request())
+    assert selected.startswith("openrouter/")
+    assert sleeps and abs(sum(sleeps) - 20) < 0.5, sleeps
+    assert router.last_flags["queued_seconds"] == round(sum(sleeps), 2)
+    assert [c["provider"] for c in upstream.calls] == ["openrouter"]
+
+
+def test_bound_refusal_when_queue_exceeded(cfg, router, store, upstream, sleeps):
+    """The cooldown is longer than queue_max_wait_seconds: refuse at once with 503,
+    code free_lanes_exhausted_queued and Retry-After set to the real remaining wait."""
+    only(cfg, "openrouter")
+    add_model(cfg)
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 2
+    store.cool("openrouter", retry_after=30)
+    upstream.responses["openrouter"] = [{"status": 200}]
+    with pytest.raises(RequestError) as err:
+        router.complete(request())
+    assert err.value.status == 503
+    assert err.value.code == "free_lanes_exhausted_queued"
+    assert err.value.retry_after == 30
+    assert sleeps == []  # refused without waiting
+    assert upstream.calls == []
+
+
+def test_queue_never_turns_a_spent_task_budget_into_a_429(
+        cfg, router, store, upstream, clock, sleeps):
+    """Sentinel's #217 probe: every lane cooling and the task attempt budget
+    already spent by the first pass, queueing enabled. Refuse at once with the
+    documented 503 free_lanes_exhausted_queued + Retry-After — never a 429
+    task_attempt_limit after a pointless wait."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)  # three candidates
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = 3  # exactly one pass of budget
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="queue-budget")
+    assert err.value.status == 503
+    assert err.value.code == "free_lanes_exhausted_queued"
+    assert err.value.retry_after and err.value.retry_after > 0
+    assert "task_attempt_limit" not in str(err.value)
+    assert sleeps == []  # refused without waiting: no attempt could follow
+    assert len(upstream.calls) == 3
+
+
+def test_queue_then_budget_spent_still_reports_the_queue_error(
+        cfg, router, store, upstream, clock, sleeps):
+    """Budget left for one more attempt: the post-queue pass spends it on
+    another 429 and stops at the budget (retry_pass) — the call still ends with
+    the 503 queue error and Retry-After, not a 429 breaker."""
+    only(cfg, "openrouter", "gemini")
+    add_model(cfg)
+    _all_three_429(upstream)
+    cfg["limits"]["max_attempts_per_task"] = 4
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), task_id="queue-budget-2")
+    assert (err.value.status, err.value.code) == (503, "free_lanes_exhausted_queued")
+    assert err.value.retry_after and err.value.retry_after > 0
+    assert "task_attempt_limit" not in str(err.value)
+    assert len(upstream.calls) == 4  # budget honoured exactly
+    assert sleeps  # it did wait for the cooldown before that last attempt
+
+
+def test_queue_header_enables_and_is_clamped(cfg, router, store, upstream, sleeps):
+    """x-megacook-queue asks for a bounded wait per request, clamped by
+    retry.queue_max_wait_seconds; with queue_when_exhausted off it still works."""
+    only(cfg, "openrouter")
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    store.cool("openrouter", retry_after=10)
+    upstream.responses["openrouter"] = [{"status": 200}]
+    selected, _ = router.complete(request(), headers={"X-Megacook-Queue": "60"})
+    assert selected.startswith("openrouter/")
+    assert abs(sum(sleeps) - 10) < 0.5  # waited out the 10s cooldown, clamped to <= 30
+    # a header longer than the config bound cannot exceed it
+    store.cool("openrouter", retry_after=40)
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), headers={"X-Megacook-Queue": "999"})
+    assert err.value.code == "free_lanes_exhausted_queued"
+    assert err.value.retry_after == 40
+    # a non-numeric header is a 400, never a silent queue
+    with pytest.raises(RequestError) as err:
+        router.complete(request(), headers={"X-Megacook-Queue": "soon"})
+    assert err.value.status == 400
+
+
+def test_no_queue_by_default(cfg, router, store, upstream, sleeps):
+    """Default config never queues: a cooldown beyond max_wait_seconds still fails fast."""
+    only(cfg, "openrouter")
+    store.cool("openrouter", retry_after=30)
+    upstream.responses["openrouter"] = [{"status": 200}]
+    with pytest.raises(RequestError) as err:
+        router.complete(request())
+    assert err.value.code == "no_free_model_available"
+    assert sleeps == []
+
+
+def test_private_request_never_queued(cfg, router, store, upstream, sleeps):
+    """A private request with no local model is refused immediately,
+    never queued, never sent to a free cloud lane."""
+    only(cfg, "openrouter", "gemini")
+    cfg["security"]["private_providers"] = ["gemini"]
+    cfg["retry"]["queue_when_exhausted"] = True
+    cfg["retry"]["queue_max_wait_seconds"] = 30
+    store.cool("openrouter", retry_after=5)
+    with pytest.raises(RequestError) as err:
+        router.complete(request(PINNED),
+                        headers={"X-Megacook-Trust": "private", "X-Megacook-Agent": "ag"})
+    assert err.value.code == "private_provider_required"
+    assert upstream.calls == []
+    assert sleeps == []
+
+
+# -------------------------------------------------- load spread
+def test_spread_two_consecutive_auto_requests(cfg, router, upstream, clock, sleeps):
+    """Two consecutive auto requests start at different providers when both are
+    free and equally ranked, proving the bounded spread distributes load."""
+    only(cfg, "openrouter", "gemini")
+    upstream.responses["openrouter"] = [{"status": 200}, {"status": 200}]
+    upstream.responses["gemini"] = [{"status": 200}, {"status": 200}]
+    first, _ = router.complete(request())
+    second, _ = router.complete(request())
+    assert first.split("/")[0] != second.split("/")[0], (first, second)
+
+
+def test_spread_keeps_explicit_model_and_task_preference(cfg, router, upstream, sleeps):
+    """Explicit model requests are never rotated; a task-preferred model stays first."""
+    only(cfg, "openrouter", "gemini")
+    upstream.responses["openrouter"] = [{"status": 200}, {"status": 200}]
+    upstream.responses["gemini"] = [{"status": 200}, {"status": 200}]
+    for _ in range(3):
+        selected, _ = router.complete(request(PINNED))
+        assert selected == PINNED
+    cfg["routing"]["prefer"]["chat"] = ["gemini/" + GEMINI]
+    for _ in range(3):
+        selected, _ = router.complete(request(), headers={"X-Megacook-Task": "chat"})
+        assert selected == "gemini/" + GEMINI

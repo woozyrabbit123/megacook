@@ -8,7 +8,9 @@ replace and fsyncs the parent directory afterwards where the platform allows it.
 """
 from __future__ import annotations
 
+import errno
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -60,9 +62,23 @@ def atomic_write_bytes(path: Path, data: bytes, *, mkdir: bool = False) -> None:
 
 
 def open_private_lock(path: Path):
-    """Open an append-mode lock file that is 0600 from creation."""
+    """Open an append-mode lock file that is 0600 from creation.
+
+    Fail closed on a planted link or non-regular file at the lock path:
+    following a symlink (or opening a hardlink/FIFO) would fchmod a file
+    that is not the lock and hand callers a flock on the wrong inode, so
+    two processes could each believe they hold the same lock.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL, "lock path is not a private regular file", str(path))
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
     return os.fdopen(fd, "a+")

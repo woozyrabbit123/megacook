@@ -188,13 +188,19 @@ def _read_bounded(p: Path, raw: str, remaining: int, total: int,
     Reads are capped by the remaining char budget: each chunk requests only
     enough bytes to prove the file fits or to cross the limit (a UTF-8 char
     is at most 4 bytes, so ``remaining + 1 - chars + 3`` bytes always makes
-    progress and a huge file is refused after a bounded prefix).  The opened
+    progress and a huge file is refused after a bounded prefix).  The file
+    is opened with O_NOFOLLOW, so a symlink -- benign-looking or swapped in
+    after the existence check (TOCTOU) -- is refused instead of followed
+    into a private store the resolved-path check did not see, and the opened
     file is fstat-checked, so a non-regular file swapped in after the
     existence check (FIFO, device, directory) is refused instead of read.
+    Only an empty read is EOF: a short read is not, so it neither truncates
+    the pack nor splits a multi-byte character into a spurious refusal.
     """
     try:
         fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                     | getattr(os, "O_CLOEXEC", 0))
+                     | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         raise UsageError(f"context file not found: {raw}") from None
     except OSError as exc:
@@ -219,9 +225,10 @@ def _read_bounded(p: Path, raw: str, remaining: int, total: int,
             if seen < 8192 and b"\x00" in chunk[:8192 - seen]:
                 raise PolicyRefusal(f"refused: context file is binary: {raw}")
             seen += len(chunk)
-            # A short read on a regular file is EOF; decode final=True there
-            # so a truncated multi-byte sequence is non-UTF-8, not oversize.
-            eof = len(chunk) < want
+            # Only an empty read is EOF (a short read is not); decode
+            # final=True there so a truncated multi-byte sequence at true
+            # EOF is non-UTF-8, not oversize.
+            eof = not chunk
             try:
                 piece = decoder.decode(chunk, final=eof)
             except UnicodeDecodeError:

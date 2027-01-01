@@ -132,6 +132,78 @@ def test_read_context_refuses_non_regular_file_swapped_in(tmp_path, monkeypatch)
         guard.read_context(["/dev/null"])
 
 
+def _short_reads(monkeypatch, cap=3):
+    """Make every os.read return at most ``cap`` bytes, however much was asked.
+
+    A short read on a regular file is not EOF (a signal or a racing writer
+    can produce one); only an empty read is.  Treating short as EOF silently
+    truncates the pack -- or splits a multi-byte character and refuses
+    valid UTF-8 -- and can smuggle an oversize file under the char limit.
+    """
+    real_read = os.read
+    monkeypatch.setattr(guard.os, "read",
+                        lambda fd, n: real_read(fd, min(n, cap)))
+
+
+def test_read_context_short_reads_are_not_eof(tmp_path, monkeypatch):
+    target = tmp_path / "notes.txt"
+    text = "abcdef" * 20
+    target.write_text(text, encoding="utf-8")
+    _short_reads(monkeypatch)
+    assert guard.read_context([str(target)])[0][1] == text
+
+
+def test_read_context_short_reads_split_multibyte(tmp_path, monkeypatch):
+    target = tmp_path / "emoji.txt"
+    text = "\U0001F600" * 10  # 4 bytes each; 3-byte reads split every char
+    target.write_text(text, encoding="utf-8")
+    _short_reads(monkeypatch)
+    assert guard.read_context([str(target)], max_total=10)[0][1] == text
+
+
+def test_read_context_short_reads_do_not_hide_oversize(tmp_path, monkeypatch):
+    target = tmp_path / "big.txt"
+    target.write_text("x" * 20, encoding="utf-8")
+    _short_reads(monkeypatch)
+    with pytest.raises(PolicyRefusal, match="over the 10-char limit"):
+        guard.read_context([str(target)], max_total=10)
+
+
+def test_read_context_truncated_utf8_at_true_eof_refused(tmp_path):
+    target = tmp_path / "cut.txt"
+    target.write_bytes(b"abc" + "\U0001F600".encode("utf-8")[:3])
+    with pytest.raises(PolicyRefusal, match="not UTF-8 text"):
+        guard.read_context([str(target)])
+
+
+def test_read_context_refuses_symlink(tmp_path):
+    # O_NOFOLLOW at open: a symlink -- benign-looking or swapped in after
+    # the is_file() check (TOCTOU) -- is refused, never followed into a
+    # private store the resolved-path check did not see.
+    target = tmp_path / "real.txt"
+    target.write_text("content", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    with pytest.raises(UsageError, match="cannot read context file"):
+        guard.read_context([str(link)])
+
+
+def test_read_context_opens_with_o_nofollow(tmp_path, monkeypatch):
+    target = tmp_path / "real.txt"
+    target.write_text("content", encoding="utf-8")
+    real_open = os.open
+    seen_flags = []
+
+    def recording_open(path, flags, *args, **kwargs):
+        if str(path) == str(target):
+            seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(guard.os, "open", recording_open)
+    assert guard.read_context([str(target)])[0][1] == "content"
+    assert seen_flags and all(f & os.O_NOFOLLOW for f in seen_flags)
+
+
 def test_read_context_unreadable_file_is_usage_error(tmp_path, monkeypatch):
     target = tmp_path / "locked.txt"
     target.write_text("content", encoding="utf-8")

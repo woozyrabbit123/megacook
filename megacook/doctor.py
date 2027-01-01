@@ -588,13 +588,13 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         if not str(merged.get(k, "")).strip():
             merged[k] = v
 
-    cpath = config_path(config_file)
+    cpath = config_path(config_file, env=base_env)
     cfg = None
     raw = None
     config_error = None
     source = "file"
     try:
-        cfg = load(config_file)
+        cfg = load(cpath)
     except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permission errors
         config_error = f"{type(e).__name__}: {e}"
         try:

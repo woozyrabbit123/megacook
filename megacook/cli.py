@@ -258,7 +258,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml)")
+    parser.add_argument("--config", help="configuration file (default: XDG discovery, then packaged config)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")

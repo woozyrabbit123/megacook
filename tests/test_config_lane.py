@@ -10,6 +10,8 @@ from megacook.config import (
     ConfigError,
     check_config_permissions,
     check_not_writable,
+    config_path,
+    DEFAULT_TEMPLATE,
     dev_config_override,
     env_file_path,
     provider_allowed,
@@ -128,6 +130,48 @@ class TestCheckConfigPermissions:
                     check_config_permissions(p, kill_switch_path=str(switch))
         finally:
             tmp_path.chmod(0o755)
+
+
+class TestConfigPath:
+    def test_explicit_path_precedes_environment_and_xdg(self, tmp_path):
+        explicit = tmp_path / "explicit.toml"
+        path = config_path(
+            explicit,
+            env={"MEGACOOK_CONFIG": str(tmp_path / "env.toml"),
+                 "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                 "HOME": str(tmp_path / "home")},
+        )
+        assert path == explicit
+
+    def test_environment_override_precedes_xdg_and_home(self, tmp_path):
+        override = tmp_path / "override.toml"
+        path = config_path(
+            env={"MEGACOOK_CONFIG": str(override),
+                 "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+                 "HOME": str(tmp_path / "home")},
+        )
+        assert path == override
+
+    def test_xdg_config_home_precedes_user_config(self, tmp_path):
+        xdg = tmp_path / "xdg" / "megacook" / "config.toml"
+        user = tmp_path / "home" / ".config" / "megacook" / "config.toml"
+        xdg.parent.mkdir(parents=True)
+        user.parent.mkdir(parents=True)
+        xdg.touch()
+        user.touch()
+        assert config_path(env={"XDG_CONFIG_HOME": str(xdg.parents[1]),
+                                "HOME": str(tmp_path / "home")}) == xdg
+
+    def test_user_config_is_used_when_xdg_config_is_absent(self, tmp_path):
+        user = tmp_path / "home" / ".config" / "megacook" / "config.toml"
+        user.parent.mkdir(parents=True)
+        user.touch()
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+                                "HOME": str(tmp_path / "home")}) == user
+
+    def test_repo_template_is_fallback(self, tmp_path):
+        assert config_path(env={"XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+                                "HOME": str(tmp_path / "empty-home")}) == DEFAULT_TEMPLATE
 
 
 class TestEnvFilePath:

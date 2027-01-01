@@ -773,8 +773,23 @@ def validate(cfg: dict) -> dict:
     return cfg
 
 
-def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
+def config_path(path=None, env=None) -> Path:
+    if path is not None:
+        return Path(path).expanduser()
+    environ = os.environ if env is None else env
+    override = environ.get("MEGACOOK_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    xdg_home = environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg_home:
+        candidates.append(Path(xdg_home).expanduser() / "megacook" / "config.toml")
+    home = Path(environ.get("HOME") or Path.home()).expanduser()
+    candidates.append(home / ".config" / "megacook" / "config.toml")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_TEMPLATE
 
 
 def env_file_path(path=None) -> Path:

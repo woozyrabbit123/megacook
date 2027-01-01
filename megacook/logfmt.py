@@ -126,6 +126,22 @@ def _field(record, name: str):
         return f"<unformattable {name}: {type(e).__name__}>"
 
 
+def escape_terminal(value, max_chars: int = 4096) -> str:
+    """Render an untrusted value as one bounded, escape-free terminal line.
+
+    The CLI counterpart of ``SafeLogFormatter``: control/format characters
+    (ESC/OSC sequences, CR/LF, bidi and other Cf, lone surrogates) are
+    escaped rather than emitted live, output is capped at ``max_chars``
+    with a truncation marker, and a hostile ``__str__`` (or str subclass
+    with a hostile ``__iter__``) degrades to a fixed placeholder naming
+    only the exception type, via the same ``_safe_str`` the formatter
+    uses.  Ordinary printable text is returned unchanged.
+    """
+    rendered, _ = _escape_bounded(_safe_str(value, "value"),
+                                  max(64, int(max_chars)))
+    return rendered
+
+
 class SafeLogFormatter(logging.Formatter):
     """One bounded, escape-free physical line per record (plus traceback)."""
 

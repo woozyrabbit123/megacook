@@ -22,7 +22,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -51,6 +53,16 @@ CATASTROPHIC_WEIGHT = 3.0
 CATASTROPHIC_MIN = 2
 CATASTROPHIC_FACTOR = 0.5
 MAX_EVENTS_PER_BUCKET = 500
+# Persisted state is untrusted input (corrupt or planted files must fail
+# closed to the neutral prior, never pin/poison/crash routing): cap the
+# read, refuse links/non-regular files, and strictly validate every event.
+MAX_QUALITY_BYTES = 8 * 1024 * 1024
+MAX_FUTURE_SKEW_SECONDS = 300.0
+MAX_MODEL_CHARS = 512
+MAX_SOURCE_CHARS = 64
+MAX_CASE_ID_CHARS = 128
+MAX_COMPLETED_KEY_CHARS = 1024
+_DEFAULT_HALF_LIFE = 604800.0
 
 
 def normalize_category(value) -> str:
@@ -292,6 +304,105 @@ def grade_response(case, response):
     return ok, reason, False
 
 
+def _finite_number(value):
+    """float(value) for real JSON numbers only; None for bool/str/NaN/inf/huge."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _clean_text(value, limit):
+    if not isinstance(value, str) or not value or len(value) > limit:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates cannot be persisted
+        return None
+    return value
+
+
+def _valid_event(event):
+    """Normalised event dict, or None if the persisted event is unusable."""
+    if not isinstance(event, dict):
+        return None
+    ts = _finite_number(event.get("ts"))
+    score = _finite_number(event.get("score"))
+    if ts is None or ts < 0 or score is None or not 0.0 <= score <= 1.0:
+        return None
+    # Only a real JSON true earns the catastrophic weight; a truthy
+    # string/number is ignored rather than trusted.
+    catastrophic = event.get("catastrophic") is True
+    out = {"ts": ts, "score": score,
+           "source": _clean_text(event.get("source"), MAX_SOURCE_CHARS) or "eval"}
+    case_id = _clean_text(event.get("case_id"), MAX_CASE_ID_CHARS)
+    if case_id:
+        out["case_id"] = case_id
+    if catastrophic:
+        out["catastrophic"] = True
+    return out
+
+
+def _sanitize_scores(scores):
+    clean = {}
+    if not isinstance(scores, dict):
+        return clean
+    for model, categories in scores.items():
+        if _clean_text(model, MAX_MODEL_CHARS) is None \
+                or not isinstance(categories, dict):
+            continue
+        buckets = {}
+        for category, events in categories.items():
+            if normalize_category(category) != category \
+                    or not isinstance(events, list):
+                continue
+            valid = [e for e in (_valid_event(e) for e in events) if e]
+            if valid:
+                buckets[category] = valid[-MAX_EVENTS_PER_BUCKET:]
+        if buckets:
+            clean[model] = buckets
+    return clean
+
+
+def _sanitize_completed(completed):
+    clean = {}
+    if not isinstance(completed, dict):
+        return clean
+    for key, entry in completed.items():
+        if _clean_text(key, MAX_COMPLETED_KEY_CHARS) is None \
+                or not isinstance(entry, dict):
+            continue
+        ts = _finite_number(entry.get("ts"))
+        status = _clean_text(entry.get("status"), MAX_SOURCE_CHARS)
+        model = _clean_text(entry.get("model"), MAX_MODEL_CHARS)
+        case_id = _clean_text(entry.get("case_id"), MAX_CASE_ID_CHARS)
+        category = normalize_category(entry.get("category"))
+        if ts is None or ts < 0 or not status or not model or not case_id \
+                or not category:
+            continue
+        clean[key] = {"status": status, "model": model, "case_id": case_id,
+                      "category": category, "ts": ts}
+    return clean
+
+
+def _no_duplicates(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate key {key!r}")
+        data[key] = value
+    return data
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite constant {name}")
+
+
 class QualityStore:
     """JSON score store: per-model, per-category events + eval completion.
 
@@ -309,40 +420,90 @@ class QualityStore:
 
     def _load(self):
         if self._data is None:
+            raw = {}
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw = {}
+                fd = os.open(self.path, os.O_RDONLY
+                             | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    info = os.fstat(fd)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 \
+                            and info.st_size <= MAX_QUALITY_BYTES:
+                        chunks, remaining = [], MAX_QUALITY_BYTES + 1
+                        while remaining > 0:
+                            chunk = os.read(fd, min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        blob = b"".join(chunks)
+                        if len(blob) <= MAX_QUALITY_BYTES:
+                            raw = json.loads(
+                                blob.decode("utf-8"),
+                                object_pairs_hook=_no_duplicates,
+                                parse_constant=_reject_constant)
+                except (OSError, ValueError, RecursionError):
+                    raw = {}
+                finally:
+                    os.close(fd)
             if not isinstance(raw, dict):
                 raw = {}
-            scores = raw.get("scores")
-            completed = raw.get("completed")
             self._data = {
                 "version": 1,
-                "scores": scores if isinstance(scores, dict) else {},
-                "completed": completed if isinstance(completed, dict) else {},
+                "scores": _sanitize_scores(raw.get("scores")),
+                "completed": _sanitize_completed(raw.get("completed")),
             }
         return self._data
 
     def _save(self):
-        atomic_write_text(self.path,
-                          json.dumps(self._data, indent=2, sort_keys=True) + "\n",
-                          mkdir=True)
+        atomic_write_text(
+            self.path,
+            json.dumps(self._data, indent=2, sort_keys=True,
+                       allow_nan=False) + "\n",
+            mkdir=True)
+
+    def _now(self):
+        try:
+            now = _finite_number(self.clock())
+        except Exception:
+            now = None
+        if now is None or now < 0:
+            now = _finite_number(time.time()) or 0.0
+        return now
 
     def record(self, model, category, score, *, source="eval", case_id=None,
                catastrophic=False, ts=None):
         category = normalize_category(category)
-        if not category or not isinstance(model, str) or not model:
+        if not category or _clean_text(model, MAX_MODEL_CHARS) is None:
             raise QualityError("model and a valid category are required")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) \
-                or not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        score = _finite_number(score)
+        if score is None or not 0.0 <= score <= 1.0:
             raise QualityError("score must be a number in [0, 1]")
+        if _clean_text(source, MAX_SOURCE_CHARS) is None:
+            raise QualityError("source must be short plain text")
+        if case_id is not None and \
+                _clean_text(case_id, MAX_CASE_ID_CHARS) is None:
+            raise QualityError("case_id must be short plain text")
+        now = self._now()
+        stamp = now if ts is None else _finite_number(ts)
+        if stamp is None or stamp < 0 \
+                or stamp > now + MAX_FUTURE_SKEW_SECONDS:
+            raise QualityError("timestamp must be finite and not in the future")
         data = self._load()
-        bucket = data["scores"].setdefault(model, {}).setdefault(category, [])
-        event = {"ts": float(self.clock() if ts is None else ts),
-                 "score": float(score), "source": str(source)}
+        if not isinstance(data.get("scores"), dict):
+            data["scores"] = {}
+        categories = data["scores"].setdefault(model, {})
+        if not isinstance(categories, dict):
+            categories = data["scores"][model] = {}
+        bucket = categories.setdefault(category, [])
+        if not isinstance(bucket, list):
+            bucket = categories[category] = []
+        event = {"ts": stamp, "score": score, "source": source}
         if case_id:
-            event["case_id"] = str(case_id)
+            event["case_id"] = case_id
         if catastrophic:
             event["catastrophic"] = True
         bucket.append(event)
@@ -360,31 +521,39 @@ class QualityStore:
         gate until it is measured again.
         """
         category = normalize_category(category)
-        now = float(self.clock() if now is None else now)
-        half = float(half_life_seconds) if half_life_seconds else 604800.0
+        parsed_now = self._now() if now is None else _finite_number(now)
+        now = self._now() if parsed_now is None or parsed_now < 0 else parsed_now
+        half = _finite_number(half_life_seconds)
+        if half is None or half <= 0:
+            half = _DEFAULT_HALF_LIFE
+        minimum = _finite_number(min_samples)
+        if minimum is None or minimum < 0:
+            minimum = 3.0
         events = []
-        if category:
-            events = (self._load()["scores"].get(model) or {}).get(category) or []
+        if category and _clean_text(model, MAX_MODEL_CHARS) is not None:
+            categories = self._load()["scores"].get(model)
+            if isinstance(categories, dict) \
+                    and isinstance(categories.get(category), list):
+                events = categories[category]
         weight = weighted = 0.0
         catastrophic = 0
+        samples = 0
         last_at = None
-        for event in events:
-            if not isinstance(event, dict):
+        for raw_event in events[-MAX_EVENTS_PER_BUCKET:]:
+            event = _valid_event(raw_event)
+            # A future-dated event would never decay and pin the model;
+            # only small clock skew is tolerated.
+            if event is None or event["ts"] > now + MAX_FUTURE_SKEW_SECONDS:
                 continue
-            try:
-                ts = float(event["ts"])
-                score = float(event["score"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            w = 0.5 ** (max(0.0, now - ts) / half)
+            samples += 1
+            w = 0.5 ** (max(0.0, now - event["ts"]) / half)
             if event.get("catastrophic"):
                 catastrophic += 1
                 w *= CATASTROPHIC_WEIGHT
             weight += w
-            weighted += w * min(1.0, max(0.0, score))
-            last_at = ts if last_at is None else max(last_at, ts)
+            weighted += w * event["score"]
+            last_at = event["ts"] if last_at is None else max(last_at, event["ts"])
         quality = (weighted + PRIOR_WEIGHT * PRIOR_QUALITY) / (weight + PRIOR_WEIGHT)
-        samples = sum(1 for e in events if isinstance(e, dict))
         return {
             "model": model, "category": category,
             "quality": round(quality, 6),
@@ -392,23 +561,33 @@ class QualityStore:
             "effective_samples": round(weight, 4),
             "catastrophic": catastrophic,
             "last_at": last_at,
-            "sufficient": weight >= float(min_samples),
+            "sufficient": weight >= minimum,
         }
 
     def is_completed(self, key):
+        if _clean_text(key, MAX_COMPLETED_KEY_CHARS) is None:
+            return False
         return key in self._load()["completed"]
 
     def mark_completed(self, key, status, *, model, case_id, category):
+        if _clean_text(key, MAX_COMPLETED_KEY_CHARS) is None \
+                or _clean_text(status, MAX_SOURCE_CHARS) is None \
+                or _clean_text(model, MAX_MODEL_CHARS) is None \
+                or _clean_text(case_id, MAX_CASE_ID_CHARS) is None \
+                or not normalize_category(category):
+            raise QualityError("completed record fields must be short plain text")
         data = self._load()
+        if not isinstance(data.get("completed"), dict):
+            data["completed"] = {}
         data["completed"][key] = {
             "status": status, "model": model, "case_id": case_id,
-            "category": normalize_category(category), "ts": float(self.clock()),
+            "category": normalize_category(category), "ts": self._now(),
         }
         self._save()
 
 
 def _ranking_cfg(cfg):
-    ranking = (cfg or {}).get("ranking") or {}
+    ranking = cfg.get("ranking") if isinstance(cfg, dict) else None
     return ranking if isinstance(ranking, dict) else {}
 
 
@@ -427,22 +606,18 @@ def explain_order(candidates, *, category, quality_store, base_scores=None,
     exploration: they still serve in base order and accrue live outcomes).
     """
     ranking = _ranking_cfg(cfg)
-    try:
-        weight = float(ranking.get("quality_weight", 0.5))
-    except (TypeError, ValueError):
-        weight = 0.5
-    weight = min(1.0, max(0.0, weight))
-    try:
-        min_samples = float(ranking.get("quality_min_samples", 3))
-    except (TypeError, ValueError):
+    weight = _finite_number(ranking.get("quality_weight", 0.5))
+    weight = 0.5 if weight is None else min(1.0, max(0.0, weight))
+    min_samples = _finite_number(ranking.get("quality_min_samples", 3))
+    if min_samples is None or min_samples < 0:
         min_samples = 3.0
-    try:
-        half = float(ranking.get("quality_half_life_seconds", 604800.0))
-    except (TypeError, ValueError):
-        half = 604800.0
-    base_scores = base_scores or {}
-    health = health or {}
-    latencies = latencies or {}
+    half = _finite_number(ranking.get("quality_half_life_seconds",
+                                      _DEFAULT_HALF_LIFE))
+    if half is None or half <= 0:
+        half = _DEFAULT_HALF_LIFE
+    base_scores = base_scores if isinstance(base_scores, dict) else {}
+    health = health if isinstance(health, dict) else {}
+    latencies = latencies if isinstance(latencies, dict) else {}
     rows = []
     for index, (provider, mid) in enumerate(candidates):
         model = f"{provider}/{mid}"
@@ -454,19 +629,16 @@ def explain_order(candidates, *, category, quality_store, base_scores=None,
         catastrophic_factor = 1.0
         if info["sufficient"] and info["catastrophic"] >= CATASTROPHIC_MIN:
             catastrophic_factor = CATASTROPHIC_FACTOR
-        provider_health = health.get(provider) or {}
-        health_score = provider_health.get("score", 0.8)
-        try:
-            health_score = float(health_score)
-        except (TypeError, ValueError):
-            health_score = 0.8
-        health_factor = 0.75 + 0.25 * min(1.0, max(0.0, health_score))
-        base = base_scores.get(model, 0.8)
-        try:
-            base = float(base)
-        except (TypeError, ValueError):
-            base = 0.8
+        provider_health = health.get(provider)
+        if not isinstance(provider_health, dict):
+            provider_health = {}
+        health_score = _finite_number(provider_health.get("score", 0.8))
+        health_score = 0.8 if health_score is None else min(1.0, max(0.0, health_score))
+        health_factor = 0.75 + 0.25 * health_score
+        base = _finite_number(base_scores.get(model, 0.8))
+        base = 0.8 if base is None else min(1e6, max(0.0, base))
         combined = base * health_factor * quality_factor * catastrophic_factor
+        latency = _finite_number(latencies.get(model))
         rows.append({
             "model": model, "provider": provider, "id": mid,
             "category": info["category"],
@@ -474,8 +646,10 @@ def explain_order(candidates, *, category, quality_store, base_scores=None,
             "health_score": round(health_score, 6),
             "health_factor": round(health_factor, 6),
             "demoted": bool(provider_health.get("demoted")),
-            "available": (availability or {}).get(model, True) is not False,
-            "p50_latency_seconds": latencies.get(model),
+            "available": (availability.get(model, True) is not False
+                          if isinstance(availability, dict) else True),
+            "p50_latency_seconds": (latency if latency is not None
+                                            and latency >= 0 else None),
             "quality": info["quality"],
             "quality_factor": round(quality_factor, 6),
             "samples": info["samples"],

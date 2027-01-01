@@ -17,8 +17,8 @@ from .cache import (
     continuation_suffix, events_to_completion, stream_text_and_flags,
 )
 from .context import (
-    compact_messages, estimate_message_tokens, estimate_request_tokens,
-    is_context_length_error,
+    MAX_TOKEN_COUNT, compact_messages, estimate_message_tokens,
+    estimate_request_tokens, is_context_length_error,
 )
 from . import __version__
 from .config import ConfigError, check_free
@@ -178,7 +178,12 @@ def _reset_at(value, now):
     """
     if isinstance(value, bool) or value is None:
         return None
-    text = str(value).strip().lower()
+    try:
+        text = str(value).strip().lower()
+    except (TypeError, ValueError):
+        # e.g. an int past the int<->str digit limit: malformed, ignore it
+        # like every other unusable reset value instead of raising raw.
+        return None
     if not text:
         return None
     reset = None
@@ -365,6 +370,21 @@ def inspect_event(event):
 
 
 MAX_TOKENS = 2 ** 63 - 1
+
+
+def _token_count_or_none(value):
+    """A positive int token count clamped to MAX_TOKEN_COUNT, else None.
+
+    Config/client token counts (context window, output cap/request/floor)
+    are clamped rather than trusted unbounded: a huge int would otherwise
+    crash the context validator's float conversion or land verbatim in an
+    upstream payload.  Bool is not a count (True must not act as 1).
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return min(value, MAX_TOKEN_COUNT)
+
+
 # A model-not-found answer (400 model-not-found text or 404) marks that one model
 # unavailable for this long and no longer, so a transient 404 or a fixed catalogue
 # recovers on its own instead of retiring the model for good.
@@ -1187,27 +1207,24 @@ class Router:
     def _reserved_output(self, provider, mid, work, role=None):
         """Output tokens prepare() would reserve for this model."""
         spec = self.model_spec(provider, mid)
-        cap = spec.get("max_output_tokens")
-        cap = cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else 2048
-        requested = [work[k] for k in ("max_tokens", "max_completion_tokens")
-                     if isinstance(work.get(k), int) and not isinstance(work.get(k), bool)
-                     and work[k] > 0]
+        cap = _token_count_or_none(spec.get("max_output_tokens")) or 2048
+        requested = [n for k in ("max_tokens", "max_completion_tokens")
+                     if (n := _token_count_or_none(work.get(k))) is not None]
         output = min([cap] + requested)
         role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
         if isinstance(role_cfg, dict):
-            role_cap = role_cfg.get("max_output_tokens")
-            if isinstance(role_cap, int) and role_cap > 0:
+            role_cap = _token_count_or_none(role_cfg.get("max_output_tokens"))
+            if role_cap is not None:
                 output = min(output, role_cap)
-        floor = spec.get("min_output_tokens") or 0
-        if isinstance(floor, int) and floor:
+        floor = _token_count_or_none(spec.get("min_output_tokens"))
+        if floor is not None:
             output = max(output, min(floor, cap))
         return output
 
     def _effective_context(self, provider, mid):
         """Declared context_tokens, tightened by any unexpired learned limit."""
         declared = self.model_spec(provider, mid).get("context_tokens")
-        limit = declared if (isinstance(declared, int)
-                             and not isinstance(declared, bool) and declared > 0) else None
+        limit = _token_count_or_none(declared)
         with self._learned_context_lock:
             learned = self._learned_context.get((provider, mid))
             if learned and learned[1] <= self.store.clock():
@@ -1230,10 +1247,14 @@ class Router:
         estimate = estimate_request_tokens(
             work, self._reserved_output(provider, mid, work, role))
         ttl = (self.cfg.get("routing") or {}).get("context_learned_ttl_seconds", 3600)
-        ttl = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0 else 3600
+        # Bounded: a huge-int TTL must not overflow clock() + ttl or make the
+        # learned limit effectively permanent.
+        ttl = (min(ttl, 30 * 86400) if isinstance(ttl, int)
+               and not isinstance(ttl, bool) and ttl > 0 else 3600)
         with self._learned_context_lock:
             self._learned_context[(provider, mid)] = (
-                max(0, estimate - 1), self.store.clock() + ttl)
+                min(MAX_TOKEN_COUNT, max(0, estimate - 1)),
+                self.store.clock() + ttl)
 
     def _compact_to(self, work, provider, mid, role=None):
         """Compact work's history to one model's window; None if impossible."""
@@ -1345,22 +1366,25 @@ class Router:
                 payload["messages"] = normalise_messages(payload["messages"], opts)
             payload["messages"] = wrap_tool_messages(payload["messages"])
         payload["model"] = mid
-        cap = m["max_output_tokens"]
+        # Clamped like _reserved_output: a huge-int cap/request must never
+        # land verbatim in the upstream payload (json.dumps itself raises
+        # past the int<->str digit limit).
+        cap = _token_count_or_none(m.get("max_output_tokens")) or 2048
         requested = [body[k] for k in ("max_tokens", "max_completion_tokens") if body.get(k) is not None]
         for v in requested:
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise RequestError(400, "token limits must be positive integers")
-        output = min([cap] + requested)
+        output = min([cap] + [min(v, MAX_TOKEN_COUNT) for v in requested])
         role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
         if isinstance(role_cfg, dict):
-            role_cap = role_cfg.get("max_output_tokens")
-            if isinstance(role_cap, int) and role_cap > 0:
+            role_cap = _token_count_or_none(role_cfg.get("max_output_tokens"))
+            if role_cap is not None:
                 output = min(output, role_cap)
             effort = role_cfg.get("reasoning_effort")
             if effort and "reasoning_effort" not in payload:
                 payload["reasoning_effort"] = effort
-        floor = m.get("min_output_tokens") or 0
-        if floor:
+        floor = _token_count_or_none(m.get("min_output_tokens"))
+        if floor is not None:
             # Reasoning models (e.g. muse-ember-1.1) return null content when the
             # reasoning budget eats a tiny answer cap; this floor is a property of
             # the model, so it is applied after any role cap as well.

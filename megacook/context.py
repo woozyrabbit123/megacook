@@ -19,6 +19,11 @@ import re
 MESSAGE_OVERHEAD_TOKENS = 4
 # Fixed cost of presenting a tool list at all.
 TOOLS_OVERHEAD_TOKENS = 8
+# Largest token count a budget/reserve/overhead may declare: int64 max,
+# matching router.MAX_TOKENS for usage counts.  Anything larger is a config
+# or client error, not a context window, and is refused (see
+# _validate_token_count) instead of overflowing float conversion downstream.
+MAX_TOKEN_COUNT = 2 ** 63 - 1
 
 _CONTEXT_CODES = frozenset({
     "context_length_exceeded", "context_length", "max_context_length",
@@ -133,19 +138,43 @@ def _safe_str(value) -> str:
 
 
 def _validate_token_count(name, value):
-    """A token budget/reserve must be a finite, non-bool, non-negative number.
+    """A token budget/reserve must be a finite, non-bool, non-negative number
+    no larger than ``MAX_TOKEN_COUNT``.
 
-    Anything else (NaN, inf, bool, string, negative, None) raises a clear
-    ValueError naming the field, instead of a raw TypeError/ValueError from
-    int()/comparisons or silent coercion that could mis-decide fit.  Valid
-    values are returned unchanged (int or float), preserving existing
-    arithmetic for well-formed callers.
+    Anything else (NaN, inf, bool, string, negative, None, or a huge int /
+    float past the cap) raises a clear ValueError naming the field, instead
+    of a raw TypeError/OverflowError from int()/float conversion or silent
+    coercion that could mis-decide fit.  Valid values are returned unchanged
+    (int or float), preserving existing arithmetic for well-formed callers.
     """
+    # Bound before any float conversion: math.isfinite(10**400) raises
+    # OverflowError, while int/float comparison against the cap is exact and
+    # rejects huge ints cleanly.  Only floats need the isfinite check.
     if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value < 0):
+            or (isinstance(value, float) and not math.isfinite(value))
+            or value < 0 or value > MAX_TOKEN_COUNT):
         raise ValueError(
-            f"{name} must be a finite, non-negative number, got {value!r}")
+            f"{name} must be a finite, non-negative number no larger than "
+            f"{MAX_TOKEN_COUNT}, got {_safe_repr(value)}")
     return value
+
+
+def _safe_repr(value) -> str:
+    """repr() that cannot itself raise or flood the message.
+
+    An int past the int<->str digit limit makes repr() raise ValueError;
+    describe it by magnitude instead, so the validator's own error is the
+    one the caller sees.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        digits = value.bit_length()
+        if digits > 200:
+            return f"<int with {digits} bits>"
+    try:
+        shown = repr(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+    return shown if len(shown) <= 80 else shown[:77] + "..."
 
 
 def estimate_message_tokens(message) -> int:
@@ -172,8 +201,8 @@ def estimate_request_tokens(body, reserved_output=0) -> int:
 
     Counts messages (including tool calls and tool results), tool
     definitions, and the other generation fields that reach the upstream.
-    ``reserved_output`` must be a finite, non-bool, non-negative number;
-    anything else raises ValueError.
+    ``reserved_output`` must be a finite, non-bool, non-negative number
+    no larger than ``MAX_TOKEN_COUNT``; anything else raises ValueError.
     """
     reserved_output = _validate_token_count("reserved_output", reserved_output)
     if not isinstance(body, dict):
@@ -241,7 +270,8 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
     Returns ``(messages, removed_turns, removed_messages)``, or ``None``
     when even the protected content cannot fit the budget.
     ``budget_tokens``, ``reserved_output`` and ``overhead_tokens`` must be
-    finite, non-bool, non-negative numbers; anything else raises ValueError.
+    finite, non-bool, non-negative numbers no larger than
+    ``MAX_TOKEN_COUNT``; anything else raises ValueError.
     """
     budget_tokens = _validate_token_count("budget_tokens", budget_tokens)
     reserved_output = _validate_token_count("reserved_output", reserved_output)

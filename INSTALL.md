@@ -56,6 +56,8 @@ Override paths with `--config` or `MEGACOOK_CONFIG` only for tests and developme
 
 The installer writes an empty key file at `~/.config/megacook/env` (mode 0600). Edit it now or any time later and restart the services. Fill only the providers you already have; leave the rest empty.
 
+**Guided key list (offline).** `python3 -m megacook.freekeys` prints the official free providers with only their environment-variable names, a constant signup label and URL — never a key value, never the network. An interactive `bash install.sh` includes the same short list after writing the env template; `--dry-run`, `--no-start` and non-TTY runs skip it, and it never waits for input. No key yet is fine: **megacook starts and queues until a key exists**; add one later and restart the services.
+
 ```ini
 OPENROUTER_API_KEY=
 # stays blocked: Nous is refused by the router regardless

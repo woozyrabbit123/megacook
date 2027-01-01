@@ -38,7 +38,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import resources
+from . import freekeys, resources
 
 ROOT = Path(__file__).resolve().parent
 SYSTEM_CONFIG = "/etc/megacook/config.toml"
@@ -293,6 +293,12 @@ class Installer:
         os.chmod(path, 0o600)
         return True
 
+    def step_freekey_hint(self):
+        """Optional, non-blocking: list free key env-var names on a TTY install."""
+        for line in freekeys.render_install_hint(sys.stdin, dry_run=self.dry_run,
+                                                  no_start=self.no_start):
+            self.out(line)
+
     def step_runtime(self):
         """venv (preferred) or the plain-site fallback; then the launcher."""
         uninstall = self.src / "uninstall.sh"
@@ -537,6 +543,7 @@ class Installer:
         created = self.step_env_file()
         if created:
             self.out(f"keys: wrote empty template {self.conf / 'env'} (chmod 600)")
+        self.step_freekey_hint()
         self.step_runtime()
         self.step_config()
         self.step_services()

@@ -139,7 +139,14 @@ def _node_command(args):
             print("megacook: --node-token (or MEGACOOK_NODE_TOKEN) is required for leave", file=sys.stderr)
             return 2
         body = {"node_token": node_token}
-        out = _node_http_json("DELETE", f"{router_url}/v1/nodes/{args.node_id}", token, body)
+        try:
+            out = _node_http_json("DELETE", f"{router_url}/v1/nodes/{args.node_id}", token, body)
+        except (RuntimeError, OSError, TimeoutError) as e:
+            if _node_http_status(e) == 404:
+                print(f"megacook: node {args.node_id} is not registered on {router_url} (404); "
+                      "nothing to leave", file=sys.stderr)
+                return 1
+            raise
         print(json.dumps(out, indent=2))
         return 0
     # join
@@ -176,18 +183,15 @@ def _node_command(args):
                 if status == 403:
                     print(f"megacook: node {node_id} unauthorized (403): {e}", file=sys.stderr)
                     return 1
+                if status == 404:
+                    # Fail closed: a 404 after leave/eviction must not silently
+                    # mint a new node identity (and hide its new node_token).
+                    print(f"megacook: node {node_id} is not registered on {router_url} "
+                          "(404); run `megacook node join` to register again", file=sys.stderr)
+                    return 1
                 failures += 1
                 print(f"megacook: heartbeat failed ({failures}/{max_failures}): {e}; "
                       f"retrying in {backoff:.0f}s", file=sys.stderr)
-                if status == 404:
-                    try:
-                        reg = _node_http_json("POST", f"{router_url}/v1/nodes/register", token, payload)
-                        node = reg.get("node") or {}
-                        node_id = node.get("node_id") or node_id
-                        node_token = node.get("token") or node_token
-                        print(f"megacook: re-registered node {node_id}", file=sys.stderr)
-                    except (RuntimeError, OSError, TimeoutError) as re_reg:
-                        print(f"megacook: re-register failed: {re_reg}", file=sys.stderr)
                 if failures >= max_failures:
                     print("megacook: heartbeat failure budget exhausted; exiting", file=sys.stderr)
                     return 1

@@ -127,11 +127,37 @@ def completion_to_events(body: dict) -> list:
     return events
 
 
+def _valid_index(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def _strict_json(text):
+    """json.loads that rejects duplicate keys and NaN/Infinity constants."""
+    def reject_constant(name):
+        raise ValueError(f"non-finite JSON constant {name}")
+
+    def reject_duplicates(pairs):
+        obj = {}
+        for key, item in pairs:
+            if key in obj:
+                raise ValueError("duplicate key in stream event")
+            obj[key] = item
+        return obj
+
+    return json.loads(text, parse_constant=reject_constant,
+                      object_pairs_hook=reject_duplicates)
+
+
 def events_to_completion(events):
     """Assemble SSE events into a chat-completion body, or None if incomplete.
 
     Only a stream that ended with ``[DONE]``, carried no error and produced at
-    least one choice is complete enough to cache/replay.
+    least one choice is complete enough to cache/replay.  Any malformed
+    event (duplicate keys, non-finite constants, data after ``[DONE]``,
+    wrong container/scalar types, mixed content shapes) also returns
+    None: assembly must fail closed as "not cacheable", never crash,
+    silently drop/truncate part of the answer, or cache coerced types
+    that replay as if the provider had sent them.
     """
     choices = {}
     meta = {}
@@ -149,65 +175,125 @@ def events_to_completion(events):
         if text.strip() == "[DONE]":
             saw_done = True
             continue
+        if saw_done:
+            return None
         try:
-            obj = json.loads(text)
-        except ValueError:
+            obj = _strict_json(text)
+        except (ValueError, RecursionError):
             return None
         if not isinstance(obj, dict) or obj.get("error"):
             return None
         for key in ("id", "created", "model"):
-            if key in obj and key not in meta:
-                meta[key] = obj[key]
-        if isinstance(obj.get("usage"), dict):
-            usage = obj["usage"]
-        for choice in obj.get("choices") or []:
+            if key in obj:
+                value = obj[key]
+                if key == "created":
+                    if not _valid_index(value):
+                        return None
+                elif not isinstance(value, str):
+                    return None
+                meta.setdefault(key, value)
+        if obj.get("usage") is not None:
+            if not isinstance(obj["usage"], dict):
+                return None
+            usage = copy.deepcopy(obj["usage"])
+        raw_choices = obj.get("choices")
+        if raw_choices is None:
+            raw_choices = []
+        if not isinstance(raw_choices, list):
+            return None
+        for choice in raw_choices:
             if not isinstance(choice, dict):
-                continue
+                return None
             idx = choice.get("index", 0)
+            if not _valid_index(idx):
+                return None
             slot = choices.setdefault(idx, {
                 "index": idx, "message": {"role": "assistant", "content": ""},
-                "finish_reason": None, "_tools": {}})
-            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else (
-                choice.get("message") if isinstance(choice.get("message"), dict) else {})
-            if delta.get("role"):
-                slot["message"]["role"] = delta["role"]
+                "finish_reason": None, "_tools": {}, "_list_content": False})
+            if "delta" in choice:
+                delta = choice["delta"]
+            else:
+                delta = choice.get("message")
+            if delta is None:
+                delta = {}
+            if not isinstance(delta, dict):
+                return None
+            role = delta.get("role")
+            if role is not None:
+                if not isinstance(role, str):
+                    return None
+                if role:
+                    slot["message"]["role"] = role
             content = delta.get("content")
             if isinstance(content, str):
-                slot["message"]["content"] += content
-            elif content is not None and not slot["message"]["content"]:
-                slot["message"]["content"] = copy.deepcopy(content)
-            for i, call in enumerate(delta.get("tool_calls") or []):
+                if slot["_list_content"] and content:
+                    return None
+                if not slot["_list_content"]:
+                    slot["message"]["content"] += content
+            elif isinstance(content, list):
+                if not slot["_list_content"] and slot["message"]["content"]:
+                    return None
+                if not slot["_list_content"]:
+                    slot["message"]["content"] = []
+                    slot["_list_content"] = True
+                slot["message"]["content"] += copy.deepcopy(content)
+            elif content is not None:
+                return None
+            raw_calls = delta.get("tool_calls")
+            if raw_calls is None:
+                raw_calls = []
+            if not isinstance(raw_calls, list):
+                return None
+            for i, call in enumerate(raw_calls):
                 if not isinstance(call, dict):
-                    continue
-                tslot = slot["_tools"].setdefault(call.get("index", i), {
+                    return None
+                call_idx = call.get("index", i)
+                if not _valid_index(call_idx):
+                    return None
+                tslot = slot["_tools"].setdefault(call_idx, {
                     "id": "", "type": "function",
                     "function": {"name": "", "arguments": ""}})
-                if call.get("id"):
-                    tslot["id"] = call["id"]
-                if call.get("type"):
-                    tslot["type"] = call["type"]
-                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-                if fn.get("name"):
-                    tslot["function"]["name"] += fn["name"]
-                if isinstance(fn.get("arguments"), str):
-                    tslot["function"]["arguments"] += fn["arguments"]
-            if isinstance(delta.get("function_call"), dict):
-                fc = slot["message"].setdefault("function_call", {"name": "", "arguments": ""})
-                if delta["function_call"].get("name"):
-                    fc["name"] += delta["function_call"]["name"]
-                if isinstance(delta["function_call"].get("arguments"), str):
-                    fc["arguments"] += delta["function_call"]["arguments"]
-            if choice.get("finish_reason") is not None:
-                slot["finish_reason"] = choice["finish_reason"]
+                for key in ("id", "type"):
+                    if call.get(key) is not None:
+                        if not isinstance(call[key], str):
+                            return None
+                        if call[key]:
+                            tslot[key] = call[key]
+                fn = call.get("function")
+                if fn is None:
+                    fn = {}
+                if not isinstance(fn, dict):
+                    return None
+                for key in ("name", "arguments"):
+                    if fn.get(key) is not None:
+                        if not isinstance(fn[key], str):
+                            return None
+                        tslot["function"][key] += fn[key]
+            raw_fc = delta.get("function_call")
+            if raw_fc is not None:
+                if not isinstance(raw_fc, dict):
+                    return None
+                fc = slot["message"].setdefault(
+                    "function_call", {"name": "", "arguments": ""})
+                for key in ("name", "arguments"):
+                    if raw_fc.get(key) is not None:
+                        if not isinstance(raw_fc[key], str):
+                            return None
+                        fc[key] += raw_fc[key]
+            finish = choice.get("finish_reason")
+            if finish is not None:
+                if not isinstance(finish, str):
+                    return None
+                slot["finish_reason"] = finish
     if not saw_done or not choices:
         return None
     out_choices = []
-    for idx in sorted(choices, key=lambda k: (0, k) if isinstance(k, int) else (1, str(k))):
+    for idx in sorted(choices):
         slot = choices[idx]
+        slot.pop("_list_content")
         tools = slot.pop("_tools")
         if tools:
-            slot["message"]["tool_calls"] = [
-                tools[k] for k in sorted(tools, key=lambda k: (0, k) if isinstance(k, int) else (1, str(k)))]
+            slot["message"]["tool_calls"] = [tools[k] for k in sorted(tools)]
             if not slot["message"]["content"]:
                 slot["message"]["content"] = None
         if slot["finish_reason"] is None:

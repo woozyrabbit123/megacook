@@ -22,12 +22,19 @@ def _cfg(*models):
 class _Resp:
     def __init__(self, body, model=None):
         self._raw = body if isinstance(body, bytes) else body.encode("utf-8")
+        self._pos = 0
         self.headers = {}
         if model is not None:
             self.headers["X-Megacook-Model"] = model
 
     def read(self, size=-1):
-        return self._raw if size < 0 else self._raw[:size]
+        # Offset-aware like a real response: the client reads in chunks
+        # under a total deadline until EOF.
+        if size is None or size < 0:
+            size = len(self._raw) - self._pos
+        chunk = self._raw[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
 
     def __enter__(self):
         return self

@@ -12,6 +12,7 @@ import math
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from ..structured import strip_single_fence
@@ -30,6 +31,15 @@ MAX_REPLY_BYTES = 4 * 1024 * 1024
 # the socket wait after the request has started.
 MAX_TIMEOUT_SECONDS = 3600.0
 
+# Generous output cap (same bound as #314): the router clamps max_tokens to
+# the model's own cap, so anything larger is a config error, and an unbounded
+# int would crash json.dumps on the int-to-string digit limit.
+MAX_MAX_TOKENS = 1_000_000
+
+# A served-model name is recorded in calls/logs, so the X-Megacook-Model
+# response header is untrusted text: only a plain model-id shape is kept.
+_MODEL_HEADER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-/:+@]{0,199}\Z")
+
 
 def _strict_object(pairs):
     """JSON object hook refusing duplicate keys (last-wins would let a
@@ -46,9 +56,42 @@ def _reject_constant(name):
     raise ValueError(f"non-finite JSON constant: {name}")
 
 
+def _finite_float(text):
+    """parse_float hook: 1e999 overflows to inf without touching
+    parse_constant (that only sees NaN/Infinity literals)."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {text}")
+    return value
+
+
 def _strict_decoder():
     return json.JSONDecoder(object_pairs_hook=_strict_object,
-                            parse_constant=_reject_constant)
+                            parse_constant=_reject_constant,
+                            parse_float=_finite_float)
+
+
+def _validate_base_url(base_url) -> str:
+    """http/https router URL only, well-formed, else VibeError.
+
+    Literal-loopback enforcement is #314's scope and supersedes this; the
+    scheme allowlist cannot wait for that sequencing, or a file:// base
+    reads local disk as the model reply.  Malformed URLs are refused here
+    instead of escaping as raw http.client.InvalidURL from Request().
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise VibeError("router base_url must be a non-empty string")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in base_url):
+        raise VibeError("router base_url must be a well-formed http(s) URL")
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+        port = parts.port  # raises ValueError on a bad/out-of-range port
+    except ValueError:
+        raise VibeError(
+            "router base_url must be a well-formed http(s) URL") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise VibeError("router base_url must be a well-formed http(s) URL")
+    return base_url.rstrip("/")
 
 
 # ---------------------------------------------------------------------------
@@ -166,27 +209,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _set_socket_timeout(resp, seconds):
+    """Best-effort shrink of the live socket timeout to the time left
+    before the total deadline; the deadline check between chunks is the
+    guarantee, this just stops one read blocking past it."""
+    try:
+        sock = resp.fp.raw._sock
+    except AttributeError:
+        return
+    try:
+        sock.settimeout(seconds)
+    except OSError:
+        pass
+
+
 class RouterClient:
     """Minimal OpenAI-compatible client for the local megacook router."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8787", timeout: float = 60.0,
                  max_tokens: int | None = None):
-        if not isinstance(base_url, str) or not base_url.strip():
-            raise VibeError("router base_url must be a non-empty string")
+        self.base_url = _validate_base_url(base_url)
         # Bounds first: comparisons reject nan, infinities and huge ints
-        # safely, where float()/math.isfinite() would raise raw.
+        # safely, where float()/math.isfinite() would raise raw.  Error
+        # messages never repr the value: repr(10**5000) itself raises.
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not 0 < timeout <= MAX_TIMEOUT_SECONDS
                 or not math.isfinite(timeout)):
             raise VibeError(
                 f"router timeout must be a finite number in (0, "
-                f"{MAX_TIMEOUT_SECONDS:g}] seconds, got {timeout!r}")
+                f"{MAX_TIMEOUT_SECONDS:g}] seconds")
         if max_tokens is not None and (
                 isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
-                or max_tokens < 1):
+                or not 1 <= max_tokens <= MAX_MAX_TOKENS):
             raise VibeError(
-                f"router max_tokens must be a positive integer, got {max_tokens!r}")
-        self.base_url = base_url.rstrip("/")
+                f"router max_tokens must be a positive integer "
+                f"<= {MAX_MAX_TOKENS}")
         self.timeout = float(timeout)
         self.max_tokens = max_tokens
 
@@ -195,18 +252,50 @@ class RouterClient:
         if self.max_tokens:
             payload["max_tokens"] = self.max_tokens
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + "/v1/chat/completions", data=body, method="POST",
-            headers={"Content-Type": "application/json", "X-Megacook-Task": role,
-                     "X-Megacook-Task-Id": task_id})
+        # Re-validate: base_url is a plain attribute and may have been
+        # reassigned after construction.
+        base_url = _validate_base_url(self.base_url)
+        try:
+            req = urllib.request.Request(
+                base_url + "/v1/chat/completions", data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "X-Megacook-Task": role,
+                         "X-Megacook-Task-Id": task_id})
+        except ValueError as e:
+            raise VibeError(f"router request invalid for {role}") from e
         # ProxyHandler({}) so ambient http_proxy/https_proxy env can never
         # route prompts through a proxy the operator never chose.
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
+        # timeout is a total deadline, not a per-read socket timeout: a
+        # slow-drip endpoint (1 byte per fraction of the timeout) must not
+        # hold the plan stage past it.
+        deadline = time.monotonic() + self.timeout
         try:
             with opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read(MAX_REPLY_BYTES + 1)
-                used = resp.headers.get("X-Megacook-Model") or model
+                header = resp.headers.get("X-Megacook-Model")
+                used = header if header and _MODEL_HEADER_RE.match(header) \
+                    else model
+                chunks = []
+                total = 0
+                # read1 returns after one raw read; read(n) on a buffered
+                # response can block filling n across many drips.
+                read_chunk = getattr(resp, "read1", resp.read)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise VibeError(
+                            f"router reply timed out for {role} "
+                            f"(deadline {self.timeout:g}s)")
+                    _set_socket_timeout(resp, remaining)
+                    chunk = read_chunk(min(65536, MAX_REPLY_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > MAX_REPLY_BYTES:
+                        break
+                raw = b"".join(chunks)
         except urllib.error.HTTPError as e:
             # Never include the upstream body: it may echo private prompt
             # text.  Close it without reading so an error body cannot
@@ -221,7 +310,8 @@ class RouterClient:
                 f"(over {MAX_REPLY_BYTES} bytes, refused)")
         try:
             data = json.loads(raw, object_pairs_hook=_strict_object,
-                              parse_constant=_reject_constant)
+                              parse_constant=_reject_constant,
+                              parse_float=_finite_float)
             choice = data["choices"][0]
             content = choice["message"]["content"]
             finish = choice.get("finish_reason")

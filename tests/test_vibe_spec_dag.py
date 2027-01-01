@@ -476,9 +476,14 @@ def test_truncated_reply_fails_over_instead_of_validating_garbage(cfg, tmp_path)
             self.headers = {"X-Megacook-Model": "m"}
             self._body = json.dumps({"choices": [{"message": {"content": '{"trunc": '},
                                                   "finish_reason": finish}]}).encode()
+            self._pos = 0
 
         def read(self, size=-1):
-            return self._body if size < 0 else self._body[:size]
+            if size is None or size < 0:
+                size = len(self._body) - self._pos
+            chunk = self._body[self._pos:self._pos + size]
+            self._pos += len(chunk)
+            return chunk
 
         def __enter__(self):
             return self

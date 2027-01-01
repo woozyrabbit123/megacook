@@ -10,7 +10,10 @@
     { "id": "f04-report-outside-and-empty", "desc": "ticks outside the range are ignored and zero-tick habits are included", "tests": ["f04: report ignores ticks outside the range and includes habits with zero ticks"] },
     { "id": "f04-report-sort", "desc": "result sorted by rate descending then name ascending", "tests": ["f04: report sorts by rate descending then name ascending"] },
     { "id": "f04-range-validation", "desc": "invalid dates and inverted ranges are rejected", "tests": ["f04: report rejects fromDate after toDate and invalid dates"] },
-    { "id": "f04-year-boundary", "desc": "report spans a year boundary", "tests": ["f04: report spans a year boundary"] }
+    { "id": "f04-year-boundary", "desc": "report spans a year boundary", "tests": ["f04: report spans a year boundary"] },
+    { "id": "f04-duplicate-ticks", "desc": "duplicate ticks count once and do not inflate rate or sort rank", "tests": ["f04: report counts duplicate ticks once and duplicates do not inflate sort rank"] },
+    { "id": "f04-invalid-bounds", "desc": "invalid and non-string fromDate/toDate are rejected with RangeError", "tests": ["f04: report rejects invalid and non-string fromDate and toDate"] },
+    { "id": "f04-empty-and-leap-day", "desc": "empty state returns [] and a single-day leap-day range is correct", "tests": ["f04: report on empty state returns an empty array", "f04: report handles a single-day leap-day range"] }
   ],
   "regression": { "id": "f04-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",
@@ -23,6 +26,22 @@
           ["if (fromDate > toDate) {", "if (false) { /* mutant: inverted range accepted */"]
         ],
         "expect_fail": ["f04-range-validation"]
+      },
+      {
+        "id": "duplicate-ticks-counted",
+        "file": "src/habits.js",
+        "replace": [
+          ["      const set = new Set(h.ticks ?? []);\n      const completed = days.filter((d) => set.has(d)).length;", "      const completed = (h.ticks ?? []).filter((d) => d >= fromDate && d <= toDate).length; /* mutant: duplicates counted */"]
+        ],
+        "expect_fail": ["f04-duplicate-ticks"]
+      },
+      {
+        "id": "todate-not-validated",
+        "file": "src/habits.js",
+        "replace": [
+          ["  assertDate(toDate);\n", "  /* mutant: toDate not validated */\n"]
+        ],
+        "expect_fail": ["f04-invalid-bounds"]
       }
     ]
   }

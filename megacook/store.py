@@ -98,6 +98,117 @@ def _fraction(value, default=0.0):
     return min(max(f, 0.0), 1.0)
 
 
+# Bounds for usage accounting (issue #375). A single reported token field is
+# clamped to a generous per-request cap, and cumulative counters are clamped
+# well below SQLite's int64 range, so poisoned/huge values can never overflow
+# a bind and silently drop the whole counter or ledger update.
+MAX_USAGE_TOKENS = 10 ** 12
+MAX_COUNTER = 4_000_000_000_000_000_000
+# A single attempt cannot legitimately take a week; anything beyond that is
+# poison that would otherwise persist into latency totals and ranking scores.
+MAX_LATENCY_SECONDS = 7 * 86400.0
+
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens",
+                "reasoning_tokens", "cached_tokens")
+
+
+def _quota_value(value, field, key):
+    """A persisted bucket value or bucket limit, strictly.
+
+    SQLite type affinity lets TEXT live in REAL columns, and a negative
+    ``daily_used`` would widen ``daily_remaining`` past the daily cap, so
+    anything that is not a finite, non-negative number is corrupt quota
+    state: fail closed with QuotaStateError rather than widen, reset or
+    silently repair the counters.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QuotaStateError(
+            f"quota bucket {key!r} has non-numeric {field} {value!r}; "
+            "refusing to trust corrupt quota counters")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number < 0:
+        raise QuotaStateError(
+            f"quota bucket {key!r} has invalid {field} {value!r}; "
+            "refusing to trust corrupt quota counters")
+    return number
+
+
+def _cost_value(value):
+    """A bucket cost (e.g. neurons) as a float, or None if it is invalid.
+
+    Negative costs would refund quota on every consume and NaN slips every
+    comparison, so callers fail closed (unavailable) on None.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _usage_count(value):
+    """One reported token count: int in [0, MAX_USAGE_TOKENS], else None.
+
+    None means "not reported / not trustworthy" and is stored as NULL, the
+    same unknown the summary already counts as no_usage, rather than a
+    fabricated zero. Oversized counts clamp to the cap so the row and the
+    counters still record.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = int(value)
+    if value < 0:
+        return None
+    return min(value, MAX_USAGE_TOKENS)
+
+
+def _sanitised_usage(usage):
+    """The usage dict with every token field passed through _usage_count.
+
+    A non-dict usage block is no usage at all (None), never a crash or a
+    silently dropped counter update.
+    """
+    if not isinstance(usage, dict):
+        return None
+    return {field: _usage_count(usage.get(field)) for field in USAGE_FIELDS}
+
+
+def _latency_value(value):
+    """A recorded latency: finite seconds in [0, MAX_LATENCY_SECONDS].
+
+    Non-numeric/non-finite/negative latencies become 0 (the ledger already
+    treated unparseable latency that way) so they cannot persist into
+    events, latency totals or ranking scores.
+    """
+    number = _cost_value(value)
+    if number is None:
+        return 0.0
+    return min(number, MAX_LATENCY_SECONDS)
+
+
+def _counter_value(value):
+    """A persisted cumulative counter clamped to [0, MAX_COUNTER]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float):
+        if math.isnan(value) or value == -math.inf:
+            return 0
+        if value == math.inf:
+            return MAX_COUNTER
+        value = int(value)
+    return min(max(value, 0), MAX_COUNTER)
+
+
 def _protected(bucket, priority):
     """Daily units of `bucket` that `priority` may not consume (the reserve)."""
     if priority == "interactive":
@@ -303,19 +414,38 @@ class Store:
             start, end = month_window(now, "UTC")
         else:
             start, end = day_window(now, p["reset_timezone"], p["reset_time"])
+        # Limits and persisted state are validated before any arithmetic
+        # (issue #375): config validate() bounds these in files, but an
+        # unvalidated cfg or a corrupt/planted bucket row must fail closed
+        # here rather than widen the quota or crash with a raw TypeError.
+        # An invalid cost becomes +inf so availability checks refuse it and
+        # no bucket is ever debited or refunded for it.
+        daily = _quota_value(daily, "daily limit", key)
+        if daily.is_integer():
+            daily = int(daily)
+        if rpm is not None:
+            rpm = _quota_value(rpm, "rpm limit", key)
+            if rpm.is_integer():
+                rpm = int(rpm)
+        cost = _cost_value(cost)
+        if cost is None:
+            cost = math.inf
         row = db.execute("SELECT * FROM buckets WHERE key=?", (key,)).fetchone()
         cap = float(rpm or 0)
         if row is None:
             tokens, used, updated = cap, 0.0, now
         else:
-            updated = max(now, row["updated"])
-            tokens = row["tokens"] + max(0.0, now - row["updated"]) * cap / 60.0
+            row_tokens = _quota_value(row["tokens"], "tokens", key)
+            row_updated = _quota_value(row["updated"], "updated", key)
+            row_day_start = _quota_value(row["day_start"], "day_start", key)
+            used = _quota_value(row["daily_used"], "daily_used", key)
+            updated = max(now, row_updated)
+            tokens = row_tokens + max(0.0, now - row_updated) * cap / 60.0
             tokens = min(cap, tokens)
-            used = row["daily_used"]
-            if start > row["day_start"]:
+            if start > row_day_start:
                 used = 0.0
             else:
-                start = row["day_start"]
+                start = row_day_start
         recent = 0
         if rpm is not None:
             recent = db.execute(
@@ -476,6 +606,23 @@ class Store:
         cur = {"provider": provider, **LEDGER_DEFAULTS}
         if row is not None:
             cur.update({k: row[k] for k in LEDGER_DEFAULTS})
+        # Clamp persisted counters before arithmetic (issue #375) so a
+        # corrupt/huge row cannot crash the update or overflow a bind and
+        # silently drop it; the rewritten row is back in range.
+        for k in ("requests", "successes", "failures", "rate_limits",
+                  "prompt_tokens", "completion_tokens", "total_tokens",
+                  "latency_samples", "day_requests", "day_successes",
+                  "day_failures", "day_rate_limits", "day_total_tokens",
+                  "rl_streak"):
+            cur[k] = _counter_value(cur[k])
+        for k in ("latency_total", "recent_attempts", "recent_successes",
+                  "recent_rate_limits", "recent_latency_sum"):
+            value = _cost_value(cur[k])
+            cur[k] = min(value, float(MAX_COUNTER)) if value is not None else 0.0
+        for k in ("last_request", "last_success", "last_failure", "last_rate_limit"):
+            cur[k] = _cost_value(cur[k])
+        cur["day_start"] = _cost_value(cur["day_start"]) or 0.0
+        cur["recent_updated"] = _cost_value(cur["recent_updated"]) or 0.0
         factor = self._decay(max(0.0, now - (cur["recent_updated"] or now)), self._ledger_half_life())
         for k in ("recent_attempts", "recent_successes", "recent_rate_limits", "recent_latency_sum"):
             cur[k] *= factor
@@ -485,10 +632,7 @@ class Store:
             cur.update(day_start=start, day_requests=0, day_successes=0, day_failures=0,
                        day_rate_limits=0, day_total_tokens=0)
         if attempt:
-            try:
-                lat = max(0.0, float(latency or 0.0))
-            except (TypeError, ValueError):
-                lat = 0.0
+            lat = _latency_value(latency)
             cur["requests"] += 1
             cur["latency_total"] += lat
             cur["latency_samples"] += 1
@@ -506,14 +650,11 @@ class Store:
                 cur["failures"] += 1
                 cur["day_failures"] += 1
                 cur["last_failure"] = now
-            if isinstance(usage, dict):
+            clean = _sanitised_usage(usage)
+            if clean is not None:
                 vals = {}
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    try:
-                        v = int(usage.get(k) or 0)
-                    except (TypeError, ValueError):
-                        v = 0
-                    vals[k] = max(0, v)
+                    vals[k] = clean[k] or 0
                     cur[k] += vals[k]
                 added = vals["total_tokens"]
                 if added == 0:
@@ -533,20 +674,27 @@ class Store:
                task_id=None, role=None, priority=None):
         key = model_key(provider, mid)
         now = self.clock()
+        # Sanitise once, before anything is persisted (issue #375): raw
+        # negative/text/NaN/huge token counts and non-finite latency used to
+        # poison the usage rows, counters, ledger and ranking, or overflow a
+        # bind and drop the update entirely.
+        clean_usage = _sanitised_usage(usage)
+        clean_latency = _latency_value(latency)
         with self.tx() as db:
             db.execute("INSERT INTO events(model,ts,success,latency,error) VALUES(?,?,?,?,?)",
-                       (key, now, int(success), max(0.0, latency), error))
+                       (key, now, int(success), clean_latency, error))
             db.execute("""DELETE FROM events WHERE model=? AND id NOT IN
                 (SELECT id FROM events WHERE model=? ORDER BY id DESC LIMIT 200)""", (key, key))
-            if usage is not None or task_id is not None:
+            if clean_usage is not None or task_id is not None:
+                fields = clean_usage or {field: None for field in USAGE_FIELDS}
                 try:
                     db.execute("""INSERT INTO usage(model,ts,success,prompt_tokens,completion_tokens,
                         total_tokens,reasoning_tokens,cached_tokens,task_id,role,priority)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                                (key, self.clock(), int(success),
-                                (usage or {}).get("prompt_tokens"), (usage or {}).get("completion_tokens"),
-                                (usage or {}).get("total_tokens"), (usage or {}).get("reasoning_tokens"),
-                                (usage or {}).get("cached_tokens"), task_id, role,
+                                fields["prompt_tokens"], fields["completion_tokens"],
+                                fields["total_tokens"], fields["reasoning_tokens"],
+                                fields["cached_tokens"], task_id, role,
                                 priority if priority in PRIORITIES else None))
                     # Keep the table bounded; aggregates cover the retained window.
                     db.execute("DELETE FROM usage WHERE id <= (SELECT MAX(id) FROM usage) - 50000")
@@ -554,31 +702,26 @@ class Store:
                     log.warning("usage row not recorded", exc_info=True)
             if priority in PRIORITIES:
                 try:
-                    vals = {}
-                    for f in ("prompt_tokens", "completion_tokens", "total_tokens",
-                              "reasoning_tokens", "cached_tokens"):
-                        raw = (usage or {}).get(f) if success else None
-                        try:
-                            v = int(raw) if raw is not None else 0
-                        except (TypeError, ValueError, OverflowError):
-                            v = 0
-                        vals[f] = max(0, v)
-                    has_total = bool(success and isinstance(usage, dict)
-                                     and usage.get("total_tokens") is not None)
-                    db.execute("""INSERT INTO priority_usage(priority,requests,successful,
+                    vals = {f: (clean_usage[f] or 0) if success and clean_usage else 0
+                            for f in USAGE_FIELDS}
+                    has_total = bool(success and clean_usage
+                                     and clean_usage["total_tokens"] is not None)
+                    # Clamp the persisted counter into [0, MAX_COUNTER]
+                    # before adding, so a corrupt/huge existing value cannot
+                    # overflow SQLite int64 and drop the whole update.
+                    clamp = ("(CASE WHEN typeof({col}) IN ('integer', 'real') "
+                             "THEN MAX(0, MIN({col}, %d)) ELSE 0 END) "
+                             "+ excluded.{col}") % MAX_COUNTER
+                    updates = ", ".join(
+                        f"{col}=" + clamp.format(col=col) for col in
+                        ("requests", "successful", "prompt_tokens",
+                         "completion_tokens", "total_tokens", "reasoning_tokens",
+                         "cached_tokens", "no_usage", "measured_success"))
+                    db.execute(f"""INSERT INTO priority_usage(priority,requests,successful,
                         prompt_tokens,completion_tokens,total_tokens,reasoning_tokens,
                         cached_tokens,no_usage,measured_success)
                         VALUES(?,1,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(priority) DO UPDATE SET
-                          requests=requests+1,
-                          successful=successful+excluded.successful,
-                          prompt_tokens=prompt_tokens+excluded.prompt_tokens,
-                          completion_tokens=completion_tokens+excluded.completion_tokens,
-                          total_tokens=total_tokens+excluded.total_tokens,
-                          reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,
-                          cached_tokens=cached_tokens+excluded.cached_tokens,
-                          no_usage=no_usage+excluded.no_usage,
-                          measured_success=measured_success+excluded.measured_success""",
+                        ON CONFLICT(priority) DO UPDATE SET {updates}""",
                                (priority, int(bool(success)), vals["prompt_tokens"],
                                 vals["completion_tokens"], vals["total_tokens"],
                                 vals["reasoning_tokens"], vals["cached_tokens"],
@@ -591,7 +734,7 @@ class Store:
                            (provider, key, self.clock()))
             try:
                 self._ledger_touch(db, provider, now, attempt=True, success=bool(success),
-                                   latency=latency, usage=usage)
+                                   latency=clean_latency, usage=clean_usage)
             except Exception:  # noqa: BLE001 - ledger accounting must never fail a completion
                 log.warning("provider ledger not updated", exc_info=True)
 
@@ -896,11 +1039,15 @@ class Store:
 
     @staticmethod
     def _usage_row(row, fields):
-        out = {"requests": int(row["requests"]), "successful": int(row["successful"]),
-               "no_usage": int(row["no_usage"])}
+        # Clamp every aggregate: legacy/corrupt rows (negative, TEXT or inf
+        # token counts written before record() sanitised its input) must not
+        # make summary totals negative, non-finite or crash the summary.
+        out = {"requests": _counter_value(row["requests"]),
+               "successful": _counter_value(row["successful"]),
+               "no_usage": _counter_value(row["no_usage"])}
         for f in fields:
-            out[f] = int(row[f])
-        measured = int(row["measured_success"])
+            out[f] = _counter_value(row[f])
+        measured = _counter_value(row["measured_success"])
         out["tokens_per_success"] = (round(out["total_tokens"] / measured, 1)
                                      if measured else None)
         return out

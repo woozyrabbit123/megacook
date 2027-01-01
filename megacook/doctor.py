@@ -621,6 +621,157 @@ def _zero_cost_report(provider_rows: list, gpu: dict, proof: dict) -> dict:
 
 
 
+# --- remediation plan export -------------------------------------------------
+# Ordered, human-executable fix steps derived from a doctor report.  This is
+# export only: nothing here runs a command, edits config, or touches keys
+# (no auto-fix).  Actions are fixed strings chosen by check name, never built
+# from untrusted detail text, so a crafted report cannot smuggle a shell
+# command into the plan; names/details are sanitised and length-capped.
+
+def _plan_clean(value, limit: int) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    return " ".join(text.split())[:limit]
+
+
+def _plan_name(value) -> str:
+    return re.sub(r"[^A-Za-z0-9_.\-]", "?", str(value or ""))[:80]
+
+
+def _plan_priority(name: str) -> int:
+    for prefix, rank in (("env.python", 0), ("env.config", 1),
+                         ("zero_cost.proof.", 2), ("zero_cost.", 3),
+                         ("providers.paid_deny", 4), ("providers.", 5),
+                         ("provider.", 6), ("service.", 7), ("env.", 8),
+                         ("gpu.", 9)):
+        if name.startswith(prefix):
+            return rank
+    return 10
+
+
+def _plan_action(name: str, detail: str) -> str:
+    fixed = {
+        "env.python": "Install Python >= 3.11 and run megacook with it.",
+        "env.config": "Fix the config file error shown in the detail (or restore "
+                      "the shipped default template), then re-check.",
+        "env.key_file": "Restrict the key file permissions: chmod 600 <key-file>.",
+        "providers.configured": "Configure at least one provider from the free "
+                                "allowlist in the config file.",
+        "providers.routable": "Make one enabled free provider routable: set its "
+                              "free API key in the environment/key file, or enable "
+                              "a usable free model for it.",
+        "providers.paid_deny": "Disable or remove the paid provider stanza; paid "
+                               "providers are refused and never used.",
+        "zero_cost.mode": "Resolve the failing zero-cost proof checks, then re-check.",
+        "zero_cost.default_template": "Restore the shipped default template; it must "
+                                      "stay £0-valid with zero provider keys.",
+        "zero_cost.proof.models_allowlisted": "Remove paid or non-allowlisted models "
+                                              "from enabled providers; keep only free-"
+                                              "allowlisted models.",
+        "zero_cost.proof.paid_keys_absent": "Remove the paid/unaccounted API key "
+                                            "name(s) listed in the detail from the "
+                                            "worker environment and key file (names "
+                                            "only; never paste key values).",
+        "zero_cost.proof.gateway_routes": "Pin each provider base_url to the gateway's "
+                                          "verified endpoint and remove any *_BASE_URL / "
+                                          "*_API_BASE endpoint override from the worker "
+                                          "environment.",
+        "zero_cost.proof.paid_spend_reported": "Restore the paid-spend reporting field "
+                                               "so £0 spend is proven, not assumed.",
+        "gpu.nvidia": "Optional: install nvidia-smi / check the NVIDIA driver if a "
+                      "local GPU lane is wanted; the router works cloud-only without it.",
+    }
+    if name in fixed:
+        return fixed[name]
+    if name.startswith("service."):
+        unit = name[len("service."):]
+        if unit in USER_SERVICE_UNITS:
+            return (f"Install/enable the user service: systemctl --user enable --now {unit} "
+                    "(check `systemctl --user status` output if it fails to start).")
+        return "Check the named user service is installed, enabled and active."
+    if name.startswith("provider."):
+        provider = name[len("provider."):]
+        if "paid" in detail.lower() or "allowlist" in detail.lower():
+            return (f"Disable or remove provider '{provider}': it is not on the free "
+                    "allowlist and is refused.")
+        vars_ = [v for v in dict.fromkeys(re.findall(r"\b[A-Z][A-Z0-9_]{2,}\b", detail))
+                 if ENV_NAME.fullmatch(v)][:4]
+        if vars_:
+            return (f"Set the free credential variable(s) {', '.join(vars_)} for provider "
+                    f"'{provider}' in the environment or key file (value never printed), "
+                    "or disable the provider.")
+        return (f"Fix provider '{provider}' per the detail: set its free key, enable a "
+                "usable free model, or disable it.")
+    return "Investigate this check from its detail and fix the underlying cause."
+
+
+def build_fix_plan(report) -> dict:
+    """Ordered remediation steps for a doctor report.  Pure; no auto-fix.
+
+    Fail steps come before warnings; within a severity, foundational checks
+    (python, config, £0 proof) precede providers, services and GPU.  Malformed
+    entries are skipped and counted, never raised on.
+    """
+    report = report if isinstance(report, dict) else {}
+    raw_checks = report.get("checks") if isinstance(report.get("checks"), list) else []
+    raw_providers = report.get("providers") if isinstance(report.get("providers"), list) else []
+    candidates, skipped = [], 0
+    entries = [(c, False) for c in raw_checks[:1000]]
+    entries += [(p, True) for p in raw_providers[:1000]]
+    skipped += max(0, len(raw_checks) - 1000) + max(0, len(raw_providers) - 1000)
+    for index, (entry, is_provider) in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("status") not in ("fail", "warn"):
+            if not (isinstance(entry, dict) and entry.get("status") in STATUSES):
+                skipped += 1
+            continue
+        raw_name = entry.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            skipped += 1
+            continue
+        name = _plan_name(("provider." + raw_name) if is_provider else raw_name)
+        detail = _plan_clean(entry.get("detail"), 300)
+        candidates.append((0 if entry["status"] == "fail" else 1,
+                           _plan_priority(name), index,
+                           {"check": name, "status": entry["status"],
+                            "detail": detail,
+                            "action": _plan_action(name, detail),
+                            "verify": f"Re-run `megacook doctor`; confirm {name} is ok."}))
+    candidates.sort(key=lambda item: item[:3])
+    has_proof_step = any(c[3]["check"].startswith("zero_cost.proof.") for c in candidates)
+    has_paid_deny = any(c[3]["check"] == "providers.paid_deny" for c in candidates)
+    steps, seen = [], set()
+    for *_rank, step in candidates:
+        if has_proof_step and step["check"] == "zero_cost.mode":
+            continue  # the proof steps already say exactly what to fix
+        if (has_paid_deny and step["check"].startswith("provider.")
+                and ("paid" in step["detail"].lower()
+                     or "allowlist" in step["detail"].lower())):
+            continue  # providers.paid_deny already covers this provider
+        if step["check"] in seen:
+            continue
+        seen.add(step["check"])
+        steps.append(step)
+    truncated = len(steps) > 100
+    steps = steps[:100]
+    for order, step in enumerate(steps, 1):
+        step_ordered = {"order": order, **step}
+        steps[order - 1] = step_ordered
+    fails = sum(1 for s in steps if s["status"] == "fail")
+    return {"object": "megacook.doctor.fix_plan", "auto_fix": False,
+            "ok": fails == 0, "steps": steps,
+            "counts": {"fail": fails, "warn": len(steps) - fails, "steps": len(steps)},
+            "skipped": skipped, "truncated": truncated}
+
+
+def _render_fix_plan(plan: dict) -> list:
+    lines = ["", "FIX PLAN (ordered; no auto-fix — nothing is changed for you)"]
+    if not plan["steps"]:
+        lines.append("  no fix steps: no failed or warning checks")
+    for step in plan["steps"]:
+        lines.append(f"  {step['order']}. [{step['status']}] {step['check']}: {step['action']}")
+        lines.append(f"     verify: {step['verify']}")
+    return lines
+
+
 def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dict:
     """Return the doctor report.  Pure inspection: no writes, no provider calls."""
     base_env = dict(os.environ if env is None else env)
@@ -770,7 +921,7 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
                        zero_cost["default_template_zero_cost"]["detail"]))
 
     counts = {s: sum(1 for c in checks if c["status"] == s) for s in STATUSES}
-    return {
+    report = {
         "object": "megacook.doctor",
         "ok": counts["fail"] == 0,
         "counts": counts,
@@ -793,6 +944,8 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         "zero_cost": zero_cost,
         "additions": additions,
     }
+    report["fix_plan"] = build_fix_plan(report)
+    return report
 
 
 def render(report: dict) -> str:
@@ -865,6 +1018,24 @@ def render(report: dict) -> str:
             lines.append(f"  - {a['name']}: {a['connected_now']}")
             lines.append(f"      unlocks: {a['unlocks']}")
 
+    plan = report.get("fix_plan")
+    # A crafted report must not smuggle an unbounded/control-laden plan
+    # into the render: only a plan shaped exactly like build_fix_plan's
+    # output (<=100 steps, bounded printable strings) is trusted.
+    def _step_ok(s):
+        return (isinstance(s, dict)
+                and isinstance(s.get("order"), int)
+                and not isinstance(s.get("order"), bool)
+                and s.get("status") in ("fail", "warn")
+                and all(isinstance(s.get(k), str) and len(s[k]) <= 400
+                        and all(c.isprintable() for c in s[k])
+                        for k in ("check", "action", "verify")))
+    if not (isinstance(plan, dict) and isinstance(plan.get("steps"), list)
+            and len(plan["steps"]) <= 100
+            and all(_step_ok(s) for s in plan["steps"])):
+        plan = build_fix_plan(report)
+    lines.extend(_render_fix_plan(plan))
+
     c = report["counts"]
     verdict = "OK" if report["ok"] else "FAILED"
     lines.append("")
@@ -921,8 +1092,28 @@ def redact_value(value, secrets):
     return value
 
 
-def run_cli(config_file=None, as_json: bool = False) -> int:
-    """CLI entry point for `megacook doctor`; returns 0 (no failures) or 1."""
+def export_fix_plan(report, fmt: str = "json", secrets=()) -> str:
+    """Export the remediation plan as JSON or text.  Export only, no auto-fix.
+
+    Redaction runs structurally before ``json.dumps`` (as in ``run_cli``) so a
+    credential value that reached a check detail cannot leak or corrupt JSON.
+    """
+    if fmt not in ("json", "text"):
+        raise ValueError("unknown fix-plan format "
+                         f"{str(fmt)[:40]!r} (want 'json' or 'text')")
+    secrets = tuple(secrets or ())
+    plan = build_fix_plan(report)
+    if fmt == "json":
+        return json.dumps(redact_value(plan, secrets), indent=2)
+    header = "megacook doctor fix plan"
+    return redact_text("\n".join([header, *_render_fix_plan(plan)]), secrets)
+
+
+def run_cli(config_file=None, as_json: bool = False, fix_plan: bool = False) -> int:
+    """CLI entry point for `megacook doctor`; returns 0 (no failures) or 1.
+
+    ``fix_plan=True`` prints only the ordered remediation plan export.
+    """
     # Secrets are collected first so even the catch-all error line on stderr
     # cannot echo credential values that an exception message picked up.
     secrets = collect_secrets(config_file)
@@ -932,7 +1123,10 @@ def run_cli(config_file=None, as_json: bool = False) -> int:
         msg = f"megacook doctor: internal error ({type(e).__name__}: {e})"
         print(redact_text(msg, secrets), file=sys.stderr)
         return 1
-    if as_json:
+    if fix_plan:
+        body = export_fix_plan(report, fmt="json" if as_json else "text",
+                               secrets=secrets)
+    elif as_json:
         body = json.dumps(redact_value(report, secrets), indent=2)
     else:
         body = redact_text(render(report), secrets)

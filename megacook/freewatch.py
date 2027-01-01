@@ -19,6 +19,15 @@ proof; Nous's ``:free`` ids billed a paid balance):
 An empty catalogue (zero extracted ids) is refused: it keeps the previous
 snapshot instead of treating every allowlisted id as gone.
 
+Malformed catalogues fail closed per source, never crash the run and never
+pass as free: a non-list ``data``/``models``/``supportedGenerationMethods``
+(or any unexpected extractor error) marks only that source unavailable and
+keeps its previous snapshot; price evidence must be a finite, non-bool
+number (openrouter's finite string forms like ``"0"`` still count); ids with
+whitespace or control characters are refused for every source; the fetch
+body is size-bounded and the timeout must be finite and positive.  When in
+doubt, not free.
+
 A proposal is a **text artifact only** (``proposal.md`` plus the proposed file
 contents under ``files/``), written into the state dir.  It is built only for
 ids that appeared in a catalogue since the previous snapshot (the first run
@@ -29,13 +38,16 @@ the artifact and applies it by hand.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import math
 import os
 import re
 import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -46,6 +58,12 @@ from . import opencode_workers
 SCHEMA = "megacook.freewatch/1"
 
 USER_AGENT = "megacook-freewatch/1 (catalogue diff)"
+
+# Hard cap on one catalogue body.  Real catalogues are well under this; the
+# bound stops a hostile/broken endpoint streaming unbounded bytes into
+# memory (the socket timeout bounds time, not total bytes).  fetch_source
+# reads at most cap + 1 byte and refuses anything beyond the cap.
+MAX_CATALOGUE_BYTES = 8 * 1024 * 1024
 
 # openrouter ids the router accepts (same shape as config.check_free).
 OR_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:free")
@@ -115,11 +133,59 @@ def _headers(source, env):
     return h
 
 
+def _validate_timeout(timeout, name=None):
+    """Refuse a timeout urlopen cannot honour, before any fetch.
+
+    ``nan``/``inf`` (which argparse's ``float`` happily accepts), bools,
+    non-numbers and non-positive values never reach the network.
+    """
+    try:
+        usable = (not isinstance(timeout, bool)
+                  and isinstance(timeout, (int, float))
+                  and math.isfinite(timeout) and timeout > 0)
+    except OverflowError:  # a huge int timeout overflows float conversion
+        usable = False
+    if not usable:
+        prefix = f"{name}: " if name else ""
+        raise WatchError(f"{prefix}timeout must be finite and positive")
+
+
+def _valid_id(mid):
+    """True for a catalogue id safe to report/propose.
+
+    Whitespace and control/format/surrogate characters are refused for every
+    source: such ids would otherwise flow into the report and the
+    human-reviewed proposal markdown table (and a lone surrogate cannot even
+    be written back out as UTF-8).
+    """
+    return (isinstance(mid, str) and bool(mid) and not any(
+        ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Cs")
+        for ch in mid))
+
+
+def _entries(payload, key, source):
+    """The catalogue's entry list, or WatchError if the shape is malformed.
+
+    A non-list ``data``/``models`` (``123``, ``"x"``, a dict, ``None``,
+    missing) fails that source closed instead of crashing the run on
+    iteration or being substring/keys-iterated into phantom entries.
+    """
+    if not isinstance(payload, dict):
+        raise WatchError(f"{source}: catalogue is not a JSON object")
+    entries = payload.get(key)
+    if not isinstance(entries, list):
+        raise WatchError(f"{source}: catalogue {key!r} is not a list")
+    return entries
+
+
 def fetch_source(name, env=None, timeout=25.0):
     """GET one catalogue and return the parsed JSON body.
 
-    Error messages never contain the URL query or the key.
+    Error messages never contain the URL query or the key.  The body is
+    bounded by MAX_CATALOGUE_BYTES (read cap + 1, refuse beyond it) and the
+    timeout is validated before any network use.
     """
+    _validate_timeout(timeout, name)
     source = SOURCES[name]
     try:
         req = urllib.request.Request(str(source["url"]), headers=_headers(source, env))
@@ -127,37 +193,67 @@ def fetch_source(name, env=None, timeout=25.0):
         raise WatchError(f"{name}: {exc}") from exc
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+            try:
+                raw = resp.read(MAX_CATALOGUE_BYTES + 1)
+            except TypeError:
+                # Some response objects only offer a no-arg read(); the
+                # length check below still refuses an oversized body.
+                raw = resp.read()
+    except (urllib.error.URLError, OSError, ValueError,
+            http.client.HTTPException) as exc:
         raise WatchError(f"{name}: catalogue fetch failed ({type(exc).__name__})") from exc
+    if not isinstance(raw, (bytes, str)):
+        raise WatchError(f"{name}: catalogue is not JSON")
+    if len(raw) > MAX_CATALOGUE_BYTES:
+        raise WatchError(
+            f"{name}: catalogue exceeds {MAX_CATALOGUE_BYTES} bytes (refused)")
     try:
         return json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise WatchError(f"{name}: catalogue is not JSON") from exc
 
 
 # ---------------------------------------------------------------- extraction
 
 
+def _is_zero_price(value, *, allow_string):
+    """True only for finite, non-bool zero price evidence.
+
+    ``False`` is not a price, ``nan``/``inf`` are not zero, and a huge JSON
+    integer (``10**400``) must not crash ``float()`` with OverflowError.
+    OpenRouter's finite string forms (``"0"``) count when ``allow_string``;
+    zen prices were only ever numeric, so strings stay not-free there.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        if not allow_string:
+            return False
+    elif not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(number) and number == 0
+
+
 def _zero(pricing):
     """True when every price field present is zero and prompt/completion exist."""
     if not isinstance(pricing, dict) or "prompt" not in pricing or "completion" not in pricing:
         return False
-    for value in pricing.values():
-        try:
-            if float(value) != 0:
-                return False
-        except (TypeError, ValueError):
-            return False
-    return True
+    return all(_is_zero_price(value, allow_string=True)
+               for value in pricing.values())
 
 
 def _extract_openrouter(payload):
     ids, skipped = [], {}
-    for m in payload.get("data") or []:
+    for m in _entries(payload, "data", "openrouter"):
         mid = m.get("id") if isinstance(m, dict) else None
         if not isinstance(mid, str) or not mid.endswith(":free"):
             continue
+        if not _valid_id(mid):
+            continue  # never let a whitespace/control id into the report
         if not OR_ID.fullmatch(mid):
             skipped[mid] = "not a valid openrouter allowlist id (owner/name:free)"
         elif not _zero(m.get("pricing")):
@@ -169,22 +265,31 @@ def _extract_openrouter(payload):
 
 def _extract_nvidia(payload):
     ids = []
-    for m in payload.get("data") or []:
+    for m in _entries(payload, "data", "nvidia"):
         mid = m.get("id") if isinstance(m, dict) else None
-        if isinstance(mid, str) and mid:
+        if _valid_id(mid):
             ids.append(mid)
     return ids, {}
 
 
 def _extract_gemini(payload):
     ids, skipped = [], {}
-    for m in payload.get("models") or []:
+    for m in _entries(payload, "models", "gemini"):
         if not isinstance(m, dict):
             continue
+        if "supportedGenerationMethods" in m and not isinstance(
+                m["supportedGenerationMethods"], list):
+            # A string would make the membership test below a substring
+            # test and mint an unverified candidate; a non-list shape is a
+            # malformed catalogue, so the whole source fails closed.
+            raise WatchError(
+                "gemini: supportedGenerationMethods is not a list")
         name = m.get("name") or ""
         if not isinstance(name, str) or not name:
             continue
         mid = name[len("models/"):] if name.startswith("models/") else name
+        if not _valid_id(mid):
+            continue
         methods = m.get("supportedGenerationMethods") or []
         if "generateContent" not in methods:
             continue
@@ -197,11 +302,11 @@ def _extract_gemini(payload):
 
 def _extract_zen(payload):
     ids, skipped = [], {}
-    for m in payload.get("data") or []:
+    for m in _entries(payload, "data", "zen"):
         if not isinstance(m, dict):
             continue
         mid = m.get("id")
-        if not isinstance(mid, str) or not mid:
+        if not _valid_id(mid):
             continue
         cost = m.get("cost")
         if not isinstance(cost, dict):
@@ -217,10 +322,13 @@ def _extract_zen(payload):
             to = {}
         inp = ti.get("price")
         out = to.get("price")
-        if inp != 0 or out != 0:
-            continue  # metered (or price unknown): not free
+        if not (_is_zero_price(inp, allow_string=False)
+                and _is_zero_price(out, allow_string=False)):
+            continue  # metered (or price unknown/not numeric): not free
         if m.get("type") != "chat":
-            skipped[mid] = f"not a chat model (type={m.get('type')})"
+            kind = m.get("type")
+            shown = kind if _valid_id(kind) else type(kind).__name__
+            skipped[mid] = f"not a chat model (type={shown})"
             continue
         ids.append(mid)
     return ids, skipped
@@ -327,6 +435,7 @@ def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, 
     *appeared* since the previous snapshot; ``include_backlog=True`` proposes
     the whole current diff instead (every free id not yet allowlisted).
     """
+    _validate_timeout(timeout)
     fetch = fetch or fetch_source
     env = _config.env_with_file(env)
     sd = Path(state_dir).expanduser()
@@ -350,6 +459,18 @@ def run(state_dir, *, env=None, live_config=None, repo_root=None, timeout=25.0, 
             ids, skipped = EXTRACTORS[name](payload)
         except WatchError as exc:
             report["sources"][name] = {"ok": False, "error": str(exc)}
+            continue
+        except Exception as exc:
+            # Fail-closed contract: no malformed catalogue shape may crash
+            # the run before state/report are written or stop the other
+            # sources.  Only the error type is reported (the message could
+            # carry catalogue text); the previous snapshot is kept.  Errors
+            # outside this per-source block (state, allowlist) stay loud.
+            report["sources"][name] = {
+                "ok": False,
+                "error": f"{name}: catalogue could not be processed "
+                         f"({type(exc).__name__})",
+            }
             continue
         ids = sorted(set(ids))
         if not ids:

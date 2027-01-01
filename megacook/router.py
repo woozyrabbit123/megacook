@@ -13,6 +13,10 @@ import urllib.error
 import urllib.request
 
 from .cache import Inflight, ResponseCache, cache_key, cache_opt_out
+from .context import (
+    compact_messages, estimate_message_tokens, estimate_request_tokens,
+    is_context_length_error,
+)
 from . import __version__
 from .config import ConfigError, check_free
 from .privacy import (
@@ -328,13 +332,15 @@ def raise_embedded(obj):
     if obj.get("error"):
         err = obj["error"]
         code = err.get("code") if isinstance(err, dict) else None
+        message = err.get("message") if isinstance(err, dict) else None
         try:
-            code = int(code)
+            status = int(code)
         except (TypeError, ValueError):
-            code = 502
-        if not 400 <= code <= 599:
-            code = 502
-        raise UpstreamError(code, message=f"upstream embedded error {code}")
+            status = 400 if is_context_length_error(400, code, message) else 502
+        if not 400 <= status <= 599:
+            status = 502
+        raise UpstreamError(status, message=f"upstream embedded error {status}",
+                            provider_code=code, provider_message=message)
 
 
 class SlotStream:
@@ -491,6 +497,10 @@ class Router:
         self.config_reloads = 0
         self.inflight = Inflight()
         self.send_alerts = set()
+        # (provider, model) -> (learned context limit, expiry) from upstream
+        # context-length rejections; bounded by routing.context_learned_ttl_seconds.
+        self._learned_context = {}
+        self._learned_context_lock = threading.Lock()
         self._slots = self._build_slots(cfg)
 
     @staticmethod
@@ -739,6 +749,127 @@ class Router:
                 delays.append(until - now)
         return min(delays) if delays else None
 
+    def _reserved_output(self, provider, mid, work, role=None):
+        """Output tokens prepare() would reserve for this model."""
+        spec = self.model_spec(provider, mid)
+        cap = spec.get("max_output_tokens")
+        cap = cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else 2048
+        requested = [work[k] for k in ("max_tokens", "max_completion_tokens")
+                     if isinstance(work.get(k), int) and not isinstance(work.get(k), bool)
+                     and work[k] > 0]
+        output = min([cap] + requested)
+        role_cfg = (self.cfg.get("roles") or {}).get(role) if role else None
+        if isinstance(role_cfg, dict):
+            role_cap = role_cfg.get("max_output_tokens")
+            if isinstance(role_cap, int) and role_cap > 0:
+                output = min(output, role_cap)
+        floor = spec.get("min_output_tokens") or 0
+        if isinstance(floor, int) and floor:
+            output = max(output, min(floor, cap))
+        return output
+
+    def _effective_context(self, provider, mid):
+        """Declared context_tokens, tightened by any unexpired learned limit."""
+        declared = self.model_spec(provider, mid).get("context_tokens")
+        limit = declared if (isinstance(declared, int)
+                             and not isinstance(declared, bool) and declared > 0) else None
+        with self._learned_context_lock:
+            learned = self._learned_context.get((provider, mid))
+            if learned and learned[1] <= self.store.clock():
+                self._learned_context.pop((provider, mid), None)
+                learned = None
+        if learned:
+            limit = learned[0] if limit is None else min(limit, learned[0])
+        return limit
+
+    def _fits_context(self, provider, mid, work, role=None, prompt_estimate=None):
+        limit = self._effective_context(provider, mid)
+        if limit is None:
+            return True
+        if prompt_estimate is None:
+            prompt_estimate = estimate_request_tokens(work)
+        return prompt_estimate + self._reserved_output(provider, mid, work, role) <= limit
+
+    def _learn_context_limit(self, provider, mid, work, role=None):
+        """Remember, for a bounded time, that this request did not fit."""
+        estimate = estimate_request_tokens(
+            work, self._reserved_output(provider, mid, work, role))
+        ttl = (self.cfg.get("routing") or {}).get("context_learned_ttl_seconds", 3600)
+        ttl = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0 else 3600
+        with self._learned_context_lock:
+            self._learned_context[(provider, mid)] = (
+                max(0, estimate - 1), self.store.clock() + ttl)
+
+    def _compact_to(self, work, provider, mid, role=None):
+        """Compact work's history to one model's window; None if impossible."""
+        limit = self._effective_context(provider, mid)
+        if limit is None:
+            return None
+        messages = work.get("messages") or []
+        overhead = estimate_request_tokens(work) - sum(
+            estimate_message_tokens(m) for m in messages if isinstance(m, dict))
+        result = compact_messages(
+            messages, budget_tokens=limit,
+            reserved_output=self._reserved_output(provider, mid, work, role),
+            overhead_tokens=max(0, overhead))
+        if result is None:
+            return None
+        new_messages, removed_turns, removed_messages = result
+        if not removed_turns:
+            return None
+        new_work = dict(work)
+        new_work["messages"] = new_messages
+        return new_work, f"turns={removed_turns};messages={removed_messages}"
+
+    def _apply_context_policy(self, work, candidates, primary, auto, role=None):
+        """Skip models whose context cannot hold the request.
+
+        Runs after privacy classification/redaction and every policy gate, so
+        compaction can never turn a private request into a public one and a
+        too-small private lane is never replaced by a big disallowed model.
+        Returns (work, candidates, pending_error, compaction_flag). A pending
+        error is raised by the caller only after a cache lookup, so an exact
+        cached answer can still be replayed without an upstream call.
+        Explicitly requested models keep their existing semantics (the
+        upstream decides) unless opt-in compaction is enabled; their
+        failover tail is always fit-filtered.
+        """
+        compact = bool((self.cfg.get("routing") or {}).get("compact_context"))
+        prompt_estimate = estimate_request_tokens(work)
+        if auto:
+            fitting = [c for c in candidates
+                       if self._fits_context(c[0], c[1], work, role, prompt_estimate)]
+            if fitting:
+                return work, fitting, None, None
+            if compact and candidates:
+                best = max(candidates,
+                           key=lambda c: self._effective_context(c[0], c[1]) or 0)
+                compacted = self._compact_to(work, best[0], best[1], role)
+                if compacted is not None:
+                    new_work, flag = compacted
+                    estimate = estimate_request_tokens(new_work)
+                    fitting = [c for c in candidates
+                               if self._fits_context(c[0], c[1], new_work, role, estimate)]
+                    return new_work, fitting or [best], None, flag
+            return work, candidates, RequestError(
+                413, "request exceeds the context window of every eligible free model",
+                "context_length_exceeded"), None
+        head_count = primary if primary else 1
+        head, tail = candidates[:head_count], candidates[head_count:]
+        flag = None
+        if compact and head and not self._fits_context(
+                head[0][0], head[0][1], work, role, prompt_estimate):
+            compacted = self._compact_to(work, head[0][0], head[0][1], role)
+            if compacted is None:
+                return work, candidates, RequestError(
+                    413, "protected content exceeds the requested model's context window",
+                    "context_length_exceeded"), None
+            work, flag = compacted
+            prompt_estimate = estimate_request_tokens(work)
+        tail = [c for c in tail
+                if self._fits_context(c[0], c[1], work, role, prompt_estimate)]
+        return work, head + tail, None, flag
+
     def resolve(self, requested):
         models = self.models()
         if requested == "auto":
@@ -958,6 +1089,10 @@ class Router:
                      if self._refusal(pm[0], pm[1], body, headers, task, trust, allowed_private) is None]
             candidates = candidates + extra
 
+        work, candidates, context_error, compaction = self._apply_context_policy(
+            work, candidates, primary, requested == "auto", role=role)
+        if compaction:
+            self.last_flags["compaction"] = compaction
         streaming = work.get("stream", False)
         cache_cfg = self.cfg.get("cache") or {}
         has_agent = bool(agent) and agent != "anonymous"
@@ -976,6 +1111,7 @@ class Router:
             str(role or ""),
             str(task_id or ""),
             str(session or ""),
+            f"compaction:{compaction or 'none'}",
         ])
         if use_cache:
             ckey = cache_key(work, agent, trust, gate)
@@ -983,6 +1119,8 @@ class Router:
             if hit is not None:
                 self.last_flags["cache"] = "hit"
                 return hit["model"], hit["body"]
+            if context_error is not None:
+                raise context_error
             leader, slot = self.inflight.lead(ckey)
             if not leader:
                 try:
@@ -993,6 +1131,8 @@ class Router:
                     raise RequestError(503, str(e), "no_free_model_available") from e
                 self.last_flags["cache"] = "coalesced"
                 return selected, obj
+        if context_error is not None:
+            raise context_error
         try:
             selected, result = self._complete_upstream(work, candidates, streaming,
                                                         task_id=task_id, role=role,
@@ -1302,6 +1442,20 @@ class Router:
                     self.store.cool(model_key(provider, mid), None, self.rand(), 0)
                     retryable_only = False
                     if index < primary:
+                        break
+                    continue
+                if isinstance(e, UpstreamError) and is_context_length_error(
+                        e.status, e.provider_code, e.provider_message):
+                    # The prompt does not fit this model: remember the observed
+                    # limit for a bounded time and, for auto, fail over to the
+                    # next eligible (fit-filtered) model instead of giving up.
+                    # An explicitly requested model keeps its existing error
+                    # semantics: its answer is reported, not routed around.
+                    self._learn_context_limit(provider, mid, work, role=role)
+                    errors.append(f"{model_key(provider, mid)}: context length exceeded")
+                    self._failure(provider, mid, latency, e, task_id=task_id, role=role)
+                    retryable_only = False
+                    if index < primary or (pinned_cohere and provider == "cohere"):
                         break
                     continue
                 if model_not_found(e):

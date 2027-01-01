@@ -189,6 +189,8 @@ def make_server(router, port=None):
                 self.send_header("X-Megacook-Cache", flags["cache"])
             if flags.get("queued_seconds"):
                 self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
+            if flags.get("compaction"):
+                self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, str(value))
             self.end_headers()
@@ -517,6 +519,8 @@ def make_server(router, port=None):
                     self.send_header("X-Megacook-Trust", flags["trust"])
                 if flags.get("queued_seconds"):
                     self.send_header("X-Megacook-Queued-Seconds", str(flags["queued_seconds"]))
+                if flags.get("compaction"):
+                    self.send_header("X-Megacook-Compaction", str(flags["compaction"]))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True

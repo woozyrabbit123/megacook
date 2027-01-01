@@ -8,10 +8,17 @@ fix every scenario yields bounded {id, ok, detail} rows / one JSON line,
 and normal pass/fail rows keep their exact shape and 300-char cap.
 """
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+# Every test drives app_grade.mjs through node; the clean-container CI
+# job (python:3.12-slim) has no node, so skip there instead of failing.
+pytestmark = pytest.mark.skipif(
+    shutil.which("node") is None, reason="node not installed"
+)
 
 REPO = Path(__file__).resolve().parents[1]
 APP_GRADE = REPO / "eval" / "lib" / "app_grade.mjs"

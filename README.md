@@ -88,6 +88,8 @@ On a clean machine with no provider key yet, `providers.routable` is the one `[f
 ("every enabled provider is missing a key or has no usable free model") and the command
 exits 1; that is the expected keyless state, not a broken install.
 
+For a zero-key overview, see **Run megacook for £0** below.
+
 A `vibe` run is the shortest real job, and it needs a model. Put at least one
 **free-tier** key (no paid account; paid providers are refused) in
 `~/.config/megacook/env`, mode 600 — `OPENROUTER_API_KEY` for example — then start the
@@ -159,6 +161,50 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   ledger as router calls, and can be driven by the autoscaler as a plugin adapter.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
+
+## Run megacook for £0
+
+No card, no paid key, no top-up. The shipped configuration enables only the built-in
+free providers (openrouter, groq, cloudflare, gemini) and refuses every paid provider
+such as nous. Every model must be declared `free = true`, and OpenRouter model IDs must
+end in `:free` — except OpenRouter's own auto free router, `openrouter/free` (exact id
+only; it must also be declared `training = true` with `no_personal_context = true`).
+
+**With zero keys** (no provider key in the environment and no `~/.config/megacook/env`)
+the configuration still validates and the router starts, but a request has nothing to
+route to: it fails at once with `RequestError` code `task_class_refused` (HTTP 403) and
+makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever tried.
+
+`megacook doctor` reports the verdict for this machine:
+
+- `£0 mode: READY` - a routable free provider key is configured (no paid key involved).
+- `£0 mode: WARN` - no free key yet (a detected GPU can size a local model tier, but
+  no local model lane is wired into the router yet); megacook starts, but requests are
+  refused until a free key is configured.
+- `£0 mode: FAIL` - a paid or non-allowlisted provider is enabled (refused by design).
+
+It also checks that the default template loads with zero provider keys required and no
+paid provider enabled.
+
+Free providers and their key variable names (names only, never values):
+
+| provider   | variable(s)                                     |
+|------------|-------------------------------------------------|
+| openrouter | `OPENROUTER_API_KEY`                            |
+| groq       | `GROQ_API_KEY`                                  |
+| cloudflare | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
+| gemini     | `GEMINI_API_KEY`                                |
+
+Put a key in `~/.config/megacook/env` (mode 600) or in the environment. A local
+OpenAI-compatible model is optional: it is a lane of its own, and the only lane that
+private work may use.
+
+**Adding more.** `megacook doctor` lists what each addition unlocks. A GPU is detected
+automatically and sized to a local model tier (no local model lane is wired into the
+router yet); more free keys add lanes (free first). Paid providers are hard-denied on
+the free allowlist — a paid or trial key cannot be used as a booster. Another machine
+as a worker node is not wired to capacity yet (`megacook doctor` says "not yet wired").
+Removing any of it falls back to the same £0 mode.
 
 ## Install
 

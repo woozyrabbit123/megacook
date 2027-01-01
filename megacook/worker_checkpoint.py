@@ -40,6 +40,7 @@ import math
 import os
 import re
 import signal
+import stat
 import tempfile
 import threading
 import time
@@ -55,6 +56,15 @@ RESUMABLE_STATUSES = ("resumable",)
 TERMINAL_STATUSES = ("done", "failed")
 ZERO_TOKENS = {"total": 0, "input": 0, "output": 0, "reasoning": 0,
                "cache_read": 0, "cache_write": 0}
+
+# A checkpoint/spec is a small JSON record (answer/record/prompt included);
+# 16 MiB matches the router's own upstream body cap. Anything larger is
+# corrupt or planted, and reading it unbounded would let it OOM recovery.
+MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
+# Job specs are small dicts; bound sanitize recursion so a deep/cyclic/wide
+# spec fails closed instead of crashing claim() with RecursionError.
+_MAX_SPEC_DEPTH = 100
+_MAX_SPEC_NODES = 10_000
 
 # Job specs are persisted next to checkpoints for crash resume.  Callers may
 # attach credentials to a job dict (env, headers, tokens...); those must never
@@ -86,15 +96,48 @@ def _sensitive_job_key(key) -> bool:
 
 
 def sanitize_job_spec(job):
-    """Copy a job spec with environment/secret-bearing keys removed."""
-    if isinstance(job, dict):
-        return {k: sanitize_job_spec(v) for k, v in job.items()
-                if not _sensitive_job_key(k)}
-    if isinstance(job, list):
-        return [sanitize_job_spec(v) for v in job]
-    if isinstance(job, tuple):
-        return [sanitize_job_spec(v) for v in job]
-    return job
+    """Copy a job spec with environment/secret-bearing keys removed.
+
+    Depth, total nodes and cycles are bounded: a malformed spec raises
+    :class:`CheckpointError` (fail closed at claim time) instead of a raw
+    ``RecursionError`` or an unbounded copy. Shared non-cyclic sub-objects
+    are fine; only a container reachable from itself is a cycle.
+    """
+    counter = [0]
+
+    def walk(value, depth, seen):
+        counter[0] += 1
+        if counter[0] > _MAX_SPEC_NODES:
+            raise CheckpointError(
+                f"job spec exceeds {_MAX_SPEC_NODES} nodes; refusing to persist")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise CheckpointError(
+                "job spec contains a non-finite number; refusing to persist")
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and abs(value) >= 10 ** 64:
+            raise CheckpointError(
+                "job spec contains an integer with too many digits; "
+                "refusing to persist")
+        if isinstance(value, (dict, list, tuple)):
+            # Payload wrapper (root + "job") adds 2 reader depth levels.
+            if depth > _MAX_SPEC_DEPTH - 2:
+                raise CheckpointError(
+                    f"job spec nested deeper than {_MAX_SPEC_DEPTH}; "
+                    "refusing to persist")
+            if id(value) in seen:
+                raise CheckpointError("job spec is cyclic; refusing to persist")
+            seen.add(id(value))
+            try:
+                if isinstance(value, dict):
+                    return {k: walk(v, depth + 1, seen)
+                            for k, v in value.items()
+                            if not _sensitive_job_key(k)}
+                return [walk(v, depth + 1, seen) for v in value]
+            finally:
+                seen.discard(id(value))
+        return value
+
+    return walk(job, 0, set())
 
 
 KNOWN_STATUSES = ACTIVE_STATUSES + RESUMABLE_STATUSES + TERMINAL_STATUSES
@@ -319,6 +362,147 @@ def _atomic_write(path: Path, text: str, *, durable: bool = False) -> None:
             pass
 
 
+def _no_duplicates(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise CheckpointError("duplicate key")  # never echo planted key
+        data[key] = value
+    return data
+
+
+def _reject_constant(name):
+    raise CheckpointError(f"non-finite constant {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise CheckpointError("non-finite number")  # never echo planted text
+    return value
+
+
+def _bounded_int(text):
+    if len(text.lstrip("-")) > 64:
+        raise CheckpointError("integer with too many digits")
+    return int(text)
+
+
+
+def _check_json_depth(raw: bytes, path: Path, what: str) -> None:
+    """Reject absurdly nested JSON before the parser recurses on it."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):  # { [
+            depth += 1
+            if depth > _MAX_SPEC_DEPTH:
+                raise CheckpointError(
+                    f"corrupt {what} {path}: nested deeper than "
+                    f"{_MAX_SPEC_DEPTH}")
+        elif byte in (0x7D, 0x5D):  # } ]
+            depth -= 1
+
+
+def _read_json_file(path: Path, what: str):
+    """Bounded, no-follow, strict-JSON read of a checkpoint/spec file.
+
+    Symlinks are refused (``O_NOFOLLOW``), hardlinks and non-regular files
+    (FIFO/device/dir -- opened ``O_NONBLOCK`` so a FIFO can never stall
+    recovery) are refused via ``fstat`` on the same descriptor, the body is
+    capped at :data:`MAX_CHECKPOINT_BYTES`, and duplicate keys /
+    NaN/Infinity / non-finite floats / non-UTF-8 bytes are corrupt.
+    ``FileNotFoundError`` propagates so callers can treat absence as None;
+    everything else untrustworthy raises :class:`CheckpointError`.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise CheckpointError(f"cannot read {what} {path}: {e}") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise CheckpointError(
+                f"cannot read {what} {path}: not a private regular file")
+        if info.st_size > MAX_CHECKPOINT_BYTES:
+            raise CheckpointError(
+                f"{what} {path} is {info.st_size} bytes, over the "
+                f"{MAX_CHECKPOINT_BYTES}-byte cap")
+        chunks = []
+        remaining = MAX_CHECKPOINT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except CheckpointError:
+        raise
+    except OSError as e:
+        raise CheckpointError(f"cannot read {what} {path}: {e}") from e
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_CHECKPOINT_BYTES:
+        raise CheckpointError(
+            f"{what} {path} exceeds the {MAX_CHECKPOINT_BYTES}-byte cap")
+    _check_json_depth(raw, path, what)
+    try:
+        return json.loads(raw.decode("utf-8"),
+                          object_pairs_hook=_no_duplicates,
+                          parse_constant=_reject_constant,
+                          parse_float=_finite_float,
+                          parse_int=_bounded_int)
+    except CheckpointError as e:
+        raise CheckpointError(f"corrupt {what} {path}: {e}") from e
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise CheckpointError(f"corrupt {what} {path}: {e}") from e
+
+
+def _validate_persistable(value, depth=0) -> None:
+    """Refuse values the strict reader would reject, before writing.
+
+    Writing NaN/Infinity/a >64-digit int/a too-deep record wedges the
+    job: every later load raises and save_job cannot repair it.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        raise CheckpointError("refusing to persist a non-finite number")
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and abs(value) >= 10 ** 64:
+        raise CheckpointError(
+            "refusing to persist an integer with too many digits")
+    if isinstance(value, (dict, list, tuple)):
+        if depth >= _MAX_SPEC_DEPTH:
+            raise CheckpointError(
+                f"refusing to persist nesting deeper than {_MAX_SPEC_DEPTH}")
+        items = value.values() if isinstance(value, dict) else value
+        for item in items:
+            _validate_persistable(item, depth + 1)
+
+
+def _dumps_strict(record, **kwargs) -> str:
+    _validate_persistable(record)
+    try:
+        return json.dumps(record, allow_nan=False, **kwargs)
+    except (ValueError, RecursionError) as e:
+        raise CheckpointError(f"refusing to persist unserialisable record: {e}") from e
+
+
 class CheckpointStore:
     """One directory of per-job checkpoints; safe to share between threads."""
 
@@ -347,15 +531,9 @@ class CheckpointStore:
     def load(self, job_id: str) -> dict | None:
         path = self.checkpoint_path(job_id)
         try:
-            raw = path.read_text(encoding="utf-8")
+            data = _read_json_file(path, "checkpoint")
         except FileNotFoundError:
             return None
-        except OSError as e:
-            raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
-        try:
-            data = json.loads(raw)
-        except ValueError as e:
-            raise CheckpointError(f"corrupt checkpoint {path}: {e}") from e
         return _validate_checkpoint(data, path, expected_job_id=job_id)
 
     def _quarantine_path(self, path: Path, *, reason: str = "corrupt") -> Path | None:
@@ -403,7 +581,7 @@ class CheckpointStore:
             durable = record.get("status") in TERMINAL_STATUSES
         with self._lock:
             _atomic_write(self.checkpoint_path(str(record["job_id"])),
-                          json.dumps(record, indent=1, sort_keys=True), durable=bool(durable))
+                          _dumps_strict(record, indent=1, sort_keys=True), durable=bool(durable))
         return record
 
     def save_job(self, job_id: str, job: dict, prompt: str | None = None,
@@ -420,7 +598,7 @@ class CheckpointStore:
             "prompt": prompt if prompt is not None else existing.get("prompt"),
         }
         with self._lock:
-            _atomic_write(self.job_path(job_id), json.dumps(payload, indent=1),
+            _atomic_write(self.job_path(job_id), _dumps_strict(payload, indent=1),
                           durable=durable)
         return payload
 
@@ -433,22 +611,22 @@ class CheckpointStore:
         """
         path = self.job_path(job_id)
         try:
-            raw = path.read_text(encoding="utf-8")
+            data = _read_json_file(path, "job spec")
         except FileNotFoundError:
             return None
-        except OSError as e:
-            raise CheckpointError(f"cannot read job spec {path}: {e}") from e
-        try:
-            data = json.loads(raw)
-        except ValueError as e:
-            raise CheckpointError(f"corrupt job spec {path}: {e}") from e
         if not isinstance(data, dict):
             raise CheckpointError(f"corrupt job spec {path}: not an object")
-        spec_job_id = data.get("job_id")
-        if spec_job_id is not None and spec_job_id != job_id:
+        # save_job always writes job_id/job/prompt; a present spec missing
+        # any of them (or naming another job) is corrupt, never a spec for
+        # a different job that recovery would silently re-queue.
+        if data.get("job_id") != job_id:
             raise CheckpointError(
-                f"corrupt job spec {path}: job_id {spec_job_id!r} does not "
-                f"match {job_id!r}")
+                f"corrupt job spec {path}: job_id does not match")
+        if not isinstance(data.get("job"), dict):
+            raise CheckpointError(f"corrupt job spec {path}: job is not an object")
+        prompt = data.get("prompt")
+        if prompt is not None and not isinstance(prompt, str):
+            raise CheckpointError(f"corrupt job spec {path}: prompt is not a string")
         return data
 
     def claim(self, job: dict, owner: dict, *, now: float | None = None,
@@ -493,20 +671,24 @@ class CheckpointStore:
                     cp["status"] = "claimed"
             cp["updated_at"] = now
             _atomic_write(self.checkpoint_path(job_id),
-                          json.dumps(cp, indent=1, sort_keys=True), durable=True)
+                          _dumps_strict(cp, indent=1, sort_keys=True), durable=True)
             return cp
 
     def _job_id_from_spec(self, checkpoint_path: Path) -> str | None:
         spec_path = self.root / (checkpoint_path.stem + ".job.json")
         try:
-            spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            spec = _read_json_file(spec_path, "job spec")
+        except (OSError, CheckpointError):
             return None
         if isinstance(spec, dict):
             job_id = spec.get("job_id")
             if not isinstance(job_id, str) and isinstance(spec.get("job"), dict):
                 job_id = spec["job"].get("id")
-            if isinstance(job_id, str) and job_id:
+            # Only trust a spec that actually belongs to this checkpoint
+            # file; a planted spec naming another job must not make
+            # recovery fail/resume that other job.
+            if isinstance(job_id, str) and job_id \
+                    and checkpoint_key(job_id) == checkpoint_path.stem:
                 return job_id
         return None
 
@@ -523,7 +705,7 @@ class CheckpointStore:
             if path.name.endswith(".job.json"):
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = _read_json_file(path, "checkpoint")
                 _validate_checkpoint(data, path)
                 if checkpoint_key(data["job_id"]) + ".json" != path.name:
                     raise CheckpointError(

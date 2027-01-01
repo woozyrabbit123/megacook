@@ -19,12 +19,12 @@ bash install.sh
    | probe | read from | used for |
    |---|---|---|
    | logical CPUs | CPU affinity (`sched_getaffinity`), so a pinned container reports its own count | cpu cap = `logical // 2` |
-   | RAM | `/proc/meminfo` on Linux (a container's cgroup memory limit wins when smaller); `sysctl hw.memsize` + `vm_stat` + `sysctl vm.swapusage` on macOS | `reserve_mb` = 12.5% of RAM (rounded to 128 MiB, clamped 384–4096); `worker_mb` 512, or 256 under 4 GB; ram cap = `(RAM - reserve) // worker_mb` |
+   | RAM | `/proc/meminfo` (a container's cgroup memory limit wins when smaller) | `reserve_mb` = 12.5% of RAM (rounded to 128 MiB, clamped 384–4096); `worker_mb` 512, or 256 under 4 GB; ram cap = `(RAM - reserve) // worker_mb` |
    | `max_workers` | `max(1, min(cpu cap, ram cap, 32))` | written to `[autoscaler]` together with `min_workers = 1` |
-   | GPU / VRAM | `nvidia-smi`; Apple Silicon GPU with unified memory counted as 65% of RAM | a local-model tier that is printed and saved: ~3B q4 at ≥ 3.5 GB usable VRAM, ~8B at ≥ 7 GB, ~32B at ≥ 20 GB, otherwise none |
+   | GPU / VRAM | `nvidia-smi` | a local-model tier that is printed and saved: ~3B q4 at ≥ 3.5 GB usable VRAM, ~8B at ≥ 7 GB, ~32B at ≥ 20 GB, otherwise none |
    | provider keys | **names only**, from the environment and `~/.config/megacook/env` | shown as ready / waiting; values are never printed, copied or logged |
 
-   The whole result (facts + plan) is saved to `~/.local/state/megacook/resources.json`. Only NVIDIA via `nvidia-smi` and Apple Silicon are probed; AMD/Intel GPUs are reported as none. The local-model tier is a recommendation recorded in the report and printed — megacook does not start a local model server itself and only routes to the providers you configure.
+   The whole result (facts + plan) is saved to `~/.local/state/megacook/resources.json`. Only NVIDIA via `nvidia-smi` is probed; AMD/Intel GPUs are reported as none. The local-model tier is a recommendation recorded in the report and printed — megacook does not start a local model server itself and only routes to the providers you configure.
 2. **Installs the runtime** under `~/.local/share/megacook`: a private venv (`--without-pip`, the package copied into site-packages), or — when `python3 -m venv` is unavailable — a plain site directory plus a `#!/bin/sh` launcher. Links `~/.local/bin/megacook` to the launcher (an existing file there is left alone with a note).
 3. **Writes the config** from the shipped template with the detected `[autoscaler]` numbers. An existing config is kept; `--force-config` rewrites it.
 4. **Wires the service manager it finds** (§4).
@@ -45,7 +45,7 @@ bash install.sh
 chmod u+w ~/.config/megacook       # and chmod u+w the file itself if you edit config.toml
 # ... edit ~/.config/megacook/env or config.toml ...
 chmod u-w ~/.config/megacook
-systemctl --user restart megacook-router megacook-autoscaler     # macOS: launchctl kickstart -k gui/$(id -u)/com.megacook.router
+systemctl --user restart megacook-router megacook-autoscaler
 ```
 
 **System layout (`--system`).** The classic layout: root-owned `/etc/megacook/config.toml`, unmodified units, no drop-ins, no `MEGACOOK_DEV_CONFIG`, kill switch at `/etc/megacook/kill-switch`. The installer runs `sudo install` for the directory and file; edit with `sudoedit /etc/megacook/config.toml`. The router refuses to start if the service user can write the config, its directory or the kill-switch directory — root ownership is what satisfies that check.
@@ -79,7 +79,7 @@ Never commit or upload this file. megacook reads it at startup for values not al
 
 ## 4. Service managers
 
-### systemd — Linux, and WSL2 with systemd
+### systemd
 
 Installs the six unit templates into `~/.config/systemd/user` pointed at this layout's config, then `daemon-reload`, enables and starts `megacook-router.service` and `megacook-autoscaler.service`, starts `megacook-backup.timer`, and asks for `loginctl enable-linger` (if that fails it prints the `sudo loginctl enable-linger $USER` command to run). `megacook-heartbeat.service` is installed but left disabled until you configure it; `megacook-alert@.service` runs on failure.
 
@@ -88,20 +88,9 @@ systemctl --user status megacook-router megacook-autoscaler
 journalctl --user -u megacook-router -u megacook-autoscaler -n 30 --no-pager
 ```
 
-The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured (§7).
+The autoscaler starts in **dry-run** and does nothing to Hermes until its adapter is configured (§6).
 
-### launchd — macOS
-
-Writes `~/Library/LaunchAgents/com.megacook.router.plist` and `com.megacook.autoscaler.plist` (both `RunAtLoad` + `KeepAlive`, logs under `~/.local/state/megacook/logs/`) and bootstraps them into `gui/$(id -u)`. No sudo. The backup timer, heartbeat and alert units are systemd-only, so they are not installed on macOS — run `megacook backup` or `megacook heartbeat` from a cron/launchd job of your own if you want them.
-
-```bash
-launchctl print gui/$(id -u)/com.megacook.router | head -20
-log stream --predicate 'process == "megacook"' --info
-```
-
-macOS has no `/proc`: the autoscaler's memory numbers come from `sysctl hw.memsize`, `sysctl vm.swapusage` and `vm_stat` (free + inactive + speculative + purgeable pages as "available", falling back to total − 2 GB if `vm_stat` fails).
-
-### none — containers, WSL without systemd
+### none — containers without systemd
 
 The installer still installs everything and checks the config, then prints the two commands to start the router and the autoscaler by hand:
 
@@ -112,17 +101,7 @@ MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.t
 
 `/health` is the readiness check: `curl -s http://127.0.0.1:8787/health`.
 
-## 5. WSL notes
-
-- **WSL2 with systemd** (default in recent Ubuntu images, or put `[boot]` / `systemd=true` in `/etc/wsl.conf` and run `wsl --shutdown` from Windows): `bash install.sh` takes the usual systemd path — units enabled and started, `loginctl enable-linger` attempted.
-- **WSL2 without systemd**: installs; prints the two start commands. Enable systemd and re-run `bash install.sh` to get the services instead.
-- **WSL1** has no systemd at all — use the manual commands.
-- Keep the checkout and install in the **Linux filesystem** (`~/...`), not under `/mnt/c`: permissions (the 0444/0555 config layout) and file notifications do not behave on the Windows drive.
-- `127.0.0.1:8787` inside WSL2 is reachable from Windows through WSL's localhost forwarding. The router only accepts `Host: 127.0.0.1:<port>` or `localhost:<port>`, so from Windows use `http://127.0.0.1:8787/v1` (not the WSL VM IP).
-- Keys live in the Linux-side `~/.config/megacook/env` (inside the WSL distro), not in a Windows `%USERPROFILE%` file.
-- If `127.0.0.1:8787` from Windows is refused after a WSL restart, re-run `bash install.sh` (or start the router by hand) — the process inside WSL has to be running.
-
-## 6. Point Hermes at megacook
+## 5. Point Hermes at megacook
 
 Record Hermes' current model endpoint, model and worker cap first so you can restore them.
 In Hermes, choose its custom/OpenAI-compatible provider setting:
@@ -135,7 +114,7 @@ In Hermes, choose its custom/OpenAI-compatible provider setting:
 
 Groq has token-per-minute limits. megacook skips Groq and Cloudflare for requests larger than the configured `max_request_bytes`; Hermes' large contexts may therefore use other providers. Adjust those limits only after checking your free quotas. Don't send private data to free providers whose data terms you don't accept.
 
-## 7. TODO: fill in the Hermes adapter
+## 6. TODO: fill in the Hermes adapter
 
 The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit the config (`chmod u+w ~/.config/megacook` first in the user layout):
 
@@ -159,7 +138,7 @@ Alternatively set `type = "http"` and fill each section's `url`, `method`, optio
 
 For a custom Python adapter, set `type = "plugin"` and `plugin = "module:Class"`. The class receives the autoscaler config dictionary and implements `queue_depth()`, `current_workers()` and `set_workers(n)`.
 
-## 8. Check dry-run, then enable scaling
+## 7. Check dry-run, then enable scaling
 
 ```bash
 MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config ~/.config/megacook/config.toml check-config   # user layout; omit the prefix and --config with --system
@@ -171,7 +150,7 @@ When the logged decisions are correct, set `dry_run = false` under `[autoscaler]
 
 The autoscaler checks every 60 seconds. `max_workers` comes from the detected plan (`[autoscaler] max_workers`, default 8, never above 32); normal range is 1 to that number. It scales up after 2 consecutive cycles and down after 3. RAM or quota pressure reduces workers immediately. If daily quota is exhausted or memory is critically low, it can set **0 workers**; the router still enforces its own request limits.
 
-## 9. Verify
+## 8. Verify
 
 ```bash
 curl -s http://127.0.0.1:8787/health
@@ -193,7 +172,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Reply with OK"}]}'
 ```
 
-## 10. Rollback
+## 9. Rollback
 
 1. Set `dry_run = true` and stop scaling:
    `systemctl --user stop megacook-autoscaler`

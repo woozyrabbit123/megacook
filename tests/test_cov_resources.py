@@ -58,7 +58,7 @@ def facts_for(total_mb=16384, logical=8, gpu=None, cgroup=None):
     eff = min(total_mb, cgroup) if cgroup else total_mb
     return {
         "platform": "Linux", "arch": "x86_64", "flavor": "linux", "init": "systemd",
-        "container": bool(cgroup), "wsl": False,
+        "container": bool(cgroup),
         "cpu": {"logical": logical, "physical": None, "model": None},
         "memory": {"total_mb": total_mb, "available_mb": total_mb // 2,
                    "swap_total_mb": 0, "cgroup_limit_mb": cgroup,
@@ -125,16 +125,6 @@ def test_probe_nvidia_handles_timeout():
         raise subprocess.TimeoutExpired(cmd="nvidia-smi", timeout=10)
 
     assert resources.probe_nvidia(which=lambda name: "/usr/bin/nvidia-smi", run=timeout) == []
-
-
-def test_probe_apple_handles_subprocess_error_and_nonzero_exit():
-    def boom(*args, **kwargs):
-        raise OSError("sysctl failed")
-
-    assert resources.probe_apple("arm64", run=boom) == []
-
-    failed = fake_run({"sysctl -n machdep.cpu.brand_string": (1, "Apple M2\n")})
-    assert resources.probe_apple("arm64", run=failed) == []
 
 
 def test_probe_gpu_uses_known_vram_from_another_device():
@@ -205,19 +195,6 @@ def test_detect_logical_cpu_falls_back_when_affinity_unavailable(monkeypatch):
     assert facts["cpu"]["logical"] == 1
 
 
-def test_detect_darwin_reads_memory_when_not_injected():
-    run = fake_run({
-        "sysctl -n hw.memsize": "17179869184\n",
-        "sysctl -n vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)\n",
-        "vm_stat": VM_STAT,
-        "sysctl -n machdep.cpu.brand_string": "Apple M2\n",
-    })
-    facts = resources.detect(env={}, system="Darwin", machine="arm64", logical=8,
-                             which=lambda name: None, run=run, read=fake_read({}),
-                             exists=lambda p: False, env_file="/nonexistent/megacook-env",
-                             darwin_memory=None)
-    assert facts["memory"]["total_mb"] == 16384
-    assert facts["gpu"]["vendor"] == "apple" and facts["gpu"]["vram_source"] == "unified"
 
 
 # -- config editing and reporting -------------------------------------------

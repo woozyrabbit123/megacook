@@ -187,6 +187,12 @@ def check_free(provider: str, model: dict, extra=()) -> None:
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
+    if "paid" in model and model["paid"] is not False:
+        # A paid declaration contradicts free = true, in any form: the
+        # send-path exclusions test ``paid is True``, so a typo such as
+        # paid = "true" or paid = 1 would otherwise be treated as
+        # not-paid and routed. Only paid = false (or absent) is free.
+        raise ConfigError(f"{provider}/{mid}: model declares paid; refused under the £0 wall")
     if provider == "openrouter":
         # OpenRouter's own auto free router ("Free Models Router", 0/0 pricing,
         # 200k context) has no ":free" suffix. Exact match only - every other

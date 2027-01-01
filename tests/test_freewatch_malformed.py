@@ -288,7 +288,7 @@ class SizedResponse:
 def test_fetch_body_is_bounded_and_oversized_refused(monkeypatch):
     monkeypatch.setattr(freewatch, "MAX_CATALOGUE_BYTES", 16)
     resp = SizedResponse(b'{"data": []}' + b" " * 100)
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen",
+    monkeypatch.setattr(freewatch, "_open_catalogue",
                         lambda req, timeout=None: resp)
     with pytest.raises(freewatch.WatchError, match="exceeds"):
         freewatch.fetch_source("openrouter", env={})
@@ -300,7 +300,7 @@ def test_fetch_body_at_exactly_the_cap_is_accepted(monkeypatch):
     monkeypatch.setattr(freewatch, "MAX_CATALOGUE_BYTES", 16)
     body = b'{"data": []}' + b" " * 4
     assert len(body) == 16
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen",
+    monkeypatch.setattr(freewatch, "_open_catalogue",
                         lambda req, timeout=None: SizedResponse(body))
     assert freewatch.fetch_source("openrouter", env={}) == {"data": []}
 
@@ -316,7 +316,7 @@ def test_fetch_still_accepts_response_with_no_arg_read(monkeypatch):
         def read(self):
             return b'{"data": []}'
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen",
+    monkeypatch.setattr(freewatch, "_open_catalogue",
                         lambda req, timeout=None: LegacyResponse())
     assert freewatch.fetch_source("openrouter", env={}) == {"data": []}
 
@@ -337,7 +337,7 @@ def test_fetch_source_refuses_invalid_timeout_before_network(
     def fail_if_called(*args, **kwargs):
         raise AssertionError("network must not be called")
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen", fail_if_called)
+    monkeypatch.setattr(freewatch, "_open_catalogue", fail_if_called)
     with pytest.raises(freewatch.WatchError, match="timeout"):
         freewatch.fetch_source("openrouter", env={}, timeout=timeout)
 

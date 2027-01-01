@@ -36,9 +36,11 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -52,6 +54,15 @@ from .plan import check_run_dir
 
 STATE_NAME = "build-state.json"
 REPORT_NAME = "build-report.json"
+# Pool bounds: generous ceilings over the defaults (4 parallel, 1 retry,
+# 900s test timeout) so a malformed value can never unbound the worker
+# pool, the retry loop, or a test run.
+MAX_PARALLEL = 64
+MAX_RETRIES = 10
+MAX_TEST_TIMEOUT = 604800.0  # 7 days, matching the CLI duration cap
+MAX_STATE_BYTES = 8 * 1024 * 1024
+_ROW_STATUSES = ("pending", "running", "completed", "failed", "blocked")
+_STATE_STATUSES = ("running", "passed", "failed")
 JUNK_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache")
 _GIT_IDENTITY = ("-c", "user.name=megacook-vibe", "-c", "user.email=vibe@localhost",
                  "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
@@ -86,6 +97,8 @@ def _write_private(path: Path, payload: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
@@ -94,6 +107,161 @@ def _write_private(path: Path, payload: dict) -> None:
         except OSError:
             pass
         raise
+    # Best-effort directory fsync so the rename itself survives a crash;
+    # the state file is already durable and in place if this is refused.
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _short(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _validate_pool_bounds(max_parallel, retries, test_timeout):
+    """Normalise pool bounds or raise ``VibeBuildError`` before anything runs."""
+    if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) \
+            or not 1 <= max_parallel <= MAX_PARALLEL:
+        raise VibeBuildError(
+            f"max_parallel must be an integer between 1 and {MAX_PARALLEL}, "
+            f"got {_short(max_parallel)})")
+    if isinstance(retries, bool) or not isinstance(retries, int) \
+            or not 0 <= retries <= MAX_RETRIES:
+        raise VibeBuildError(
+            f"retries must be an integer between 0 and {MAX_RETRIES}, "
+            f"got {_short(retries)})")
+    if isinstance(test_timeout, bool) \
+            or not isinstance(test_timeout, (int, float)):
+        raise VibeBuildError(
+            f"test_timeout must be a finite number of seconds, "
+            f"got {_short(test_timeout)})")
+    try:
+        timeout = float(test_timeout)
+    except OverflowError:
+        raise VibeBuildError(
+            f"test_timeout must be at most {MAX_TEST_TIMEOUT:g} seconds, "
+            f"got {_short(test_timeout)})") from None
+    if not math.isfinite(timeout) or not 0 < timeout <= MAX_TEST_TIMEOUT:
+        raise VibeBuildError(
+            f"test_timeout must be finite, > 0 and at most "
+            f"{MAX_TEST_TIMEOUT:g} seconds, got {_short(test_timeout)})")
+    return max_parallel, retries, timeout
+
+
+def _strict_json(raw: bytes):
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def finite_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {text!r}")
+        return value
+
+    def no_constant(text):
+        raise ValueError(f"non-finite constant {text!r}")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates,
+                      parse_float=finite_float, parse_constant=no_constant)
+
+
+def _validate_state(state, name: str) -> dict:
+    """Shape-check resume state; anything untrustworthy is unreadable.
+
+    Unknown extra fields are allowed (forward compatibility), but every
+    field the build relies on must have the type it assumes, so poisoned
+    state fails closed here instead of crashing or being trusted later.
+    """
+    def bad(detail):
+        raise VibeBuildError(f"{name} is unreadable: {detail}")
+
+    if not isinstance(state, dict):
+        bad("top level is not an object")
+    if "status" in state and state["status"] not in _STATE_STATUSES:
+        bad(f"unknown status {_short(state['status'])}")
+    for field in ("plan_dir", "repo", "branch", "base_commit",
+                  "started_at", "updated_at"):
+        if state.get(field) is not None and not isinstance(state[field], str):
+            bad(f"{field} is not a string")
+    recovered = state.get("recovered_interrupted")
+    if recovered is not None and (not isinstance(recovered, list)
+                                  or not all(isinstance(x, str) for x in recovered)):
+        bad("recovered_interrupted is not a list of strings")
+    rows = state.setdefault("tasks", {})
+    if not isinstance(rows, dict):
+        bad("tasks is not an object")
+    for tid, row in rows.items():
+        if not isinstance(row, dict):
+            bad(f"task {tid!r} row is not an object")
+        if "status" in row and row["status"] not in _ROW_STATUSES:
+            bad(f"task {tid!r} has unknown status {_short(row['status'])}")
+        attempts = row.get("attempts", 0)
+        if isinstance(attempts, bool) or not isinstance(attempts, int) \
+                or not 0 <= attempts <= 1_000_000:
+            bad(f"task {tid!r} attempts is not a bounded count")
+        for field in ("error", "model", "commit", "integrated_commit"):
+            if row.get(field) is not None and not isinstance(row[field], str):
+                bad(f"task {tid!r} {field} is not a string")
+        changed = row.get("changed")
+        if changed is not None and (not isinstance(changed, list)
+                                    or not all(isinstance(x, str) for x in changed)):
+            bad(f"task {tid!r} changed is not a list of strings")
+        row.setdefault("status", "pending")
+        row.setdefault("attempts", 0)
+    return state
+
+
+def _read_state(path: Path) -> dict | None:
+    """Read resume state bounded and no-follow; ``None`` when absent.
+
+    A planted symlink/FIFO/device/hardlink, an oversized file, strict-JSON
+    violations, or a malformed shape all raise ``VibeBuildError`` -- the
+    same fail-closed refusal corrupt JSON already produced.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise VibeBuildError(f"{path.name} is unreadable: {e}") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise VibeBuildError(
+                f"{path.name} is unreadable: not a plain private file")
+        chunks, remaining = [], MAX_STATE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except VibeBuildError:
+        raise
+    except OSError as e:
+        raise VibeBuildError(f"{path.name} is unreadable: {e}") from e
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STATE_BYTES:
+        raise VibeBuildError(
+            f"{path.name} is unreadable: exceeds the {MAX_STATE_BYTES}-byte cap")
+    try:
+        state = _strict_json(raw)
+    except (ValueError, RecursionError) as e:
+        raise VibeBuildError(f"{path.name} is unreadable: {e}") from e
+    return _validate_state(state, path.name)
 
 
 def load_plan(plan_dir) -> tuple[dict, list[dict], list[list[str]]]:
@@ -127,6 +295,19 @@ def _default_test_runner(worktree, test_id, *, timeout=900.0) -> dict:
     cfg = BuildConfig(repo=Path(worktree), test_cmd=f"python3 -m pytest -q {test_id}",
                       test_timeout=timeout)
     return run_tests(Path(worktree), cfg)
+
+
+def _test_result(result) -> dict:
+    """Normalise a test-runner result; malformed shapes fail the test."""
+    if not isinstance(result, dict):
+        return {"ok": False, "rc": None,
+                "output_tail": f"test runner returned {type(result).__name__}, "
+                               "not a result dict"}
+    output = result.get("output_tail") or result.get("output") or ""
+    rc = result.get("rc")
+    return {"ok": bool(result.get("ok")),
+            "rc": rc if isinstance(rc, int) and not isinstance(rc, bool) else None,
+            "output_tail": output if isinstance(output, str) else ""}
 
 
 # ---------------------------------------------------------------------------
@@ -323,13 +504,7 @@ def build_status(plan_dir) -> dict:
     """Current build state for a plan (pending tasks when never built)."""
     plan = Path(plan_dir).expanduser()
     spec, tasks, waves = load_plan(plan)
-    state_path = plan / STATE_NAME
-    state = None
-    if state_path.is_file():
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except ValueError as e:
-            raise VibeBuildError(f"{STATE_NAME} is unreadable: {e}") from e
+    state = _read_state(plan / STATE_NAME)
     rows = {}
     for task in tasks:
         row = dict((state or {}).get("tasks", {}).get(task["id"]) or {})
@@ -394,6 +569,8 @@ def build_plan(plan_dir, repo, worker, **kw) -> dict:
     completed and every acceptance check's tests pass.  One build per plan
     directory at a time: a second concurrent run is refused, not merged.
     """
+    _validate_pool_bounds(kw.get("max_parallel", 4), kw.get("retries", 1),
+                          kw.get("test_timeout", 900.0))
     plan = Path(plan_dir).expanduser().resolve()
     if not plan.is_dir():
         raise VibeBuildError(f"invalid vibe plan: {plan}: missing spec.md")
@@ -414,12 +591,10 @@ def _build_plan_locked(plan_dir, repo, worker, *, branch=None, max_parallel=4, r
                        work_root=None, test_runner=None, test_timeout=900.0,
                        sandbox_check=None, kill_switch_check=None,
                        kill_switch_path=None) -> dict:
+    max_parallel, retries, test_timeout = _validate_pool_bounds(
+        max_parallel, retries, test_timeout)
     plan = Path(plan_dir).expanduser().resolve()
     repo_path = Path(repo).expanduser().resolve()
-    if max_parallel < 1:
-        raise VibeBuildError("--max-parallel must be at least 1")
-    if retries < 0:
-        raise VibeBuildError("--retries must be at least 0")
     spec, tasks, waves = load_plan(plan)
     by_id = {t["id"]: t for t in tasks}
 
@@ -460,12 +635,8 @@ def _build_plan_locked(plan_dir, repo, worker, *, branch=None, max_parallel=4, r
 
     # --- state / resume ------------------------------------------------------
     state_path = plan / STATE_NAME
-    state = None
-    if state_path.is_file():
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except ValueError as e:
-            raise VibeBuildError(f"{STATE_NAME} is unreadable: {e}") from e
+    state = _read_state(state_path)
+    if state is not None:
         if state.get("repo") not in (None, str(repo_path)):
             raise VibeBuildError(f"build state is for repository {state.get('repo')}, "
                                  f"not {repo_path}; refusing to mix runs")
@@ -559,9 +730,9 @@ def _build_plan_locked(plan_dir, repo, worker, *, branch=None, max_parallel=4, r
         if not changed:
             return {"ok": False, "worktree": str(wt),
                     "error": "worker changed no files"}
-        test = run_test(wt, task["test"])
-        if not test.get("ok"):
-            tail = (test.get("output_tail") or test.get("output") or "")[-1500:]
+        test = _test_result(run_test(wt, task["test"]))
+        if not test["ok"]:
+            tail = test["output_tail"][-1500:]
             return {"ok": False, "worktree": str(wt),
                     "error": f"declared test {task['test']} failed "
                              f"(rc={test.get('rc')}): {tail}"[:2000]}
@@ -577,8 +748,10 @@ def _build_plan_locked(plan_dir, repo, worker, *, branch=None, max_parallel=4, r
         _git(wt, "commit", "--no-verify", "-m",
              f"vibe-build {task['id']}: {task['title']}")
         commit = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        model = getattr(res, "model", None)
         return {"ok": True, "worktree": str(wt), "commit": commit,
-                "changed": changed, "model": getattr(res, "model", None)}
+                "changed": changed,
+                "model": model if isinstance(model, str) else None}
 
     def run_task(task: dict, base_ref: str) -> dict:
         """Bounded retries for worker/scope/test failures, in parallel waves."""
@@ -669,13 +842,12 @@ def _build_plan_locked(plan_dir, repo, worker, *, branch=None, max_parallel=4, r
         test_rows = {}
         for test_id in ac.get("tests") or []:
             try:
-                result = run_test(integration, test_id)
+                result = _test_result(run_test(integration, test_id))
             except Exception as e:
                 result = {"ok": False, "rc": None, "output_tail": f"test error: {e}"}
-            test_rows[test_id] = {"ok": bool(result.get("ok")), "rc": result.get("rc"),
-                                  "output_tail": (result.get("output_tail")
-                                                  or result.get("output") or "")[-1000:]}
-            all_checks_pass = all_checks_pass and bool(result.get("ok"))
+            test_rows[test_id] = {"ok": result["ok"], "rc": result["rc"],
+                                  "output_tail": result["output_tail"][-1000:]}
+            all_checks_pass = all_checks_pass and result["ok"]
         acceptance[ac["id"]] = {"statement": ac.get("statement"),
                                 "ok": all(r["ok"] for r in test_rows.values()),
                                 "tests": test_rows}

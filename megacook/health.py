@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .store import MARKER, QuotaStateError, Store
+from .store import MARKER, Store
 
 # The healthy payload is a tiny {"status": "ok", "free_only": true} object.
 # Anything larger is a buggy or squatting process on the router port, not a
@@ -18,6 +18,14 @@ MAX_HEALTH_BYTES = 64 * 1024
 # only requires a positive number, so re-check here for direct callers too
 # (same reasoning as check_autoscaler's timestamp re-validation).
 MAX_ROUTER_TIMEOUT_SECONDS = 60.0
+# The autoscaler state is a tiny {"timestamp": ...} object written every
+# poll cycle; anything larger is corrupt/planted state, not a heartbeat,
+# so it is never parsed in full on every watchdog poll.
+MAX_AUTOSCALER_STATE_BYTES = 64 * 1024
+# A staleness threshold beyond this can only pin a hung autoscaler
+# "healthy" for practical purposes (shipped default is 180s); config
+# validation sets no upper bound, so re-check here like the router timeout.
+MAX_AUTOSCALER_STALE_SECONDS = 7 * 24 * 3600.0
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -36,6 +44,36 @@ def _down(error):
     return {"ok": False, "status": "down", "error": error}
 
 
+def _strict_loads(raw):
+    """json.loads that fails closed: duplicate keys and the non-standard
+    NaN/Infinity constants are rejected instead of last-wins/round-tripped,
+    so a planted payload cannot smuggle a second, healthier value past
+    the first.  Raises ValueError/RecursionError/TypeError on bad input;
+    callers turn those into a not-ok verdict."""
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key: {key!r}")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise ValueError(f"non-standard JSON constant: {name}")
+
+    return json.loads(raw, object_pairs_hook=no_duplicates,
+                      parse_constant=no_constants)
+
+
+def _is_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # int too large to convert to float
+        return False
+
+
 def check_router(cfg, timeout=None):
     """Probe the router's /health on loopback; report down, never raise.
 
@@ -51,9 +89,8 @@ def check_router(cfg, timeout=None):
         return _down("invalid config")
     if timeout is None:
         timeout = health.get("router_timeout_seconds", 2)
-    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout) or timeout <= 0
-            or timeout > MAX_ROUTER_TIMEOUT_SECONDS):
+    if not _is_number(timeout) or timeout <= 0 \
+            or timeout > MAX_ROUTER_TIMEOUT_SECONDS:
         return _down("invalid timeout")
     server = cfg.get("server")
     port = server.get("port") if isinstance(server, dict) else None
@@ -71,49 +108,87 @@ def check_router(cfg, timeout=None):
             if status is not None and status != 200:
                 return _down("unexpected health payload")
             body = resp.read(MAX_HEALTH_BYTES + 1)
+        if not isinstance(body, (bytes, str)):
+            return _down("unexpected health payload")
         if len(body) > MAX_HEALTH_BYTES:
             return _down("health payload too large")
-        data = json.loads(body)
+        data = _strict_loads(body)
         if isinstance(data, dict) and data.get("status") == "ok" and data.get("free_only") is True:
             return {"ok": True, "status": "ok"}
         return _down("unexpected health payload")
-    except (OSError, ValueError, OverflowError, urllib.error.URLError,
-            http.client.HTTPException) as e:
+    except (OSError, ValueError, OverflowError, RecursionError,
+            urllib.error.URLError, http.client.HTTPException) as e:
         return _down(type(e).__name__)
 
 
 def check_autoscaler(cfg, store, now=None):
-    now = time.time() if now is None else now
-    stale = cfg.get("health", {}).get("autoscaler_stale_seconds", 180)
-    raw = store.get_state("autoscaler")
+    """Autoscaler heartbeat verdict; report invalid/missing, never raise.
+
+    This runs inside the watchdog health callable: any exception here
+    kills the ping loop instead of withholding the ping, so malformed
+    config, a raising/corrupt store, and deep, duplicate-key or
+    oversized state all fail closed as not-ok.
+    """
+    def invalid():
+        return {"ok": False, "status": "invalid"}
+    if not isinstance(cfg, dict):
+        return invalid()
+    health = cfg.get("health", {})
+    if not isinstance(health, dict):
+        return invalid()
+    stale = health.get("autoscaler_stale_seconds", 180)
+    if now is None:
+        now = time.time()
+    if not _is_number(now) or not _is_number(stale) \
+            or not 0 <= stale <= MAX_AUTOSCALER_STALE_SECONDS:
+        return invalid()
+    try:
+        raw = store.get_state("autoscaler")
+    except Exception:
+        return invalid()
+    if raw is None:
+        return {"ok": False, "status": "missing"}
+    if not isinstance(raw, (str, bytes)) \
+            or len(raw) > MAX_AUTOSCALER_STATE_BYTES:
+        return invalid()
     if not raw:
         return {"ok": False, "status": "missing"}
     try:
-        data = json.loads(raw)
+        data = _strict_loads(raw)
+        if not isinstance(data, dict):
+            return invalid()
         stamp = data["timestamp"]
-        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-            raise ValueError("timestamp is not a number")
+        if not _is_number(stamp):
+            return invalid()
         ts = float(stamp)
-        now = float(now)
-        stale = float(stale)
-    except (TypeError, ValueError, KeyError, OverflowError):
-        return {"ok": False, "status": "invalid"}
-    # Fail closed on an untrustworthy clock reading: a NaN/Infinity or
-    # future timestamp (corrupt state, clock stepped backwards) would make
-    # the staleness comparison False forever, so the watchdog would keep
-    # pinging for a hung autoscaler.  Config validation already requires a
-    # finite stale threshold; re-checking keeps direct callers honest too.
-    if not (math.isfinite(ts) and math.isfinite(now)
-            and math.isfinite(stale) and stale >= 0 and ts <= now):
-        return {"ok": False, "status": "invalid"}
+    except (TypeError, ValueError, KeyError, OverflowError,
+            RecursionError):
+        return invalid()
+    # Fail closed on an untrustworthy clock reading: a future timestamp
+    # (corrupt state, clock stepped backwards) would make the staleness
+    # comparison False forever, so the watchdog would keep pinging for a
+    # hung autoscaler.  (Non-finite values are rejected above.)
+    now = float(now)
+    stale = float(stale)
+    if ts > now:
+        return invalid()
     if now - ts > stale:
         return {"ok": False, "status": "stale", "age_seconds": now - ts}
     return {"ok": True, "status": "ok", "age_seconds": now - ts}
 
 
 def check_quota(cfg, store=None):
+    """Quota store verdict; report not-ok, never raise.
+
+    Store construction validates the config and raises ConfigError (a
+    ValueError) on malformed shapes, and a corrupt store can surface
+    errors beyond OSError; all of them mean the quota
+    state is unverifiable, which must read as not-ok, not crash the
+    combined health report.
+    """
     try:
-        store = store or Store(cfg)
+        if store is None:
+            store = Store(cfg)
         if not store.path.exists() or store.path.stat().st_size <= 0:
             return {"ok": False, "status": "missing"}
         marker = store.path.parent / MARKER
@@ -121,7 +196,7 @@ def check_quota(cfg, store=None):
             return {"ok": False, "status": "unmarked"}
         store.get_state("autoscaler")
         return {"ok": True, "status": "ok"}
-    except (OSError, QuotaStateError) as e:
+    except Exception as e:
         return {"ok": False, "status": "error", "error": type(e).__name__}
 
 

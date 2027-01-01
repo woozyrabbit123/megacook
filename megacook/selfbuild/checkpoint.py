@@ -26,7 +26,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +43,25 @@ STAGES = ("queued", "prepared", "built", "gated", "committed", "pushed", "done")
 TERMINAL_STATUSES = ("done", "parked", "failed", "dry-run")
 
 MAX_EVENTS = 400
+
+# A checkpoint is a small JSON record (400 events at most, no diff -- that
+# lives in a sibling file).  Anything larger is not something this store
+# wrote, so reads and writes are capped instead of loading unbounded input
+# into memory or persisting a file the next load would refuse.
+MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
+
+STATUSES = ("active",) + TERMINAL_STATUSES
+
+# Real ids are "sb-" + 10 hex chars (job_id_for).  The shape accepted here
+# is a little wider so legacy/hand-written sb-* checkpoints keep loading,
+# but it is always one safe path component: no separators, dots, NUL or
+# leading punctuation can escape jobs/.
+_JOB_ID_RE = re.compile(r"sb-[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+# Bounds for the JSON walk on both load and save, so deeply nested or
+# node-flooded values fail closed instead of exhausting the stack/memory.
+_MAX_JSON_DEPTH = 100
+_MAX_JSON_NODES = 200_000
 
 
 class CheckpointError(RuntimeError):
@@ -71,9 +93,111 @@ def job_title(request: str, limit: int = 68) -> str:
     return first or "self-build change"
 
 
+def _validate_job_id(job_id) -> str:
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+        raise CheckpointError(f"invalid job id {job_id!r}")
+    return job_id
+
+
+def _validate_json_value(root) -> None:
+    """Refuse anything that would not round-trip through strict JSON.
+
+    Iterative (no recursion limit to blow), cycle-aware, and bounded in
+    depth and node count.  Non-string dict keys, tuples, sets, bytes,
+    non-finite floats and arbitrary objects are all refused rather than
+    silently coerced by json.dumps into a different checkpoint.
+    """
+    stack = [(root, 0, False)]
+    on_path = set()
+    nodes = 0
+    while stack:
+        value, depth, exiting = stack.pop()
+        if exiting:
+            on_path.discard(id(value))
+            continue
+        nodes += 1
+        if nodes > _MAX_JSON_NODES:
+            raise CheckpointError("checkpoint has too many JSON values")
+        if depth > _MAX_JSON_DEPTH:
+            raise CheckpointError("checkpoint JSON is nested too deeply")
+        if value is None or isinstance(value, (str, bool, int)):
+            continue
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise CheckpointError("checkpoint contains a non-finite number")
+            continue
+        if isinstance(value, dict):
+            if id(value) in on_path:
+                raise CheckpointError("checkpoint contains a circular reference")
+            for key in value:
+                if not isinstance(key, str):
+                    raise CheckpointError("checkpoint contains a non-string key")
+            on_path.add(id(value))
+            stack.append((value, depth, True))
+            stack.extend((v, depth + 1, False) for v in value.values())
+            continue
+        if isinstance(value, list):
+            if id(value) in on_path:
+                raise CheckpointError("checkpoint contains a circular reference")
+            on_path.add(id(value))
+            stack.append((value, depth, True))
+            stack.extend((v, depth + 1, False) for v in value)
+            continue
+        raise CheckpointError(
+            f"checkpoint value of type {type(value).__name__} is not JSON")
+
+
+def _validate_job_shape(job) -> str:
+    """The shape load() requires, checked before save() persists anything."""
+    if not isinstance(job, dict):
+        raise CheckpointError("checkpoint job is not an object")
+    job_id = _validate_job_id(job.get("id"))
+    if job.get("stage") not in STAGES:
+        raise CheckpointError(f"checkpoint has unknown stage {job.get('stage')!r}")
+    if "status" in job and job["status"] not in STATUSES:
+        raise CheckpointError(f"checkpoint has unknown status {job['status']!r}")
+    if "events" in job:
+        events = job["events"]
+        if not isinstance(events, list) or not all(
+                isinstance(row, dict) for row in events):
+            raise CheckpointError("checkpoint events is not a list of objects")
+    return job_id
+
+
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r} in checkpoint")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite JSON constant {name} in checkpoint")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text} in checkpoint")
+    return value
+
+
 def _atomic_write(path: Path, data: dict) -> None:
-    """Write JSON so a crash leaves either the old file or the new one."""
-    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+    """Write JSON so a crash leaves either the old file or the new one.
+
+    Serialisation is strict and size-capped before anything touches disk,
+    so a refused save leaves the previous checkpoint byte-identical.
+    """
+    try:
+        text = json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    except (TypeError, ValueError, RecursionError) as e:
+        raise CheckpointError(f"checkpoint is not serialisable JSON: {e}") from e
+    if len(text.encode("utf-8")) > MAX_CHECKPOINT_BYTES:
+        raise CheckpointError(
+            f"checkpoint exceeds the {MAX_CHECKPOINT_BYTES}-byte cap")
+    atomic_write_text(path, text)
 
 
 def new_job(request: str, *, repo=None, base=None, base_branch=None, branch=None,
@@ -119,29 +243,118 @@ class JobStore:
     def __init__(self, root):
         self.root = Path(root).expanduser()
         self.jobs_dir = self.root / "jobs"
-        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_jobs_dir()
+
+    def _ensure_jobs_dir(self) -> None:
+        """Create jobs/ if needed; refuse a planted link or non-directory.
+
+        mkdir(exist_ok=True) alone would happily follow a symlink planted
+        at jobs/ and read/write checkpoints through its target.
+        """
+        try:
+            info = os.lstat(self.jobs_dir)
+        except FileNotFoundError:
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            info = os.lstat(self.jobs_dir)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise CheckpointError(f"{self.jobs_dir} is not a real directory")
+
+    def _check_jobs_dir(self) -> None:
+        try:
+            info = os.lstat(self.jobs_dir)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise CheckpointError(f"{self.jobs_dir} is not a real directory")
 
     # -- paths -----------------------------------------------------------
     def path(self, job_id: str) -> Path:
-        return self.jobs_dir / f"{job_id}.json"
+        return self.jobs_dir / f"{_validate_job_id(job_id)}.json"
 
     def work_root(self) -> Path:
         return self.root / "worktrees"
 
     # -- read ------------------------------------------------------------
-    def load(self, job_id: str) -> dict | None:
-        path = self.path(job_id)
-        if not path.exists():
-            return None
+    def _read_checkpoint(self, path: Path):
+        """Parse one checkpoint file without trusting what is planted there.
+
+        O_NOFOLLOW refuses symlinks, O_NONBLOCK keeps a planted FIFO from
+        blocking the service, fstat requires a private regular file within
+        the size cap, the read itself is bounded, and the JSON is strict:
+        duplicate keys, NaN/Infinity (including overflow like 1e999) and
+        pathologically nested values are refused, not coerced or crashed on.
+        """
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            raise
+        except OSError as e:
             raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise CheckpointError(
+                    f"cannot read checkpoint {path}: not a private regular file")
+            if info.st_size > MAX_CHECKPOINT_BYTES:
+                raise CheckpointError(
+                    f"cannot read checkpoint {path}: exceeds the "
+                    f"{MAX_CHECKPOINT_BYTES}-byte cap")
+            chunks, total = [], 0
+            while total <= MAX_CHECKPOINT_BYTES:
+                chunk = os.read(fd, min(65536, MAX_CHECKPOINT_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_CHECKPOINT_BYTES:
+                raise CheckpointError(
+                    f"cannot read checkpoint {path}: exceeds the "
+                    f"{MAX_CHECKPOINT_BYTES}-byte cap")
+            raw = b"".join(chunks)
+        except CheckpointError:
+            raise
+        except OSError as e:
+            raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
+        finally:
+            os.close(fd)
+        try:
+            data = json.loads(raw.decode("utf-8"),
+                              object_pairs_hook=_strict_object,
+                              parse_constant=_reject_constant,
+                              parse_float=_finite_float)
+            _validate_json_value(data)
+        except CheckpointError as e:
+            raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
+            raise CheckpointError(f"cannot read checkpoint {path}: {e}") from e
+        return data
+
+    def _validated(self, data, job_id: str, path: Path) -> dict:
         if not isinstance(data, dict) or data.get("id") != job_id:
             raise CheckpointError(f"checkpoint {path} is not a job for {job_id}")
         if data.get("stage") not in STAGES:
-            raise CheckpointError(f"checkpoint {path} has unknown stage {data.get('stage')!r}")
+            raise CheckpointError(
+                f"checkpoint {path} has unknown stage {data.get('stage')!r}")
+        if "status" in data and data["status"] not in STATUSES:
+            raise CheckpointError(
+                f"checkpoint {path} has unknown status {data['status']!r}")
+        if "events" in data:
+            events = data["events"]
+            if not isinstance(events, list) or not all(
+                    isinstance(row, dict) for row in events):
+                raise CheckpointError(
+                    f"checkpoint {path} events is not a list of objects")
         return data
+
+    def load(self, job_id: str) -> dict | None:
+        path = self.path(job_id)
+        self._check_jobs_dir()
+        try:
+            data = self._read_checkpoint(path)
+        except FileNotFoundError:
+            return None
+        return self._validated(data, job_id, path)
 
     def require(self, job_id: str) -> dict:
         job = self.load(job_id)
@@ -150,22 +363,22 @@ class JobStore:
         return job
 
     def all(self) -> list[dict]:
-        """Every readable job, oldest first; skips corrupt JSON and non-job files.
+        """Every readable job, oldest first; skips anything untrustworthy.
 
-        A job is a dict whose string ``id`` matches its filename and whose
-        ``stage`` is in ``STAGES`` (the same shape ``load`` requires), so stray
-        lists/scalars or partial dicts in ``jobs/`` cannot crash the sort or
-        leak into listings.
+        Planted links/FIFOs, oversized or strict-JSON-violating files, and
+        dicts whose id/stage/status/events shape load() would reject are
+        skipped rather than crashing or hanging the listing.
         """
+        self._check_jobs_dir()
         jobs = []
         for path in sorted(self.jobs_dir.glob("*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            if not _JOB_ID_RE.fullmatch(path.stem):
                 continue
-            if (isinstance(data, dict) and isinstance(data.get("id"), str)
-                    and data["id"] == path.stem and data.get("stage") in STAGES):
-                jobs.append(data)
+            try:
+                data = self._read_checkpoint(path)
+                jobs.append(self._validated(data, path.stem, path))
+            except (CheckpointError, FileNotFoundError):
+                continue
         jobs.sort(key=lambda j: (str(j.get("created_at") or ""), j.get("id") or ""))
         return jobs
 
@@ -174,11 +387,26 @@ class JobStore:
 
     # -- write -----------------------------------------------------------
     def save(self, job: dict, *, now=None) -> dict:
-        job["updated_at"] = now or utc_now()
-        events = job.get("events")
+        """Persist a job, refusing anything load() would reject.
+
+        Validation and serialisation happen before the atomic replace, so
+        a refused save leaves both the previous file and the in-memory job
+        unchanged instead of persisting an unloadable checkpoint.
+        """
+        job_id = _validate_job_shape(job)
+        if now is not None and not isinstance(now, str):
+            raise CheckpointError("checkpoint updated_at is not a string")
+        payload = dict(job)
+        payload["updated_at"] = now or utc_now()
+        events = payload.get("events")
         if isinstance(events, list) and len(events) > MAX_EVENTS:
-            job["events"] = events[-MAX_EVENTS:]
-        _atomic_write(self.path(job["id"]), job)
+            payload["events"] = events[-MAX_EVENTS:]
+        _validate_json_value(payload)
+        self._ensure_jobs_dir()
+        _atomic_write(self.path(job_id), payload)
+        job["updated_at"] = payload["updated_at"]
+        if "events" in payload:
+            job["events"] = payload["events"]
         return job
 
     def create(self, request: str, *, repo=None, base=None, base_branch=None,
@@ -193,15 +421,30 @@ class JobStore:
         return self.save(job, now=now)
 
     def update(self, job: dict, **fields) -> dict:
-        job.update(fields)
-        return self.save(job)
+        if not isinstance(job, dict):
+            raise CheckpointError("checkpoint job is not an object")
+        candidate = dict(job)
+        candidate.update(fields)
+        self.save(candidate)
+        job.clear()
+        job.update(candidate)
+        return job
 
     def event(self, job: dict, kind: str, **data) -> dict:
         """Append an event to the checkpoint and persist immediately."""
+        if not isinstance(job, dict):
+            raise CheckpointError("checkpoint job is not an object")
+        if not isinstance(kind, str) or not kind:
+            raise CheckpointError("checkpoint event kind is not a string")
         row = {"ts": utc_now(), "kind": kind}
         row.update(data)
-        job.setdefault("events", []).append(row)
-        return self.save(job)
+        candidate = dict(job)
+        events = job.get("events", [])
+        candidate["events"] = list(events) + [row] if isinstance(events, list) else events
+        self.save(candidate)
+        job.clear()
+        job.update(candidate)
+        return job
 
     def active(self) -> list[dict]:
         return [j for j in self.all() if j.get("status") == "active"]

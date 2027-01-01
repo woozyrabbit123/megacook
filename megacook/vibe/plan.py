@@ -1,10 +1,10 @@
 """Run the INTAKE -> SPEC -> DAG pipeline and check the artifacts on disk."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +58,47 @@ def validate_run_id(run_id) -> str:
     return run_id
 
 
+def _generated_run_id(now: datetime) -> str:
+    """A fresh run id: readable UTC second plus 64 CSPRNG bits.
+
+    Never derived from the request text: a deterministic id (the old
+    timestamp + sha1(request)[:6]) made two plans for the same request in the
+    same second share one run directory and clobber each other's artifacts,
+    collided across different requests at 24 bits, and let anyone who knew
+    the request predict and pre-plant the run directory.
+    """
+    return "vibe-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(8)
+
+
+def _claim_run_dir(root: Path, run_id: str, now: datetime,
+                   generated: bool) -> tuple[str, Path]:
+    """Atomically claim ``root/<run-id>``; return the (id, dir) actually claimed.
+
+    ``mkdir`` without ``exist_ok`` is the claim: an existing directory, file
+    or symlink at the candidate path is never written into or followed. A
+    generated id retries with a fresh one (bounded); an explicit id the
+    operator chose fails closed instead of overwriting the earlier run.
+    """
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise VibeError(f"cannot create vibe run root {root}: {exc}") from None
+    for _ in range(8 if generated else 1):
+        out = root / run_id
+        try:
+            out.mkdir(exist_ok=False)
+            return run_id, out
+        except FileExistsError:
+            if not generated:
+                raise VibeError(
+                    f"vibe run {run_id!r} already exists at {out}; "
+                    "pick a fresh --run-id") from None
+            run_id = _generated_run_id(now)
+        except OSError as exc:
+            raise VibeError(f"cannot create vibe run directory {out}: {exc}") from None
+    raise VibeError("could not claim a fresh vibe run directory; retry the plan")
+
+
 def _write(out: Path, artifacts: list, name: str, text: str) -> None:
     path = out / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,19 +130,20 @@ def plan_request(request: str, client, *, cfg: dict, out_root=None, run_id=None,
         raise VibeError("request is empty")
     request = request.strip()
     now = now or datetime.now(timezone.utc)
-    if run_id is None:
-        run_id = ("vibe-" + now.strftime("%Y%m%dT%H%M%SZ") + "-"
-                  + hashlib.sha1(request.encode("utf-8")).hexdigest()[:6])
+    generated = run_id is None
+    if generated:
+        run_id = _generated_run_id(now)
     run_id = validate_run_id(run_id)
     if out_root:
+        # Operator-chosen directory: reusable exactly as before.
         root = Path(out_root).resolve()
         out = Path(out_root)
+        if out.resolve() != root and root not in out.resolve().parents:
+            raise VibeError("run directory escapes the vibe output root")
+        out.mkdir(parents=True, exist_ok=True)
     else:
         root = (Path(state_dir(cfg)) / "vibe").resolve()
-        out = root / run_id
-    if out.resolve() != root and root not in out.resolve().parents:
-        raise VibeError("run directory escapes the vibe output root")
-    out.mkdir(parents=True, exist_ok=True)
+        run_id, out = _claim_run_dir(root, run_id, now, generated)
 
     calls: list[dict] = []
     artifacts: list[str] = []

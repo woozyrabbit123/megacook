@@ -32,6 +32,7 @@ import base64
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -53,6 +54,9 @@ MAX_TEXT = 400
 MAX_STATE_BYTES = 8 * 1024 * 1024
 MAX_JSONL_BYTES = 64 * 1024 * 1024
 MAX_JSONL_LINE_BYTES = 64 * 1024
+# A registered-key fingerprint is sha256(pub).hexdigest()[:16] (see
+# _fingerprint); anything else in board.json keys is corrupt, not legacy.
+FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
 # Fail-closed filter for free text written to the shared files: a note/text that
 # looks like a password, API key, bearer token or card number is refused.
 SECRET_RE = re.compile(
@@ -246,7 +250,7 @@ def canonical(entry):
     no whitespace, UTF-8, non-ASCII kept.  The 'key' field is part of the entry and so
     is covered by the signature too."""
     return json.dumps({k: v for k, v in entry.items() if k != "sig"},
-                      ensure_ascii=False, sort_keys=True,
+                      ensure_ascii=False, sort_keys=True, allow_nan=False,
                       separators=(",", ":")).encode("utf-8", "surrogatepass")
 
 
@@ -304,7 +308,9 @@ def _open_state(path, flags, mode=0o600):
 
     O_NOFOLLOW keeps a symlink planted in the coordination directory from
     redirecting reads/appends/locks outside it; O_NONBLOCK plus the
-    regular-file check keeps a FIFO/device from hanging the caller.
+    regular-file check keeps a FIFO/device from hanging the caller, and
+    the single-link check refuses a planted hardlink, whose appends and
+    fchmod would otherwise land on the target inode outside the directory.
     """
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
@@ -313,8 +319,11 @@ def _open_state(path, flags, mode=0o600):
     except OSError as e:
         raise _state_error(path, f"cannot be opened safely ({type(e).__name__})") from None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise _state_error(path, "is not a regular file")
+        if st.st_nlink != 1:
+            raise _state_error(path, "is hardlinked (not a single-link state file)")
     except BaseException:
         os.close(fd)
         raise
@@ -364,9 +373,17 @@ def _strict_loads(raw, path):
     def no_constants(name):
         raise ValueError(f"non-finite constant {name}")
 
+    def finite_float(text):
+        # 1e999 is valid JSON syntax but floats to inf, which the strict
+        # writer (allow_nan=False) could never write back.
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {text}")
+        return value
+
     try:
         data = json.loads(raw, object_pairs_hook=no_duplicates,
-                          parse_constant=no_constants)
+                          parse_constant=no_constants, parse_float=finite_float)
     except (ValueError, RecursionError) as e:
         raise _state_error(path, f"is not valid strict JSON ({type(e).__name__})") from None
     if not isinstance(data, dict):
@@ -403,16 +420,42 @@ def _read_json(path, default):
     return _strict_loads(raw, path)
 
 
+def _serialise_state(path, obj, **kwargs):
+    """Strict JSON bytes for a state write, or Usage before touching disk.
+
+    allow_nan=False plus the caller's size cap mirror the strict reader,
+    so a write can never poison the file for every subsequent read.
+    """
+    try:
+        text = json.dumps(obj, ensure_ascii=True, allow_nan=False, **kwargs)
+    except (ValueError, TypeError, RecursionError) as e:
+        raise Usage(f"refused: {os.path.basename(str(path))} entry is not "
+                    f"finite strict JSON ({type(e).__name__}); nothing written",
+                    2) from None
+    return (text + "\n").encode("ascii")
+
+
 def _write_json(path, obj):
     """Replace a JSON state file atomically at 0600 (zc also runs standalone)."""
+    data = _serialise_state(path, obj, sort_keys=True)
+    if len(data) > MAX_STATE_BYTES:
+        raise Usage(f"refused: {os.path.basename(str(path))} entry exceeds the "
+                    f"{MAX_STATE_BYTES}-byte state limit; nothing written", 2)
     path = Path(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as e:
+        raise _state_error(path, f"cannot be checked safely ({type(e).__name__})") from None
+    if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+        raise _state_error(path, "is not a single-link regular file")
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             fd = -1
-            json.dump(obj, f, ensure_ascii=True, sort_keys=True)
-            f.write("\n")
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -451,10 +494,21 @@ def _read_jsonl(path):
 
 
 def _append_jsonl(path, obj):
+    data = _serialise_state(path, obj, separators=(",", ":"))
+    if len(data) - 1 > MAX_JSONL_LINE_BYTES or len(data) > MAX_JSONL_BYTES:
+        raise Usage(f"refused: {os.path.basename(str(path))} entry exceeds the "
+                    f"{MAX_JSONL_LINE_BYTES}-byte entry limit; nothing written", 2)
     fd = _open_state(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    try:
+        if os.fstat(fd).st_size + len(data) > MAX_JSONL_BYTES:
+            raise Usage(f"refused: {os.path.basename(str(path))} would exceed the "
+                        f"{MAX_JSONL_BYTES}-byte ledger limit; nothing written", 2)
+    except BaseException:
+        os.close(fd)
+        raise
     os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n")
+    with os.fdopen(fd, "ab") as f:
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
 
@@ -466,10 +520,15 @@ def _board(d):
     if b is None:
         return {"schema": 1, "bots": {}}
     schema = b.get("schema", 1)  # pre-schema boards are still schema 1
+    # Per-bot key entries are validated too (_valid_key_entry, below): a
+    # corrupt entry that read as "no key registered" would re-open
+    # unsigned writes for that bot, one level deeper than a corrupt board.
     if isinstance(schema, bool) or schema != 1 \
             or not isinstance(b.get("bots"), dict) \
             or not all(isinstance(e, dict) for e in b["bots"].values()) \
-            or ("keys" in b and not isinstance(b["keys"], dict)):
+            or ("keys" in b and (not isinstance(b["keys"], dict)
+                                 or not all(_valid_key_entry(bot, e)
+                                            for bot, e in b["keys"].items()))):
         raise _state_error(path, "does not match the board schema")
     return b
 
@@ -585,6 +644,49 @@ def _decode_board_pub(text):
     except Exception:
         return None
     return pub if len(pub) == 32 else None
+
+
+def _pub_matches_fingerprint(text, fp):
+    pub = _decode_board_pub(text)
+    return pub is not None and _fingerprint(pub) == fp
+
+
+def _valid_retired_entry(entry):
+    # Legacy retired entries are a bare fingerprint string, or a dict whose
+    # pub may be absent/None (resolved from the keys/ file by fingerprint).
+    if isinstance(entry, str):
+        return bool(FINGERPRINT_RE.match(entry))
+    if not isinstance(entry, dict):
+        return False
+    fp = entry.get("fingerprint")
+    if not isinstance(fp, str) or not FINGERPRINT_RE.match(fp):
+        return False
+    if entry.get("pub") is not None \
+            and not _pub_matches_fingerprint(entry["pub"], fp):
+        return False
+    return entry.get("at") is None or isinstance(entry.get("at"), str)
+
+
+def _valid_key_entry(bot, entry):
+    """Well-typed board keys entry: known bot, real fingerprint, and a pub
+    that (when present) decodes and matches that fingerprint."""
+    if bot not in BOTS or not isinstance(entry, dict):
+        return False
+    fp = entry.get("fingerprint")
+    if not isinstance(fp, str) or not FINGERPRINT_RE.match(fp):
+        return False
+    if entry.get("pub") is not None \
+            and not _pub_matches_fingerprint(entry["pub"], fp):
+        return False
+    if entry.get("since") is not None \
+            and not isinstance(entry.get("since"), str):
+        return False
+    retired = entry.get("retired", [])
+    if not isinstance(retired, list) \
+            or not all(_valid_retired_entry(r) for r in retired):
+        return False
+    return all(field not in entry or isinstance(entry[field], dict)
+               for field in ("registration", "rotation"))
 
 
 def _valid_pub(pub):
@@ -720,6 +822,12 @@ def _seal(d, entry, bot, key_id=None, sig=None, require_signed=True):
         return out
     seed = _load_private(bot)
     cur = _current_pub(d, bot)
+    if cur is None and _board_key_entry(d, bot):
+        # A registered fingerprint whose pub resolves nowhere is corrupt
+        # state, not a bootstrap bot: unsigned writes stay refused.
+        raise Usage(f"refused: {bot} has a registered key that cannot be "
+                    "resolved from board.json; fix or remove the corrupt "
+                    "state file", 2)
     if seed is not None:
         fp = _fingerprint(ed_public(seed))
         if cur and cur[0] == fp:
@@ -856,7 +964,7 @@ def cmd_keygen(d, bot_arg=None):
     with _lock(d):
         if os.path.exists(_priv_path(bot)):
             raise Usage(f"private key already exists for {bot}; use rotate-key", 2)
-        if _current_pub(d, bot):
+        if _board_key_entry(d, bot):
             raise Usage(f"a public key is already registered for {bot}; use rotate-key", 2)
         seed = os.urandom(32)
         pub = ed_public(seed)
@@ -887,11 +995,12 @@ def cmd_register_key(d, bot_arg=None, pub_arg=None, sig=None, challenge=None):
                     12)
     now = _now()
     with _lock(d):
-        cur = _current_pub(d, bot)
-        if cur and cur[0] != fp:
-            raise Usage(f"a different key is already registered for {bot}; use rotate-key", 2)
         if fp in _retired_fps(d, bot):
             raise Usage(f"refused: key {fp} is retired for {bot}", 12)
+        cur = _current_pub(d, bot)
+        registered_fp = _board_key_entry(d, bot).get("fingerprint")
+        if (cur and cur[0] != fp) or (registered_fp and registered_fp != fp):
+            raise Usage(f"a different key is already registered for {bot}; use rotate-key", 2)
         if _key_registered_other_bot(d, bot, fp):
             raise Usage(f"refused: key {fp} is already registered to another bot", 12)
         _write_pub(os.path.join(_keys_dir(d), bot + ".pub"), pub)
@@ -1037,7 +1146,8 @@ def cmd_sign(d, rest, bot_arg=None):
                     "(retired or unregistered); rotate-key / register first", 2)
     entry["key"] = fp
     entry["sig"] = base64.b64encode(ed_sign(seed, canonical(entry))).decode("ascii")
-    print(json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps(entry, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                     separators=(",", ":")))
     return 0
 
 
@@ -1078,12 +1188,11 @@ def cmd_append_signed(d, payload="", on_behalf=False, bot_arg=None):
     if text in ("", "-"):
         text = sys.stdin.read()
     try:
-        entry = json.loads(text.strip())
-    except ValueError:
-        print("refused: not a JSON entry", file=sys.stderr)
-        return 12
-    if not isinstance(entry, dict):
-        print("refused: entry must be a JSON object", file=sys.stderr)
+        # Same strict reader as the ledger: duplicate keys, NaN/Infinity
+        # constants and 1e999 overflow floats are refused, not appended.
+        entry = _strict_loads(text.strip(), "append-signed payload")
+    except Usage:
+        print("refused: not a strict JSON entry object", file=sys.stderr)
         return 12
     bot = entry.get("bot") or entry.get("holder")
     if bot not in BOTS:

@@ -164,13 +164,19 @@ def test_legacy_board_and_retired_key_shapes(zcenv, monkeypatch):
     # legacy board: fingerprint only, no embedded pub; matching pub file is trusted
     board = json.loads((d / "board.json").read_text())
     del board["keys"]["atlas"]["pub"]
-    board["keys"]["atlas"]["retired"] = ["not-a-dict-fp", {"fingerprint": 123}, 42]
+    legacy_fp = zc._fingerprint(zc.ed_public(bytes.fromhex("17" * 32)))
+    board["keys"]["atlas"]["retired"] = [
+        legacy_fp, {"fingerprint": legacy_fp, "pub": None}]
     (d / "board.json").write_text(json.dumps(board))
     cur = zc._current_pub(d, "atlas")
     assert cur == (fp, pub)
-    assert "not-a-dict-fp" in zc._retired_fps(d, "atlas")
+    assert legacy_fp in zc._retired_fps(d, "atlas")
     # malformed keys structure fails closed instead of reading as "no keys
     # registered" (which would re-allow unsigned entries)
+    board["keys"]["atlas"]["retired"] = [{"fingerprint": 123}, 42]
+    (d / "board.json").write_text(json.dumps(board))
+    with pytest.raises(zc.Usage):
+        zc._board_key_entry(d, "atlas")
     board["keys"] = []
     (d / "board.json").write_text(json.dumps(board))
     with pytest.raises(zc.Usage):
@@ -281,11 +287,12 @@ def test_keygen_and_register_key_edge_paths(zcenv, monkeypatch):
                     pub_new.hex(), "--sig", _b64(zc.ed_sign(seed_s, b"wrong"))]) == 12
     assert zc.main(["--dir", str(d), "rotate-key", "sentinel", "--new-pub",
                     pub_new.hex(), "--sig", _b64(zc.ed_sign(seed_s, rmsg))]) == 0
-    # a different key (even an old rotated-out one) cannot be registered again
+    # a different key (even an old rotated-out one) cannot be registered
+    # again; retired keys are refused rc 12 like other retired writes
     old_reg = _b64(zc.ed_sign(seed_s, zc._registration_message(
         "sentinel", fp_s).encode()))
     assert zc.main(["--dir", str(d), "register-key", "sentinel", pub_s.hex(),
-                    "--sig", old_reg]) == 2
+                    "--sig", old_reg]) == 12
     back = zc._rotation_message("sentinel", fp_new, fp_s).encode()
     assert zc.main(["--dir", str(d), "rotate-key", "sentinel", "--new-pub",
                     pub_s.hex(), "--sig", _b64(zc.ed_sign(seed_new, back))]) == 12
@@ -657,8 +664,7 @@ def test_ed_helpers_and_registered_key_edges(zcenv, monkeypatch):
                 "fingerprint": fp,
                 "pub": zc._pub_b64(pub),
                 "retired": [
-                    "legacy-fp",
-                    42,
+                    zc._fingerprint(zc.ed_public(bytes.fromhex("16" * 32))),
                     {"fingerprint": old_fp, "pub": None},
                     {"fingerprint": unbacked_fp, "pub": None},
                     {"fingerprint": zc._fingerprint(old_pub), "pub": zc._pub_b64(old_pub)},
@@ -675,12 +681,16 @@ def test_ed_helpers_and_registered_key_edges(zcenv, monkeypatch):
     keys = zc._registered_keys(d, "atlas")
     assert keys[fp] == pub
     assert keys[old_fp] == old_pub
-    assert unbacked_fp not in keys and "legacy-fp" not in keys
+    legacy_fp = zc._fingerprint(zc.ed_public(bytes.fromhex("16" * 32)))
+    assert unbacked_fp not in keys and legacy_fp not in keys
     assert zc._key_registered_other_bot(d, "atlas", bigz_old_fp) is True
 
+    # a fingerprint that is not a fingerprint is corrupt state, not
+    # "no key registered" (which would re-allow unsigned writes)
     board["keys"] = {"atlas": {"fingerprint": "abcd"}}
     (d / "board.json").write_text(json.dumps(board))
-    assert zc._current_pub(d, "atlas") is None
+    with pytest.raises(zc.Usage):
+        zc._current_pub(d, "atlas")
     assert zc._fingerprint_matches_file(d, "atlas", "abcd") is None
 
 
@@ -724,9 +734,12 @@ def test_register_and_rotate_extra_rejections(zcenv, monkeypatch):
     pub_a = zc.ed_public(seed_a)
     fp_a = zc._fingerprint(pub_a)
     d.mkdir(parents=True, exist_ok=True)
+    cur_pub = zc.ed_public(bytes.fromhex("45" * 32))
     (d / "board.json").write_text(json.dumps({
         "schema": 1, "bots": {},
-        "keys": {"atlas": {"retired": [{"fingerprint": fp_a, "pub": zc._pub_b64(pub_a)}]}},
+        "keys": {"atlas": {
+            "fingerprint": zc._fingerprint(cur_pub), "pub": zc._pub_b64(cur_pub),
+            "retired": [{"fingerprint": fp_a, "pub": zc._pub_b64(pub_a)}]}},
     }))
     sig = _b64(zc.ed_sign(seed_a, zc._registration_message("atlas", fp_a).encode()))
     assert zc.main(["--dir", str(d), "register-key", "atlas", pub_a.hex(), "--sig", sig]) == 12

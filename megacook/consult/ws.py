@@ -14,9 +14,18 @@ import os
 import socket
 import struct
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    Request,
+    UnknownHandler,
+)
 
 from . import cdp_url
 from .errors import TransportError
@@ -66,13 +75,88 @@ class WebSocketError(Exception):
     pass
 
 
-def loopback_only(url: str) -> str:
-    """Refuse any CDP endpoint that is not loopback (hard limit: CDP on localhost only)."""
-    parts = urlsplit(url)
+def _url_parts(url):
+    """urlsplit with the ambiguities a CDP endpoint must never carry refused.
+
+    Returns the SplitResult, or None for a non-string/empty URL, whitespace
+    or control/non-ASCII characters, backslashes (other parsers treat them
+    as slashes in special schemes), userinfo, a fragment, or a bad port.
+    Callers raise their own error type; the URL is never echoed back, so a
+    credentialed URL cannot leak its password into logs via the message.
+    """
+    if (not isinstance(url, str) or not url or not url.isascii()
+            or "\\" in url or "#" in url
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # raises ValueError for a non-numeric/oversized port
+    except ValueError:
+        return None
+    if (parts.username is not None or parts.password is not None
+            or parts.fragment
+            or (port is not None and not 1 <= port <= 65535)):
+        return None
+    return parts
+
+
+def loopback_only(url: str, *, schemes=("http", "https", "ws")) -> str:
+    """Refuse any CDP endpoint that is not loopback (hard limit: CDP on localhost only).
+
+    The hostname check alone is not the guarantee: the scheme is pinned to
+    ``schemes`` (http/https for the CDP base, ws for a tab) so a mis-set
+    endpoint cannot become a file:// or ftp:// read, userinfo/fragment are
+    refused, and an http(s) base must be a bare origin (no path/query for
+    ``base + path`` to smuggle requests under). A ws tab URL keeps its
+    /devtools/... path and query.
+    """
+    parts = _url_parts(url)
+    if parts is None or parts.scheme not in schemes:
+        raise TransportError(
+            "refused: CDP endpoint must be loopback "
+            f"({'/'.join(schemes)} URL, no credentials or fragment)")
     host = (parts.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
-        raise TransportError(f"refused: CDP endpoint must be loopback, got {url!r}")
+        raise TransportError(
+            "refused: CDP endpoint must be loopback "
+            f"({'/'.join(schemes)} URL, no credentials or fragment)")
+    if parts.scheme in ("http", "https") and (
+            parts.path not in ("", "/") or parts.query or "?" in url):
+        raise TransportError(
+            "refused: CDP endpoint must be loopback "
+            "(bare http(s) origin, no path or query)")
     return url
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Refuse every redirect: the loopback check is done once, on the base,
+    so following a 3xx would abandon it (a squatted loopback port could
+    bounce the client to a non-loopback/internal address). CDP /json/*
+    endpoints never legitimately redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise HTTPError(req.full_url, code,
+                        "CDP redirect refused (loopback only)", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_opener() -> OpenerDirector:
+    """Opener for CDP HTTP: http(s) only, no redirects, no proxies.
+
+    Built handler-by-handler rather than via build_opener/urlopen, whose
+    defaults also install file/ftp/data handlers and a ProxyHandler that
+    would route a loopback request through $http_proxy off-loopback.
+    """
+    opener = OpenerDirector()
+    for handler in (HTTPHandler(), HTTPSHandler(), _NoRedirectHandler(),
+                    HTTPErrorProcessor(), HTTPDefaultErrorHandler(),
+                    UnknownHandler()):
+        opener.add_handler(handler)
+    return opener
 
 
 def _mask(payload: bytes, key: bytes) -> bytes:
@@ -82,14 +166,19 @@ def _mask(payload: bytes, key: bytes) -> bytes:
 class WebSocket:
     def __init__(self, url: str, timeout: float = 30.0, *, _socket=None):
         _validate_timeout(timeout)
-        parts = urlsplit(url)
-        if parts.scheme != "ws":
-            raise WebSocketError(f"only ws:// is supported, got {url!r}")
-        host = parts.hostname or "127.0.0.1"
+        parts = _url_parts(url)
+        if parts is None or parts.scheme != "ws" or not parts.hostname:
+            # No URL echo: it may carry credentials. _url_parts also keeps
+            # whitespace/controls out of the hand-built request line below.
+            raise WebSocketError(
+                "only ws:// URLs with a host and no credentials/fragment "
+                "are supported")
+        host = parts.hostname
         port = parts.port or 80
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
+        host_header = f"[{host}]" if ":" in host else host
         self._sock = _socket or socket.create_connection((host, port), timeout=timeout)
         self.closed = False
         try:
@@ -98,7 +187,7 @@ class WebSocket:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             request = (
                 f"GET {path} HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
+                f"Host: {host_header}:{port}\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
@@ -292,16 +381,19 @@ class CDP:
 
     def __init__(self, base_url: str | None = None, timeout: float = 10.0):
         _validate_timeout(timeout)
-        self.base = loopback_only(base_url or cdp_url()).rstrip("/")
+        self.base = loopback_only(
+            base_url or cdp_url(), schemes=("http", "https")).rstrip("/")
         self.timeout = timeout
 
     def _http(self, method: str, path: str):
         _validate_timeout(self.timeout)
         req = Request(self.base + path, method=method)
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with _build_opener().open(req, timeout=self.timeout) as resp:
                 body = resp.read(MAX_HTTP_BODY_SIZE + 1)
         except (URLError, OSError) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()  # refused redirect / error status: body unread
             raise TransportError(
                 f"cannot reach browser CDP at {self.base}: {exc}") from None
         if len(body) > MAX_HTTP_BODY_SIZE:
@@ -329,7 +421,11 @@ class CDP:
         return [t for t in out if isinstance(t, dict) and t.get("type") == "page"]
 
     def new_target(self, url: str = "about:blank") -> dict:
-        out = self._http("PUT", "/json/new?" + quote(url, safe=":/?=&%"))
+        # One query value: &, #, = and % in the target URL are encoded so
+        # they cannot inject extra /json/new parameters or a fragment.
+        # :/? stay literal -- Chrome expects the raw target URL after the ?
+        # (pinned by test_cdp_new_target_and_close_target).
+        out = self._http("PUT", "/json/new?" + quote(url, safe=":/?"))
         if not isinstance(out, dict) or not out.get("id"):
             raise TransportError("browser refused to open a tab (CDP /json/new)")
         return out
@@ -366,7 +462,7 @@ class Tab:
 
     def __init__(self, ws_url: str, timeout: float = 30.0):
         _validate_timeout(timeout)
-        self.ws = WebSocket(loopback_only(ws_url), timeout=timeout)
+        self.ws = WebSocket(loopback_only(ws_url, schemes=("ws",)), timeout=timeout)
         self._id = 0
         self.timeout = timeout
         self.target_id = ""
@@ -384,13 +480,29 @@ class Tab:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"CDP {method} timed out")
-            msg = json.loads(self.ws.recv_text(timeout=remaining))
-            if msg.get("id") != mid:
+            try:
+                msg = json.loads(self.ws.recv_text(timeout=remaining))
+            except ValueError:
+                raise CDPError(f"{method}: malformed CDP reply (not JSON)") from None
+            if not isinstance(msg, dict):
+                raise CDPError(
+                    f"{method}: malformed CDP reply "
+                    f"({type(msg).__name__}, expected object)")
+            if msg.get("id") != mid or isinstance(msg.get("id"), bool):
                 continue  # browser event
             if "error" in msg:
                 err = msg["error"]
+                if not isinstance(err, dict):
+                    raise CDPError(
+                        f"{method}: malformed CDP error "
+                        f"({type(err).__name__}, expected object)")
                 raise CDPError(f"{method}: {err.get('message', err)}")
-            return msg.get("result", {})
+            result = msg.get("result", {})
+            if not isinstance(result, dict):
+                raise CDPError(
+                    f"{method}: malformed CDP result "
+                    f"({type(result).__name__}, expected object)")
+            return result
 
     def eval(self, expression: str, timeout: float | None = None,
              await_promise: bool = True):

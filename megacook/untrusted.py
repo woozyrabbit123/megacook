@@ -7,11 +7,18 @@ import re
 BEGIN = "<<<MEGACOOK_UNTRUSTED_DATA"
 END = "MEGACOOK_UNTRUSTED_DATA>>>"
 
-# Invisible characters that can be interleaved into a delimiter look-alike
-# so an exact-match strip misses it while a model still reads it as the
-# delimiter: zero-width space/joiner/non-joiner, BOM, soft hyphen, word
-# joiner and the Mongolian vowel separator.
-_INVISIBLE = "\u200b\u200c\u200d\ufeff\u00ad\u2060\u180e"
+# Invisible/format characters that can be interleaved into a delimiter
+# look-alike so an exact-match strip misses it while a model still reads
+# it as the delimiter: zero-width/format controls (incl. bidi marks and
+# isolates, deprecated format chars), BOM, soft hyphen, combining
+# grapheme joiner, Arabic letter mark, Mongolian vowel separator,
+# variation selectors (incl. supplementary) and interlinear annotation
+# anchors.  Only widens the delimiter gap/probe; prose and emoji VS16
+# outside a delimiter look-alike are untouched.
+_INVISIBLE = ("\u00ad\u034f\u061c\u180e"
+              "\u200b-\u200f\u202a-\u202e\u2060-\u206f"
+              "\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+              "\U000e0100-\U000e01ef")
 _INVISIBLE_RE = re.compile("[" + _INVISIBLE + "]")
 # Lone surrogates (what json.loads yields from a client "\ud800" escape)
 # make the wrapped string unencodable as UTF-8 downstream.

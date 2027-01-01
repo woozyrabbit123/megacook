@@ -116,7 +116,7 @@ def test_run_sandboxed_builds_argv_and_passes_timeout(tmp_path, monkeypatch):
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, stdout="done", stderr="")
 
-    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(sandbox_mod, "run_capped", fake_run)
     proc = run_sandboxed(
         ["echo", "hi"], workdir=work, home=home,
         ro_files=[("/bin/echo", "/bin/echo")], bwrap="bwrap", timeout=7.5,
@@ -125,12 +125,9 @@ def test_run_sandboxed_builds_argv_and_passes_timeout(tmp_path, monkeypatch):
     argv, kwargs = calls[0]
     assert argv[0] == "bwrap"
     assert argv[-3:] == ["--", "echo", "hi"]
-    assert kwargs == {
-        "capture_output": True,
-        "text": True,
-        "timeout": 7.5,
-        "stdin": subprocess.DEVNULL,
-    }
+    # Bounded capture via run_capped, minimal env for the bwrap process.
+    assert kwargs["timeout"] == 7.5
+    assert set(kwargs["env"]) == {"PATH", "LANG"}
 
 
 def test_probe_reports_missing_bwrap(tmp_path, monkeypatch):

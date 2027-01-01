@@ -503,7 +503,7 @@ def test_verifier_fails_closed_when_bwrap_setup_fails(tmp_path, monkeypatch):
         stdout = ""
         stderr = "bwrap: setting up uid map: Permission denied\n"
 
-    monkeypatch.setattr(verify.subprocess, "run", lambda *a, **k: R())
+    monkeypatch.setattr(verify, "run_capped", lambda *a, **k: R())
     new = (f'    __import__("pathlib").Path({str(marker)!r}).write_text("ran")\n'
            '    if now < boundary(today):')
     res = verify.verify(task, {"line": 9, "new": new})
@@ -563,7 +563,7 @@ def test_b01_claim_detail_falls_back_to_test_output(monkeypatch):
         stdout = "# tests 2\nok 1 - a\nnot ok 2 - b\n"
         stderr = ""
 
-    monkeypatch.setattr(verify.subprocess, "run", lambda *a, **k: R())
+    monkeypatch.setattr(verify, "run_capped", lambda *a, **k: R())
     res = verify.verify(task, task["oracle"])
     assert res["ok"] is True
     assert any("missing/failed: test output" in c["evidence"] for c in res["claims"])

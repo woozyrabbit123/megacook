@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
-from .sandbox import SANDBOX_PATH, bwrap_argv, masked_paths, sandbox_available
+from .sandbox import SANDBOX_PATH, bwrap_argv, masked_paths, run_capped, sandbox_available
 from .worker import WorkerError
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -442,9 +442,10 @@ def run_tests(worktree, cfg: BuildConfig) -> dict:
     sandbox_argv = bwrap_argv(argv, workdir=worktree, ro_files=ro_files,
                               env={"PYTHONDONTWRITEBYTECODE": "1"})
     try:
-        proc = subprocess.run(sandbox_argv, cwd=str(worktree), capture_output=True, text=True,
-                              timeout=cfg.test_timeout, stdin=subprocess.DEVNULL,
-                              env=_bwrap_env())
+        # Bounded capture: worker-written tests flooding stdout/stderr are
+        # killed at the per-stream cap, not buffered unbounded then tail-sliced.
+        proc = run_capped(sandbox_argv, cwd=str(worktree),
+                          timeout=cfg.test_timeout, env=_bwrap_env())
     except FileNotFoundError:
         return {"ok": False, "rc": 127, "output_tail":
                 "bwrap is not installed: refusing to run tests outside the sandbox"}
@@ -580,8 +581,7 @@ def _run_gate(argv: list[str], *, cwd, timeout: float = 300.0, ro_files=(),
         run_argv = argv
         env = None
     try:
-        proc = subprocess.run(run_argv, cwd=str(cwd), capture_output=True, text=True,
-                              timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        proc = run_capped(run_argv, cwd=str(cwd), timeout=timeout, env=env)
     except FileNotFoundError as e:
         if sandbox:
             return {"ok": False, "rc": None, "missing": True,

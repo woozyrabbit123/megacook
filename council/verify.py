@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from megacook.selfbuild.sandbox import run_capped
 
 from . import common
 
@@ -147,13 +150,19 @@ def _sandbox_executable(argv, args):
     return [dest] + list(argv[1:]), args
 
 
-def _sandbox_argv(host_root, argv, sandbox_cwd, env_home):
+def _sandbox_argv(host_root, argv, sandbox_cwd, env_home, env=None):
     """Build a bubblewrap command that exposes only system dirs + workdir.
 
     The network, PID, IPC, UTS, cgroup and user namespaces are unshared; the
     host home directory is absent (only an empty /home directory exists) so
     /home/<user>/.hermes/.env and the council repo's secrets are unreachable.
+    ``--clearenv`` plus an explicit ``--setenv`` per scrubbed variable means
+    the parent environment cannot reach untrusted answer code even if a
+    caller forgets to pass a scrubbed env to the bwrap process itself.
     """
+    env = _scrubbed_env(env_home) if env is None else dict(env)
+    env.setdefault("HOME", env_home)
+    env.setdefault("TMPDIR", env_home)
     bwrap = _find_bwrap()
     if not bwrap:
         raise VerifyError(
@@ -169,18 +178,25 @@ def _sandbox_argv(host_root, argv, sandbox_cwd, env_home):
              "--dir", "/home", "--dir", "/council-bin"]
     child_argv, args = _sandbox_executable(argv, args)
     args += ["--bind", str(host_root), _SANDBOX_WORKDIR,
-             "--chdir", sandbox_cwd,
-             "--setenv", "HOME", env_home,
-             "--setenv", "TMPDIR", env_home]
+             "--chdir", sandbox_cwd, "--clearenv"]
+    for key in sorted(env):
+        args += ["--setenv", str(key), str(env[key])]
     return args + child_argv
 
 
 def _run_sandboxed(host_root, argv, *, sandbox_cwd=_SANDBOX_WORKDIR, env=None, timeout=30):
-    """Run argv inside bwrap; any sandbox-creation failure raises VerifyError."""
+    """Run argv inside bwrap; any sandbox-creation failure raises VerifyError.
+
+    ``env=None`` defaults to the scrubbed environment, never the full parent
+    environment: subprocess env=None would hand provider keys to bwrap and,
+    without --clearenv, to untrusted answer code.  Captured output is
+    bounded per stream (run_capped kills a flooding answer at the cap).
+    """
+    if env is None:
+        env = _scrubbed_env("/work/home")
     cmd = _sandbox_argv(host_root, argv, sandbox_cwd=sandbox_cwd,
-                        env_home=env["HOME"] if env else "/work/home")
-    proc = subprocess.run(cmd, cwd=str(host_root), env=env, capture_output=True,
-                          text=True, timeout=timeout)
+                        env_home=env.get("HOME", "/work/home"), env=env)
+    proc = run_capped(cmd, cwd=str(host_root), env=env, timeout=timeout)
     # bubblewrap reports setup/exec failures with its own "bwrap:" prefix on
     # stderr. Never score those as a wrong answer: refuse to grade instead.
     if (proc.stderr or "").lstrip().startswith("bwrap:"):
@@ -424,6 +440,43 @@ main()
 '''
 
 
+# The b02 runner writes a small JSON object; anything bigger is a plant.
+MAX_RESULT_BYTES = 1024 * 1024
+
+
+def _read_result_json(out):
+    """Read the b02 result file without following candidate-planted links.
+
+    The candidate ran with /work bind-mounted read-write, so result.json may
+    have been replaced by a symlink (to /dev/zero: unbounded host read; to a
+    host FIFO: blocking host open; to a large host file), a FIFO, a
+    directory or an oversized regular file.  O_NOFOLLOW refuses symlinks,
+    O_NONBLOCK keeps a FIFO open from blocking, and the fstat regular-file
+    + size checks bound the read.  Raises OSError/ValueError on any plant.
+    """
+    fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"result file is not a regular file: {out}")
+        if st.st_size > MAX_RESULT_BYTES:
+            raise OSError(f"result file exceeds {MAX_RESULT_BYTES} bytes: {out}")
+        chunks = []
+        remaining = MAX_RESULT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > MAX_RESULT_BYTES:
+            raise OSError(f"result file exceeds {MAX_RESULT_BYTES} bytes: {out}")
+    finally:
+        os.close(fd)
+    return json.loads(data.decode("utf-8"))
+
+
 def _run_b02_subprocess(new_lines, checks):
     """Execute the candidate function in a sandboxed child (bwrap + scrubbed env)."""
     with tempfile.TemporaryDirectory(prefix="council-b02-") as tmp:
@@ -442,7 +495,7 @@ def _run_b02_subprocess(new_lines, checks):
              "/work/checks.json", "/work/result.json"],
             sandbox_cwd="/work", env=_scrubbed_env("/work/home"), timeout=30)
         try:
-            data = json.loads(out.read_text(encoding="utf-8"))
+            data = _read_result_json(out)
         except (OSError, ValueError):
             data = None
         if not isinstance(data, dict):

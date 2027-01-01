@@ -205,7 +205,7 @@ def test_run_tests_timeout_returns_minus_nine(repo, tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="tests", timeout=5.0)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
+    monkeypatch.setattr("megacook.selfbuild.runner.run_capped", boom)
     cfg = make_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -m pytest", test_timeout=5.0)
 
     result = run_tests(repo, cfg)
@@ -226,7 +226,7 @@ def test_run_gate_timeout_returns_minus_nine(tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="gate", timeout=2.5)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
+    monkeypatch.setattr("megacook.selfbuild.runner.run_capped", boom)
 
     result = _run_gate([sys.executable, "gate"], cwd=tmp_path, timeout=2.5)
 
@@ -324,13 +324,13 @@ def test_run_tests_executes_inside_bwrap_with_private_tmp(repo, tmp_path, monkey
     script.write_text(f"#!/bin/sh\necho x > /tmp/{name}\nexit 0\n", encoding="utf-8")
     script.chmod(0o755)
     calls = []
-    real_run = subprocess.run
+    from megacook.selfbuild.runner import run_capped as real_run_capped
 
     def spy(*args, **kwargs):
         calls.append(args[0] if args else kwargs.get("args"))
-        return real_run(*args, **kwargs)
+        return real_run_capped(*args, **kwargs)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", spy)
+    monkeypatch.setattr("megacook.selfbuild.runner.run_capped", spy)
     cfg = make_cfg(repo, tmp_path, test_cmd=str(script))
 
     result = run_tests(repo, cfg)

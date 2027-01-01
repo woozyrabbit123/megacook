@@ -33,7 +33,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 # Environment a sandboxed worker is allowed to see.  Everything else
@@ -231,12 +234,133 @@ def sandbox_available(bwrap: str = "bwrap") -> bool:
     return shutil.which(bwrap) is not None
 
 
+# Per-stream cap on captured output from untrusted code (answers, workers,
+# worker-written tests and gates).  Matches megacook.evalset's
+# MAX_COMMAND_OUTPUT_BYTES precedent: output is only ever tail-sliced or
+# TAP/JSON-parsed by callers, so buffering more than this in host memory is
+# pure flood surface.
+MAX_CAPTURE_BYTES = 1024 * 1024
+
+
+def _kill_capped_group(proc: subprocess.Popen) -> None:
+    """SIGKILL proc's process group (only if it leads one), else proc itself.
+
+    The group check matters: a proc that was not started in its own session
+    shares our group, and killpg on it would kill the host.
+    """
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def communicate_capped(proc: subprocess.Popen, timeout: float,
+                       cap: int = MAX_CAPTURE_BYTES):
+    """``proc.communicate(timeout)`` with a per-stream capture cap.
+
+    Returns ``(returncode, stdout, stderr, exceeded)`` with stdout/stderr as
+    text (utf-8, errors replaced) of at most ``cap`` bytes each.  The moment
+    either stream passes the cap the process group is SIGKILLed and
+    ``exceeded`` is True with returncode -9: a flooding child is stopped at
+    the cap instead of buffered unbounded in host memory for the whole
+    timeout.  Output of exactly ``cap`` bytes is not excess.  On timeout the
+    group is killed, the proc reaped, and ``subprocess.TimeoutExpired`` is
+    raised carrying the capped output, like ``communicate``.
+
+    ``proc`` must have stdout/stderr pipes; it should be a session leader
+    (``start_new_session=True``) so the kill reaches grandchildren.
+    """
+    if cap <= 0:
+        raise ValueError("cap must be positive")
+    deadline = time.monotonic() + timeout
+    bufs: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    exceeded = threading.Event()
+
+    def drain(name: str, stream) -> None:
+        fd = stream.fileno()
+        total = 0
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    return
+                total += len(chunk)
+                room = cap - len(bufs[name])
+                if room > 0:
+                    bufs[name] += chunk[:room]
+                if total > cap and not exceeded.is_set():
+                    exceeded.set()
+                    _kill_capped_group(proc)
+                    # Keep draining (discarding) until EOF so a child that
+                    # somehow survives the kill cannot block on a full pipe.
+        except OSError:
+            return
+
+    threads = [threading.Thread(target=drain, args=(name, stream), daemon=True)
+               for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))
+               if stream is not None]
+    for t in threads:
+        t.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_capped_group(proc)
+        proc.wait()
+    # Pipes reach EOF when the group dies; a setsid-escaped grandchild can
+    # hold one open past the deadline, which is a timeout, not a hang.
+    for t in threads:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(t.is_alive() for t in threads):
+        if not timed_out:
+            timed_out = True
+            _kill_capped_group(proc)
+            proc.wait()
+        for t in threads:
+            t.join(timeout=5)
+    stdout = bytes(bufs["stdout"]).decode("utf-8", errors="replace")
+    stderr = bytes(bufs["stderr"]).decode("utf-8", errors="replace")
+    if timed_out:
+        raise subprocess.TimeoutExpired(proc.args, timeout,
+                                        output=stdout, stderr=stderr)
+    if exceeded.is_set():
+        marker = f"\n[output exceeded {cap} bytes per stream; process killed]"
+        stderr = stderr[:max(0, cap - len(marker))] + marker
+        return -9, stdout, stderr, True
+    return proc.returncode, stdout, stderr, False
+
+
+def run_capped(argv, *, cwd=None, env=None, timeout: float,
+               cap: int = MAX_CAPTURE_BYTES) -> subprocess.CompletedProcess:
+    """Run argv with stdin closed and per-stream captured output capped.
+
+    Drop-in for ``subprocess.run(argv, capture_output=True, text=True,
+    timeout=timeout)`` on untrusted code; see ``communicate_capped`` for the
+    cap/timeout semantics.  Raises ``FileNotFoundError``/``TimeoutExpired``
+    exactly like ``subprocess.run``.
+    """
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    rc, stdout, stderr, _exceeded = communicate_capped(proc, timeout, cap=cap)
+    return subprocess.CompletedProcess(argv, rc, stdout, stderr)
+
+
 def run_sandboxed(command, *, workdir, home=None, ro_files=(), bwrap: str = "bwrap",
                   timeout: float = 60.0) -> subprocess.CompletedProcess:
     """Run one command inside the sandbox (used for control checks, not workers)."""
     argv = bwrap_argv(command, workdir=workdir, home=home, ro_files=ro_files, bwrap=bwrap)
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                          stdin=subprocess.DEVNULL)
+    # Minimal env for the bwrap process itself; --clearenv inside already
+    # keeps the parent environment out of the sandboxed command.
+    env = {"PATH": SANDBOX_PATH, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    return run_capped(argv, env=env, timeout=timeout)
 
 
 def probe(*, workdir, home=None, bwrap: str = "bwrap") -> dict:

@@ -19,6 +19,13 @@ MIN_WATCHDOG_PERIOD = 1.0
 MAX_WATCHDOG_PERIOD = 3600.0
 DEFAULT_WATCHDOG_PERIOD = 10.0
 NOTIFY_TIMEOUT_SECONDS = 1.0
+# notify() sends exactly one well-formed KEY=value field.  The size cap
+# keeps a huge interpolated string off the datagram socket; the socket
+# cap is Linux sun_path (108 bytes including the terminating NUL, so
+# 107 usable bytes for a path or an abstract name).
+MAX_NOTIFY_MESSAGE_BYTES = 4096
+MAX_NOTIFY_KEY_LENGTH = 64
+MAX_NOTIFY_SOCKET_BYTES = 107
 
 
 def _env_get(env, key):
@@ -28,26 +35,80 @@ def _env_get(env, key):
         return None
 
 
+def _has_control_chars(text):
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def _notify_payload(message):
+    """Encoded single KEY=value field, or None if not well-formed.
+
+    sd_notify parses a datagram as newline-separated fields, so a
+    message containing CR/LF (or any other control character) could
+    forge extra READY/WATCHDOG/STOPPING fields and defeat the health
+    gating in start_watchdog if a caller ever interpolates untrusted
+    text.  Refuse anything but one bounded field with an uppercase
+    key; '=' inside the value (e.g. STATUS=a=b) stays legal.
+    """
+    if not isinstance(message, str) or _has_control_chars(message):
+        return None
+    key, sep, _value = message.partition("=")
+    if not sep or not key or len(key) > MAX_NOTIFY_KEY_LENGTH:
+        return None
+    if not ("A" <= key[0] <= "Z") or not all(
+            "A" <= ch <= "Z" or "0" <= ch <= "9" or ch == "_"
+            for ch in key):
+        return None
+    try:
+        payload = message.encode()
+    except (UnicodeEncodeError, ValueError):
+        return None
+    if len(payload) > MAX_NOTIFY_MESSAGE_BYTES:
+        return None
+    return payload
+
+
+def _notify_addr(addr):
+    """Connect address for NOTIFY_SOCKET, or None if malformed.
+
+    systemd passes an absolute filesystem path or "@name" for an
+    abstract socket; a single leading NUL is the same abstract address
+    in connect() form and existing callers use it, so it is accepted
+    too.  Anything else (relative path, empty abstract name, embedded
+    NUL/control characters, over-long name) is refused rather than
+    handed to connect() unchecked.
+    """
+    if not isinstance(addr, str) or not addr:
+        return None
+    abstract = addr[0] in "@\0"
+    name = addr[1:] if abstract else addr
+    if not name or _has_control_chars(name):
+        return None
+    if not abstract and not addr.startswith("/"):
+        return None
+    try:
+        if len(name.encode()) > MAX_NOTIFY_SOCKET_BYTES:
+            return None
+    except (UnicodeEncodeError, ValueError):
+        return None
+    return "\0" + name if abstract else addr
+
+
 def notify(message: str, env=None) -> bool:
     """Send one sd_notify datagram; never raise and never hang.
 
-    Returns False (rather than raising) for a missing/malformed
-    NOTIFY_SOCKET, an unencodable message, or any socket failure, and
+    Only a single well-formed KEY=value field is sent (see
+    _notify_payload): a multi-field or control-character message is
+    refused, so interpolated text cannot forge READY/WATCHDOG.  Returns
+    False (rather than raising) for a missing/malformed NOTIFY_SOCKET,
+    a malformed or unencodable message, or any socket failure, and
     bounds the socket with a timeout so a stuck receiver cannot wedge
     the watchdog loop.
     """
     env = os.environ if env is None else env
-    addr = _env_get(env, "NOTIFY_SOCKET")
-    if not isinstance(addr, str) or not addr:
+    addr = _notify_addr(_env_get(env, "NOTIFY_SOCKET"))
+    payload = _notify_payload(message)
+    if addr is None or payload is None:
         return False
-    if not isinstance(message, str):
-        return False
-    try:
-        payload = message.encode()
-    except (UnicodeEncodeError, ValueError):
-        return False
-    if addr.startswith("@"):
-        addr = "\0" + addr[1:]
     sock = None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)

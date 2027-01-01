@@ -82,6 +82,14 @@ def _node_join_token_arg(args, cfg=None):
     return None
 
 
+def _node_http_status(exc):
+    """Pull the HTTP status out of _node_http_json's RuntimeError, if present."""
+    import re
+
+    m = re.search(r"\bHTTP (\d{3}):", str(exc))
+    return int(m.group(1)) if m else None
+
+
 def _node_http_json(method, url, token, body=None, timeout=10):
     import urllib.error
     import urllib.request
@@ -142,7 +150,7 @@ def _node_command(args):
     node = reg.get("node") or {}
     node_id = node.get("node_id")
     node_token = node.get("token")
-    print(json.dumps({"ok": True, "node_id": node_id, "name": name, "router": router_url,
+    print(json.dumps({"registered": True, "node_id": node_id, "name": name, "router": router_url,
                       "capabilities": caps, "node_token": node_token}, indent=2))
     if args.once:
         hb = _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
@@ -150,12 +158,40 @@ def _node_command(args):
         print(json.dumps({"heartbeat": hb}, indent=2))
         return 0
     interval = max(1.0, float(getattr(args, "interval", 30.0) or 30.0))
+    backoff = interval
+    max_backoff = max(300.0, interval * 8)
+    failures = 0
+    max_failures = 40  # bounded failure budget, ~20 min at the 30s default
     print(f"megacook: node {node_id} heartbeating every {interval:.0f}s (Ctrl-C to stop)", file=sys.stderr)
     try:
         while True:
-            _time.sleep(interval)
-            _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
-                            {"node_token": node_token})
+            _time.sleep(interval if failures == 0 else backoff)
+            try:
+                _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
+                                {"node_token": node_token})
+                failures = 0
+                backoff = interval
+            except (RuntimeError, OSError, TimeoutError) as e:
+                status = _node_http_status(e)
+                if status == 403:
+                    print(f"megacook: node {node_id} unauthorized (403): {e}", file=sys.stderr)
+                    return 1
+                failures += 1
+                print(f"megacook: heartbeat failed ({failures}/{max_failures}): {e}; "
+                      f"retrying in {backoff:.0f}s", file=sys.stderr)
+                if status == 404:
+                    try:
+                        reg = _node_http_json("POST", f"{router_url}/v1/nodes/register", token, payload)
+                        node = reg.get("node") or {}
+                        node_id = node.get("node_id") or node_id
+                        node_token = node.get("token") or node_token
+                        print(f"megacook: re-registered node {node_id}", file=sys.stderr)
+                    except (RuntimeError, OSError, TimeoutError) as re_reg:
+                        print(f"megacook: re-register failed: {re_reg}", file=sys.stderr)
+                if failures >= max_failures:
+                    print("megacook: heartbeat failure budget exhausted; exiting", file=sys.stderr)
+                    return 1
+                backoff = min(max_backoff, backoff * 2)
     except KeyboardInterrupt:
         return 0
 

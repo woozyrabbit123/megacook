@@ -277,3 +277,84 @@ def test_node_config_missing_is_silent_but_named_config_warns(monkeypatch, capsy
     assert capsys.readouterr().err == ""
     assert cli._node_config(SimpleNamespace(config="/nope/config.toml")) is None
     assert "cannot read config" in capsys.readouterr().err
+
+
+def test_node_join_heartbeat_recovers_after_503(monkeypatch, capsys):
+    from megacook import cli
+
+    calls = []
+    beats = []
+
+    def fake_http(method, url, token, body=None, timeout=10):
+        calls.append(url)
+        if url.endswith("/register"):
+            return {"ok": True, "node": {"node_id": "n-1", "token": "ntok"}}
+        beats.append(url)
+        if len(beats) == 1:
+            raise RuntimeError('HTTP 503: {"error":"unavailable"}')
+        if len(beats) >= 3:
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "_node_http_json", fake_http)
+    monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2})
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
+
+    rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box", "--interval", "1"])
+    assert rc == 0
+    assert len(beats) >= 3
+    err = capsys.readouterr().err
+    assert "heartbeat failed" in err
+    assert "retrying in" in err
+
+
+def test_node_join_heartbeat_403_exits_nonzero(monkeypatch, capsys):
+    from megacook import cli
+
+    def fake_http(method, url, token, body=None, timeout=10):
+        if url.endswith("/register"):
+            return {"ok": True, "node": {"node_id": "n-1", "token": "ntok"}}
+        raise RuntimeError('HTTP 403: {"error":"forbidden"}')
+
+    monkeypatch.setattr(cli, "_node_http_json", fake_http)
+    monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2})
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
+
+    rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box", "--interval", "1"])
+    assert rc == 1
+    assert "unauthorized (403)" in capsys.readouterr().err
+
+
+def test_node_join_heartbeat_404_reregisters(monkeypatch, capsys):
+    from megacook import cli
+
+    regs = []
+    beats = []
+
+    def fake_http(method, url, token, body=None, timeout=10):
+        if url.endswith("/register"):
+            regs.append(url)
+            return {"ok": True, "node": {"node_id": f"n-{len(regs)}", "token": "ntok"}}
+        beats.append(url)
+        if len(beats) == 1:
+            raise RuntimeError('HTTP 404: {"error":"unknown node"}')
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_node_http_json", fake_http)
+    monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2})
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
+
+    rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box", "--interval", "1"])
+    assert rc == 0
+    assert len(regs) == 2
+    assert "re-registered node n-2" in capsys.readouterr().err
+
+
+def test_node_http_status_parses_codes():
+    from megacook import cli
+
+    assert cli._node_http_status(RuntimeError('HTTP 503: {"error":"x"}')) == 503
+    assert cli._node_http_status(OSError("connection refused")) is None

@@ -47,7 +47,9 @@ Register this machine with a running router (one command). This is registry/hear
 # on the router: set a join token in config
 # [nodes] join_token = "..."   (keep config read-only; restart/reload as usual)
 
-# on the worker machine (same LAN / reachable router URL)
+# on the worker machine (router binds 127.0.0.1 by default; use an SSH tunnel
+# for remote workers: ssh -L 8787:127.0.0.1:8787 <router-host>, then use the
+# forwarded loopback URL below; do not expose the router on the LAN)
 export MEGACOOK_NODE_JOIN_TOKEN="..."
 megacook node join http://127.0.0.1:8787 --name "$(hostname)" --once   # register + one heartbeat (test/script)
 megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # register + heartbeat loop

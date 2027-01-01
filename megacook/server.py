@@ -350,11 +350,23 @@ def make_server(router, port=None):
                 category = normalize_category(task_class)
                 known = {f"{p}/{m}" for p, m in router.models()}
                 if category and model in known:
-                    QualityStore.for_config(
-                        router.cfg, clock=router.store.clock).record(
-                        model, category, 1.0 if success else 0.0,
-                        source="live", catastrophic=invalid_tool_call)
-                    quality_recorded = True
+                    # Optional feedback must never fail the primary
+                    # outcome above (already recorded): a damaged or
+                    # planted quality store degrades to
+                    # quality_recorded=false, not a 500 the client
+                    # would retry and re-report. A successful outcome
+                    # is not a catastrophic tool-call failure.
+                    try:
+                        QualityStore.for_config(
+                            router.cfg, clock=router.store.clock).record(
+                            model, category, 1.0 if success else 0.0,
+                            source="live",
+                            catastrophic=invalid_tool_call and not success)
+                        quality_recorded = True
+                    except (OSError, ValueError):
+                        log.warning(
+                            "quality live outcome not recorded (%s)",
+                            model, exc_info=True)
             payload = {"ok": True, "task_id": task_id, "success": success}
             if model is not None:
                 payload["quality_recorded"] = quality_recorded

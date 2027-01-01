@@ -596,15 +596,22 @@ def test_run_gates_secgate_unreadable_diff_fails_closed(repo, tmp_path, monkeypa
 
     real_git = runner_mod.git
 
-    def fake_git(repo_, *args, check=True, timeout=300.0, env=None):
+    def fake_git(repo_, *args, check=True, timeout=300.0, env=None,
+                 max_output_bytes=None):
         # staged_gitattributes also calls `git diff --cached --name-only`; only
         # the content diff is made to fail here.
         if "diff" in args and "--name-only" not in args:
+            # The secgate diff capture must be bounded: cap derived from
+            # max_artifact_chars=100000 at 4 bytes/char plus 64KiB slack.
+            assert max_output_bytes == 4 * 100000 + 64 * 1024
             if check:
                 raise GitError("git diff failed (1): fatal: simulated diff failure")
             return subprocess.CompletedProcess(["git"], 1, stdout="",
                                                stderr="fatal: simulated diff failure")
-        return real_git(repo_, *args, check=check, timeout=timeout, env=env)
+        extra = {} if max_output_bytes is None else {
+            "max_output_bytes": max_output_bytes}
+        return real_git(repo_, *args, check=check, timeout=timeout, env=env,
+                        **extra)
 
     monkeypatch.setattr(runner_mod, "git", fake_git)
 

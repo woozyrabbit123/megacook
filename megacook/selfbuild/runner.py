@@ -21,12 +21,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,9 +41,145 @@ from .worker import WorkerError
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 JUNK_PARTS = ("__pycache__", ".pytest_cache", ".mypy_cache")
 
+# Capture bounds (#481): tests/gates run worker-written code and only a
+# small tail of their output is ever used, so retain a capped tail and
+# drain-and-discard the rest instead of buffering a flood in this
+# long-running service.  git/gh output is parsed, so retain a capped head
+# and fail closed on overflow rather than silently truncating.
+_TAIL_CAPTURE_BYTES = 256 * 1024
+_GIT_CAPTURE_BYTES = 8 * 1024 * 1024
+_GH_CAPTURE_BYTES = 1024 * 1024
+_MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+_PIPE_GRACE_SECONDS = 0.5
+_REAP_SECONDS = 5.0
+_MAX_RUN_TIMEOUT = 86400.0
+
+
+@dataclass
+class _BoundedProc:
+    returncode: int
+    stdout: str
+    stderr: str
+    overflow: bool = False
+
+
+def _kill_group(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _drain(stream, cap: int, keep: str, sink: bytearray, overflow: list,
+           lock: threading.Lock, _proc) -> None:
+    # _proc is held so the Popen object (and its pipe fds) outlives a
+    # grandchild that escaped the process group holding the pipes: the
+    # reader stays a daemon draining boundedly until EOF, because closing
+    # the stream from another thread blocks until that EOF anyway.
+    total = 0
+    try:
+        while True:
+            chunk = stream.read1(65536)
+            if not chunk:
+                return
+            total += len(chunk)
+            if total > cap:
+                overflow[0] = True
+            with lock:
+                if keep == "head":
+                    room = cap - len(sink)
+                    if room > 0:
+                        sink.extend(chunk[:room])
+                else:
+                    sink.extend(chunk)
+                    if len(sink) > 2 * cap:
+                        del sink[:len(sink) - cap]
+    except (OSError, ValueError):
+        return
+
+
+def _run_bounded(argv, *, cwd=None, timeout: float, env=None,
+                 cap_bytes: int, keep: str = "tail") -> _BoundedProc:
+    """Run argv draining both pipes with bounded retention.
+
+    Timeout kills the whole process group (a grandchild must not outlive
+    the gate unsupervised) and raises TimeoutExpired like subprocess.run.
+    A grandchild still holding the pipes after the leader exits gets a
+    short grace, then the same group kill; one that escaped the group
+    (setsid) cannot stall the caller — its daemon reader keeps draining
+    into the bounded sink until EOF.
+    """
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not 0 < timeout <= _MAX_RUN_TIMEOUT
+            or not math.isfinite(timeout)):
+        raise ValueError(f"run timeout must be in (0, {_MAX_RUN_TIMEOUT:g}]s, "
+                         f"got {timeout!r}")
+    cap = max(1, min(int(cap_bytes), _MAX_CAPTURE_BYTES))
+    proc = subprocess.Popen(
+        [str(part) for part in argv], cwd=str(cwd) if cwd is not None else None,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, env=env, start_new_session=True)
+    sinks = [bytearray(), bytearray()]
+    locks = [threading.Lock(), threading.Lock()]
+    overflows = [[False], [False]]
+    readers = [threading.Thread(target=_drain,
+                                 args=(stream, cap, keep, sink, overflow,
+                                       lock, proc),
+                                 daemon=True)
+               for stream, sink, overflow, lock
+               in zip((proc.stdout, proc.stderr), sinks, overflows, locks)]
+    for reader in readers:
+        reader.start()
+
+    def finish_readers() -> None:
+        # Shared deadlines: joining each reader for the full grace in
+        # sequence would multiply the stall by the number of pipes.
+        deadline = time.monotonic() + _PIPE_GRACE_SECONDS
+        for reader in readers:
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(reader.is_alive() for reader in readers):
+            _kill_group(proc)
+            # SIGKILL EOF is immediate for in-group grandchildren; a
+            # setsid escapee will never EOF, so do not wait the full reap.
+            deadline = time.monotonic() + 2.0
+            for reader in readers:
+                reader.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            proc.wait(timeout=_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        finish_readers()
+        raise subprocess.TimeoutExpired(argv, timeout) from None
+    finish_readers()
+    # Snapshot under the locks: a reader for an escaped grandchild may
+    # still be draining (boundedly) after the leader has exited.
+    snapshots = []
+    for sink, lock in zip(sinks, locks):
+        with lock:
+            if keep == "tail" and len(sink) > cap:
+                del sink[:len(sink) - cap]
+            snapshots.append(bytes(sink))
+    return _BoundedProc(
+        returncode=rc,
+        stdout=snapshots[0].decode("utf-8", errors="replace"),
+        stderr=snapshots[1].decode("utf-8", errors="replace"),
+        overflow=overflows[0][0] or overflows[1][0])
+
 
 class GitError(RuntimeError):
     """A git command the build depends on failed."""
+
+
+class GitOutputTooLarge(GitError):
+    """Git output exceeded the capture cap; truncated output is refused."""
 
 
 @dataclass
@@ -76,13 +216,20 @@ def default_secgate_cmd() -> tuple:
 # --------------------------------------------------------------------------- git
 
 def git(repo, *args, check: bool = True, timeout: float = 300.0,
-        env: dict | None = None) -> subprocess.CompletedProcess:
-    # errors="replace": a staged non-UTF-8 byte (e.g. 0xe9 in a latin-1 file)
-    # must not raise UnicodeDecodeError out of the gates.  The replacement
-    # character still carries the surrounding text into the scanned diff.
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
-                          errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
-                          env={**os.environ, **env} if env else None)
+        env: dict | None = None,
+        max_output_bytes: int = _GIT_CAPTURE_BYTES) -> _BoundedProc:
+    # Non-UTF-8 bytes decode with replacement (see _run_bounded): a staged
+    # latin-1 byte must not raise UnicodeDecodeError out of the gates, and
+    # the replacement character still carries the surrounding text into
+    # the scanned diff.  Overflow fails closed even with check=False: a
+    # truncated status/diff would hide worker files from the gates.
+    proc = _run_bounded(["git", "-C", str(repo), *args], timeout=timeout,
+                        env={**os.environ, **env} if env else None,
+                        cap_bytes=max_output_bytes, keep="head")
+    if proc.overflow:
+        raise GitOutputTooLarge(
+            f"git {' '.join(args[:3])} output exceeded "
+            f"{max_output_bytes} bytes; refusing truncated output")
     if check and proc.returncode != 0:
         detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-400:]
         raise GitError(f"git {' '.join(args[:3])} failed ({proc.returncode}): {detail}")
@@ -442,9 +589,9 @@ def run_tests(worktree, cfg: BuildConfig) -> dict:
     sandbox_argv = bwrap_argv(argv, workdir=worktree, ro_files=ro_files,
                               env={"PYTHONDONTWRITEBYTECODE": "1"})
     try:
-        proc = subprocess.run(sandbox_argv, cwd=str(worktree), capture_output=True, text=True,
-                              timeout=cfg.test_timeout, stdin=subprocess.DEVNULL,
-                              env=_bwrap_env())
+        proc = _run_bounded(sandbox_argv, cwd=str(worktree),
+                            timeout=cfg.test_timeout, env=_bwrap_env(),
+                            cap_bytes=_TAIL_CAPTURE_BYTES)
     except FileNotFoundError:
         return {"ok": False, "rc": 127, "output_tail":
                 "bwrap is not installed: refusing to run tests outside the sandbox"}
@@ -580,8 +727,8 @@ def _run_gate(argv: list[str], *, cwd, timeout: float = 300.0, ro_files=(),
         run_argv = argv
         env = None
     try:
-        proc = subprocess.run(run_argv, cwd=str(cwd), capture_output=True, text=True,
-                              timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        proc = _run_bounded(run_argv, cwd=str(cwd), timeout=timeout, env=env,
+                            cap_bytes=_TAIL_CAPTURE_BYTES)
     except FileNotFoundError as e:
         if sandbox:
             return {"ok": False, "rc": None, "missing": True,
@@ -642,12 +789,37 @@ def run_gates(job: dict, store: JobStore, cfg: BuildConfig) -> bool:
                 # --no-textconv: no configured external filter can rewrite the
                 # patch; core.attributesFile=/dev/null + GIT_ATTR_NOSYSTEM: no
                 # user/system attributes file outside the worktree applies.
+                # Bound the capture itself, not just the artifact check
+                # below: the diff is worker-controlled and buffering it
+                # whole before the size check is the OOM.  4 bytes/char
+                # covers UTF-8; overflow reads as oversize, never as a
+                # truncated patch the gate would scan partially.
+                limit = cfg.max_artifact_chars
+                limit = limit if isinstance(limit, int) \
+                    and not isinstance(limit, bool) and limit > 0 else 0
+                diff_cap = min(_MAX_CAPTURE_BYTES,
+                               max(64 * 1024, 4 * limit + 64 * 1024))
                 diff = git(wt, "-c", "core.attributesFile=/dev/null", "diff", "--cached",
                            "--text", "--no-ext-diff", "--no-textconv",
-                           check=True, env={"GIT_ATTR_NOSYSTEM": "1"}).stdout or ""
+                           check=True, env={"GIT_ATTR_NOSYSTEM": "1"},
+                           max_output_bytes=diff_cap).stdout or ""
                 # The exact tree the gate is about to scan: commit_job refuses
                 # if the index no longer matches it.
                 scanned_tree = git(wt, "write-tree", check=True).stdout.strip()
+            except GitOutputTooLarge:
+                try:
+                    patch.unlink()
+                except FileNotFoundError:
+                    pass
+                results["secgate"] = {
+                    "ok": False, "rc": None, "missing": False,
+                    "verdict": "oversize",
+                    "error": (f"diff exceeded the capture cap for the "
+                              f"{cfg.max_artifact_chars}-char security-gate limit"),
+                }
+                store.event(job, "gate_oversize", gate="secgate",
+                            limit=cfg.max_artifact_chars)
+                continue
             except GitError as e:
                 # Never fail open: an unreadable diff must not read as an
                 # empty (passing) patch.
@@ -797,9 +969,13 @@ def pr_body(job: dict, cfg: BuildConfig) -> str:
     ])
 
 
-def _gh(cfg: BuildConfig, *args, cwd, timeout: float = 120.0) -> subprocess.CompletedProcess:
-    return subprocess.run([cfg.gh_bin, *args], cwd=str(cwd), capture_output=True, text=True,
-                          timeout=timeout, stdin=subprocess.DEVNULL)
+def _gh(cfg: BuildConfig, *args, cwd, timeout: float = 120.0) -> _BoundedProc:
+    proc = _run_bounded([cfg.gh_bin, *args], cwd=str(cwd), timeout=timeout,
+                        cap_bytes=_GH_CAPTURE_BYTES, keep="head")
+    if proc.overflow:
+        raise GitError(f"gh {' '.join(args[:2])} output exceeded "
+                       f"{_GH_CAPTURE_BYTES} bytes; refusing truncated output")
+    return proc
 
 
 def open_pr(job: dict, store: JobStore, cfg: BuildConfig) -> str | None:
@@ -820,7 +996,7 @@ def open_pr(job: dict, store: JobStore, cfg: BuildConfig) -> str | None:
             rows = json.loads(listing.stdout or "[]")
             if isinstance(rows, list) and rows:
                 url = rows[0].get("url")
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, GitError):
         url = None
     if url is None:
         body_file = store.jobs_dir / f"{job['id']}.pr.md"

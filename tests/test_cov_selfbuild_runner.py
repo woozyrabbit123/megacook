@@ -205,7 +205,7 @@ def test_run_tests_timeout_returns_minus_nine(repo, tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="tests", timeout=5.0)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
+    monkeypatch.setattr("megacook.selfbuild.runner._run_bounded", boom)
     cfg = make_cfg(repo, tmp_path, test_cmd=f"{sys.executable} -m pytest", test_timeout=5.0)
 
     result = run_tests(repo, cfg)
@@ -226,7 +226,7 @@ def test_run_gate_timeout_returns_minus_nine(tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="gate", timeout=2.5)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", boom)
+    monkeypatch.setattr("megacook.selfbuild.runner._run_bounded", boom)
 
     result = _run_gate([sys.executable, "gate"], cwd=tmp_path, timeout=2.5)
 
@@ -324,13 +324,14 @@ def test_run_tests_executes_inside_bwrap_with_private_tmp(repo, tmp_path, monkey
     script.write_text(f"#!/bin/sh\necho x > /tmp/{name}\nexit 0\n", encoding="utf-8")
     script.chmod(0o755)
     calls = []
-    real_run = subprocess.run
+    from megacook.selfbuild import runner as _runner
+    real_run = _runner._run_bounded
 
     def spy(*args, **kwargs):
-        calls.append(args[0] if args else kwargs.get("args"))
+        calls.append(args[0] if args else kwargs.get("argv"))
         return real_run(*args, **kwargs)
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", spy)
+    monkeypatch.setattr("megacook.selfbuild.runner._run_bounded", spy)
     cfg = make_cfg(repo, tmp_path, test_cmd=str(script))
 
     result = run_tests(repo, cfg)
@@ -371,7 +372,7 @@ def test_run_tests_refuses_without_bwrap(repo, tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("run_tests fell back to the host when bwrap was missing")
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    monkeypatch.setattr("megacook.selfbuild.runner._run_bounded", fail)
     result = run_tests(repo, make_cfg(repo, tmp_path, test_cmd="true"))
 
     assert result["ok"] is False
@@ -384,7 +385,7 @@ def test_run_gate_refuses_without_bwrap(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("_run_gate fell back to the host when bwrap was missing")
 
-    monkeypatch.setattr("megacook.selfbuild.runner.subprocess.run", fail)
+    monkeypatch.setattr("megacook.selfbuild.runner._run_bounded", fail)
     result = _run_gate(["true"], cwd=tmp_path)
 
     assert result["ok"] is False and result["missing"] is True

@@ -114,7 +114,7 @@ def test_journal_lines_rejects_bad_limit(bad_limit):
 def test_journal_lines_bad_unit_returns_empty(monkeypatch):
     def explode(*a, **k):  # pragma: no cover - must not be called
         raise AssertionError("journalctl must not run for a bad unit")
-    monkeypatch.setattr(crashlog.subprocess, "run", explode)
+    monkeypatch.setattr(crashlog.subprocess, "Popen", explode)
     assert crashlog._journal_lines("") == []
     assert crashlog._journal_lines(None) == []
     assert crashlog._journal_lines("bad\nunit") == []

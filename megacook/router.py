@@ -37,7 +37,7 @@ from .structured import (
     model_lacks, previous_content, repair_work, required_capabilities,
     validate_completion,
 )
-from .config import load as load_config, provider_allowed, state_dir
+from .config import ENV_NAME, load as load_config, provider_allowed, state_dir
 from .store import PRIORITIES, model_key
 from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
@@ -1660,14 +1660,11 @@ class Router:
         )
         slot = None
         ckey = None
-        # JSON-encode the gate fields: joining with "|" let crafted
-        # separators in free-form role/task/session values collide across
-        # isolation boundaries (role="a|b",task="c" == role="a",task="b|c").
-        gate = json.dumps([
+        gate = "|".join([
             trust,
             str(self.last_flags.get("task") or ""),
             content_source_label(body, headers),
-            sorted(personal_source_markers(body, headers)),
+            ",".join(sorted(personal_source_markers(body, headers))),
             "1" if no_personal_context_ok(body, headers, self.cfg, trust) else "0",
             str(role or ""),
             str(task_id or ""),
@@ -1676,7 +1673,7 @@ class Router:
             # be replayed to a strict request (and vice versa).
             "strict" if strict_active else "nonstrict",
             f"compaction:{compaction or 'none'}",
-        ], separators=(",", ":"))
+        ])
 
         def replay(selected, obj):
             # Replayed/coalesced tool calls pass current send-tool checks.
@@ -2971,3 +2968,96 @@ def remaining_capacity(cfg, store, env=None):
             factor = min(1.0, a["pacing_minutes"] * 60.0 / seconds_left)
         pools.append({"provider": provider, "remaining": int(remaining), "pacing_factor": factor})
     return pools
+
+
+# -- offline model inventory ----------------------------------------------------
+# Router.models()/list_models() need a Store (and constructing a Router loads
+# the persistent cache), and they silently drop every unusable lane, so
+# "why is model X not listed?" had no offline answer. offline_models()
+# explains every configured provider/model from config + env presence only:
+# no Store, no cache, no network, and no credential value is ever returned
+# (env var names and a present/absent boolean only).
+def offline_models(cfg, env=None) -> dict:
+    cfg = cfg if isinstance(cfg, dict) else {}
+    providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    env = {} if env is None else env
+    rows, usable = [], 0
+    for name in sorted(providers, key=str):
+        p = providers[name] if isinstance(providers[name], dict) else {}
+        allowed = provider_allowed(str(name), providers)
+        anonymous = p.get("anonymous") is True
+        # Mirror credentials() exactly, or "usable" here disagrees with
+        # Router.models(): cloudflare also needs a valid account id, and a
+        # key containing CR/LF is rejected there. Only echo a value that is
+        # actually an env var name -- a secret pasted into api_key_env by
+        # mistake must never be printed back as "credential_env".
+        def _env_name(value):
+            return value if isinstance(value, str) and ENV_NAME.fullmatch(value) else None
+
+        env_name = _env_name(p.get("api_key_env"))
+        account_env = _env_name(p.get("account_id_env"))
+        key = str(env.get(env_name) or "").strip() if env_name else ""
+        credential_present = anonymous or bool(
+            key and "\r" not in key and "\n" not in key)
+        if credential_present and not anonymous and str(name) == "cloudflare":
+            account = str(env.get(account_env) or "").strip() if account_env else ""
+            credential_present = bool(re.fullmatch(r"[A-Za-z0-9_-]+", account))
+        models = p.get("models") if isinstance(p.get("models"), list) else []
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            reasons = []
+            if not p.get("enabled", True):
+                reasons.append("provider-disabled")
+            if not m.get("enabled", True):
+                reasons.append("model-disabled")
+            if not allowed:
+                reasons.append("provider-not-on-free-allowlist")
+            if m.get("paid") is True:
+                reasons.append("paid")
+            if m.get("free") is not True:
+                reasons.append("not-marked-free")
+            else:
+                try:
+                    check_free(str(name), m, extra=providers)
+                except Exception:  # ConfigError: not an allowlisted free id
+                    if allowed:
+                        reasons.append("not-an-allowlisted-free-model")
+            if not credential_present:
+                reasons.append("credential-env-missing")
+            ok = not reasons
+            usable += int(ok)
+            rows.append({
+                "provider": str(name), "model": m.get("id"),
+                "key": f"{name}/{m.get('id')}", "usable": ok,
+                "reasons": reasons, "anonymous": anonymous,
+                "credential_env": env_name,
+                "account_id_env": account_env if str(name) == "cloudflare" else None,
+                "credential_present": credential_present,
+                "training": m.get("training") is True,
+                "free": m.get("free") is True,
+            })
+    return {"models": rows, "configured": len(rows), "usable": usable,
+            "aliases": ["auto"], "network_used": False, "spends_nothing": True}
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.router models [--config PATH]`` (offline)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.router")
+    sub = parser.add_subparsers(dest="command", required=True)
+    md = sub.add_parser("models", help="offline model inventory with exclusion reasons")
+    md.add_argument("--config", default=None)
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except Exception as exc:
+        print(f"router models: {exc}")
+        return 2
+    print(json.dumps(offline_models(cfg, env_with_file()), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

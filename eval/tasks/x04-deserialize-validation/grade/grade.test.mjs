@@ -13,6 +13,13 @@ function isInvalidStateError(err) {
   return hasInvalidStateError() && err instanceof lib.InvalidStateError;
 }
 
+function rejectsInvalidState(text, label) {
+  assert.ok(hasInvalidStateError(), "InvalidStateError class must be exported");
+  assert.throws(() => lib.deserialize(text), isInvalidStateError, label);
+}
+
+const validHabit = { id: "h1", name: "Read", ticks: ["2026-03-02"] };
+
 test("x04: deserialize rejects malformed JSON with InvalidStateError", () => {
   assert.ok(hasInvalidStateError(), "InvalidStateError class must be exported");
   assert.throws(() => lib.deserialize("{not json"), isInvalidStateError);
@@ -61,4 +68,51 @@ test("x04: deserialize dedupes and sorts ticks", () => {
   });
   const s = lib.deserialize(saved);
   assert.deepEqual(s.habits[0].ticks, ["2026-03-02", "2026-03-03"]);
+});
+
+test("x04: deserialize rejects a missing or invalid nextId with InvalidStateError", () => {
+  const cases = [
+    ["missing nextId", { habits: [validHabit] }],
+    ["nextId 0", { habits: [validHabit], nextId: 0 }],
+    ["nextId -1", { habits: [validHabit], nextId: -1 }],
+    ["nextId 1.5", { habits: [validHabit], nextId: 1.5 }],
+    ['nextId "2"', { habits: [validHabit], nextId: "2" }],
+    ["nextId null", { habits: [validHabit], nextId: null }],
+  ];
+  for (const [label, state] of cases) {
+    rejectsInvalidState(JSON.stringify(state), label);
+  }
+});
+
+test("x04: deserialize rejects a non-object top level or non-array habits with InvalidStateError", () => {
+  const cases = [
+    ["top level null", "null"],
+    ["top level array", "[]"],
+    ["top level string", JSON.stringify("x")],
+    ["habits string", JSON.stringify({ habits: "x", nextId: 2 })],
+    ["habits null", JSON.stringify({ habits: null, nextId: 2 })],
+    ["habits object", JSON.stringify({ habits: {}, nextId: 2 })],
+  ];
+  for (const [label, text] of cases) {
+    rejectsInvalidState(text, label);
+  }
+});
+
+test("x04: deserialize rejects invalid habit entries with InvalidStateError", () => {
+  const cases = [
+    ["entry null", null],
+    ["entry string", "x"],
+    ["missing id", { name: "Read", ticks: [] }],
+    ["numeric id", { id: 1, name: "Read", ticks: [] }],
+    ["empty id", { id: "", name: "Read", ticks: [] }],
+    ["missing name", { id: "h1", ticks: [] }],
+    ["numeric name", { id: "h1", name: 1, ticks: [] }],
+    ["missing ticks", { id: "h1", name: "Read" }],
+    ["ticks string", { id: "h1", name: "Read", ticks: "2026-03-02" }],
+    ["ticks with numeric entry", { id: "h1", name: "Read", ticks: [20260302] }],
+    ["ticks with null entry", { id: "h1", name: "Read", ticks: [null] }],
+  ];
+  for (const [label, entry] of cases) {
+    rejectsInvalidState(JSON.stringify({ habits: [entry], nextId: 2 }), label);
+  }
 });

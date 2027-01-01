@@ -11,7 +11,10 @@
     { "id": "x04-rejects-duplicate-ids", "desc": "deserialize rejects duplicate habit ids", "tests": ["x04: deserialize rejects duplicate habit ids with InvalidStateError"] },
     { "id": "x04-rejects-bad-tick-date", "desc": "deserialize rejects an invalid tick date", "tests": ["x04: deserialize rejects an invalid tick date with InvalidStateError"] },
     { "id": "x04-preserves-next-id", "desc": "round-trip preserves nextId so ids never collide", "tests": ["x04: deserialize round-trip preserves nextId so the next added habit gets a fresh id"] },
-    { "id": "x04-dedupes-sorted-ticks", "desc": "deserialize dedupes and sorts ticks", "tests": ["x04: deserialize dedupes and sorts ticks"] }
+    { "id": "x04-dedupes-sorted-ticks", "desc": "deserialize dedupes and sorts ticks", "tests": ["x04: deserialize dedupes and sorts ticks"] },
+    { "id": "x04-rejects-invalid-next-id", "desc": "deserialize rejects a missing or invalid nextId", "tests": ["x04: deserialize rejects a missing or invalid nextId with InvalidStateError"] },
+    { "id": "x04-rejects-nonobject-state", "desc": "deserialize rejects a non-object top level or non-array habits", "tests": ["x04: deserialize rejects a non-object top level or non-array habits with InvalidStateError"] },
+    { "id": "x04-rejects-invalid-habit-entries", "desc": "deserialize rejects invalid habit entries", "tests": ["x04: deserialize rejects invalid habit entries with InvalidStateError"] }
   ],
   "regression": { "id": "x04-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
   "golden": "golden",

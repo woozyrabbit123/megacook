@@ -22,14 +22,26 @@ KEY_FIELDS = (
 
 
 def cache_opt_out(body, headers) -> bool:
+    """True when the caller refuses a cached answer (read or write).
+
+    ``no-store`` forbids storage, ``no-cache`` demands revalidation (this
+    cache cannot revalidate, so it must not replay), and ``max-age=0``
+    declares any stored response already stale. Directives are matched as
+    whole tokens, so lookalikes such as ``x-no-cache`` do not opt out.
+    """
     if isinstance(body, dict) and body.get("cache") is False:
         return True
     if not headers:
         return False
     items = {str(k).lower(): str(v) for k, v in headers.items()} if hasattr(headers, "items") else {}
-    cache_control = items.get("cache-control", "").lower()
-    flag = items.get("x-megacook-cache", "").lower()
-    return "no-store" in cache_control or flag in ("bypass", "no", "off", "0")
+    for directive in items.get("cache-control", "").lower().split(","):
+        name, _, value = directive.strip().partition("=")
+        if name in ("no-store", "no-cache"):
+            return True
+        if name == "max-age" and value.strip().strip('"') == "0":
+            return True
+    flag = items.get("x-megacook-cache", "").strip().lower()
+    return flag in ("bypass", "no", "off", "0", "false", "no-store", "no-cache")
 
 
 def normalize_request(body) -> dict:

@@ -997,6 +997,11 @@ class RemoteQueueWorker:
                 # deadline is re-checked even on a trickling response.
                 chunk = resp.read1(65536)
                 if not chunk:
+                    # A shutdown socket can surface as clean EOF before the
+                    # declared body length; if the wall-clock budget has
+                    # expired, report the deadline (not a short-body error).
+                    if expired.is_set() or time.monotonic() >= deadline:
+                        raise _timeout()
                     if declared is not None and total != declared:
                         raise RuntimeError("llm response truncated")
                     return b"".join(chunks)

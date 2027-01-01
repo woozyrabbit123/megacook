@@ -135,7 +135,8 @@ def test_unhealthy_check_still_withholds_ping_at_clamped_period(monkeypatch):
     period, sent = run_once(monkeypatch, interval=60, env=SYSTEMD_30S,
                             healthy=False)
     assert period == 15.0
-    assert sent == ["READY=1"]
+    # READY=1 is health-gated too: unhealthy sends nothing at all.
+    assert sent == []
 
 
 def test_notify_bad_inputs_return_false_not_raise():

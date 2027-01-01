@@ -897,9 +897,9 @@ def validate(cfg: dict) -> dict:
         _num(ow, "retry_backoff_seconds", 0)
         if not isinstance(ow["checkpoint_dir"], str):
             raise ConfigError("opencode_workers.checkpoint_dir must be a path string")
-        _int(ow, "events_max_bytes", 1024)
+        _int(ow, "events_max_bytes", 1024, 64 * 1024 * 1024)
         _int(ow, "max_concurrency", 1, 64)
-        _int(ow, "job_timeout_seconds", 1)
+        _int(ow, "job_timeout_seconds", 1, 7 * 24 * 3600)
         _int(ow, "max_attempts", 1, 10)
         _num(ow, "backoff_base_seconds", 0, True)
         _num(ow, "backoff_max_seconds", 0, True)

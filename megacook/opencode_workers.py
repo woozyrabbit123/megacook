@@ -197,6 +197,15 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # pool simply backs off again, so liveness is preserved.
 MAX_BACKOFF_SECONDS = 86400.0
 MAX_RETRY_COUNT = 32
+# Ceilings for the pool's sizing quantities, matching the config validator
+# and the CLI's one-week --timeout cap: a larger job timeout is a typo that
+# would let a hung worker hold its claimed job and pool slot effectively
+# forever (recovery will not reclaim it while the owner process is alive),
+# and a larger events-journal cap means rotation never fires and the disk
+# fills.  Concurrency is capped where the config validator caps it.
+MAX_JOB_TIMEOUT_SECONDS = 7 * 24 * 3600.0
+MAX_POOL_CONCURRENCY = 64
+MAX_EVENT_LOG_BYTES = 64 * 1024 * 1024
 # Ceiling for persisted job/token counters: large enough for any real
 # lifetime total, small enough that a poisoned state file (negative or
 # thousands-of-digits values) can neither corrupt the counters nor crash
@@ -231,8 +240,9 @@ def _bounded_seconds(value, default: float, *, maximum: float = MAX_BACKOFF_SECO
 
 
 def _bounded_count(value, default: int, *, minimum: int,
-                   allow_zero: bool = False) -> int:
-    """Sanitise a retry/attempt count: an int in ``[minimum, MAX_RETRY_COUNT]``.
+                   allow_zero: bool = False,
+                   maximum: int = MAX_RETRY_COUNT) -> int:
+    """Sanitise a count: an int in ``[minimum, maximum]``.
 
     Invalid values (bool, string, NaN, inf, negative) fall back to
     ``default`` rather than clamping to the minimum (a negative
@@ -248,7 +258,7 @@ def _bounded_count(value, default: int, *, minimum: int,
         # A huge int overflows float(); a positive one is still a count,
         # just clamp it, and a negative one is invalid like any negative.
         if isinstance(value, int) and value > 0:
-            return MAX_RETRY_COUNT
+            return maximum
         return default
     except (TypeError, ValueError):
         return default
@@ -257,7 +267,7 @@ def _bounded_count(value, default: int, *, minimum: int,
     count = int(number)
     if count == 0 and not allow_zero:
         return default
-    return max(minimum, min(count, MAX_RETRY_COUNT))
+    return max(minimum, min(count, maximum))
 
 
 def _sanitised_retry_after(value) -> float | None:
@@ -695,7 +705,12 @@ class _EventJournal:
 
     def __init__(self, path, max_bytes: int | None = None):
         self.path = Path(path)
-        self.max_bytes = int(max_bytes or EVENT_LOG_MAX_BYTES)
+        # A small positive cap is honoured (tests rotate at a few bytes);
+        # only invalid/non-positive values fall back and huge ones clamp,
+        # so rotation can never be disabled by the cap itself.
+        self.max_bytes = _bounded_count(
+            max_bytes, EVENT_LOG_MAX_BYTES, minimum=1,
+            maximum=MAX_EVENT_LOG_BYTES)
         self._lock = threading.Lock()
         self._fh = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -784,6 +799,11 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
                                   and continue_prompt.strip()) else prompt
     if len(message) > 100_000:
         raise OpenCodeWorkerError(f"prompt is {len(message)} chars; argv limit is 100000")
+    # A non-finite/huge timeout never fires (NaN deadline comparisons are
+    # all False, inf/huge deadlines outlive the pool); bound it like the
+    # pool config and the CLI flag already are.
+    timeout = _bounded_seconds(timeout, 900.0,
+                               maximum=MAX_JOB_TIMEOUT_SECONDS)
     workdir = Path(workdir).expanduser()
     started = clock()
     t0 = time.monotonic()
@@ -1004,14 +1024,20 @@ class WorkerPool:
         self.state_file = self.state_dir / STATE_FILE
         self.desired_file = self.state_dir / DESIRED_FILE
         self.bin = self.oc.get("bin") or "opencode"
-        self.max_concurrency = int(self.oc.get("max_concurrency") or 8)
-        self.job_timeout = float(self.oc.get("job_timeout_seconds") or 900)
+        self.max_concurrency = _bounded_count(
+            self.oc.get("max_concurrency"), 8, minimum=1,
+            maximum=MAX_POOL_CONCURRENCY)
+        self.job_timeout = _bounded_seconds(
+            self.oc.get("job_timeout_seconds"), 900.0,
+            maximum=MAX_JOB_TIMEOUT_SECONDS)
         self.max_attempts = _bounded_count(self.oc.get("max_attempts"), 2, minimum=1)
         self.max_retries = _bounded_count(self.oc.get("max_retries", 3), 3,
                                           minimum=0, allow_zero=True)
         self.retry_backoff = _bounded_seconds(
             self.oc.get("retry_backoff_seconds", 30), 30.0, allow_zero=True)
-        self.events_max_bytes = int(self.oc.get("events_max_bytes") or EVENT_LOG_MAX_BYTES)
+        self.events_max_bytes = _bounded_count(
+            self.oc.get("events_max_bytes"), EVENT_LOG_MAX_BYTES,
+            minimum=1024, maximum=MAX_EVENT_LOG_BYTES)
         self.checkpoint_dir = Path(
             self.oc.get("checkpoint_dir") or self.state_dir / "opencode-checkpoints"
         ).expanduser()

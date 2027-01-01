@@ -158,20 +158,42 @@ def _macos_run(args):
     return subprocess.run(args, capture_output=True, text=True, timeout=10)
 
 
+def _is_finite_non_negative(value) -> bool:
+    """True only for a real, finite, non-negative measurement.
+
+    Bool, non-numeric, nan/inf, negative and overflowing (e.g. 10**400)
+    values are not measurements: comparisons against them are silently
+    False, which would disable the RAM/load brakes instead of engaging
+    them.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number >= 0
+
+
 def _parse_size_mb(raw: str):
     """'2048.00M' / '512K' / '2G' (sysctl vm.swapusage units) -> MiB."""
     raw = raw.strip()
     scale = {"K": 1 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+    result = None
     for suffix in ("T", "G", "M", "K"):
         if raw.endswith(suffix):
             try:
-                return float(raw[:-1]) * scale[suffix]
+                result = float(raw[:-1]) * scale[suffix]
             except ValueError:
                 return None
-    try:
-        return float(raw) / (1024.0 * 1024.0)  # bare bytes
-    except ValueError:
-        return None
+            break
+    else:
+        try:
+            result = float(raw) / (1024.0 * 1024.0)  # bare bytes
+        except ValueError:
+            return None
+    # 'infM' / 'nanM' / '1e999M' parse as floats but are not sizes.
+    return result if math.isfinite(result) else None
 
 
 def read_memory_darwin(run=None):
@@ -235,7 +257,10 @@ def read_memory(path="/proc/meminfo"):
         key, _, rest = line.partition(":")
         parts = rest.split()
         if parts:
-            values[key] = int(parts[0]) / 1024.0
+            try:
+                values[key] = int(parts[0]) / 1024.0
+            except (OverflowError, ValueError):
+                raise RuntimeError(f"invalid memory figure in {path}") from None
     if "MemAvailable" not in values:
         raise RuntimeError("MemAvailable missing from /proc/meminfo")
     return {
@@ -249,9 +274,12 @@ def read_memory(path="/proc/meminfo"):
 def read_loadavg(path="/proc/loadavg"):
     """One-minute load average, or None when the host does not expose it."""
     try:
-        return float(Path(path).read_text().split()[0])
+        load = float(Path(path).read_text().split()[0])
     except (OSError, ValueError, IndexError):
         return None
+    # A nan/inf/negative reading is not a measurement; reporting it would
+    # make `load > max_load` False and silently disable the load brake.
+    return load if _is_finite_non_negative(load) else None
 
 
 class Autoscaler:
@@ -284,6 +312,18 @@ class Autoscaler:
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ValueError("adapter returned an invalid count")
             mem = self.memory()
+            # Validate the memory figures like the adapter counts: a
+            # non-finite/bool/negative figure must fail closed (no scaling
+            # this cycle), not crash math.floor mid-tick or make the RAM
+            # brake / swap-pressure comparisons silently False.
+            # total_mb is optional (older callers omit it); the rest are not.
+            if not isinstance(mem, dict):
+                raise ValueError("memory reader returned an invalid result")
+            for key in ("available_mb", "total_mb", "swap_total_mb", "swap_free_mb"):
+                if key == "total_mb" and key not in mem:
+                    continue
+                if not _is_finite_non_negative(mem.get(key)):
+                    raise ValueError(f"memory figure {key} is invalid")
         except Exception:
             self.reset()
             raise
@@ -319,9 +359,17 @@ class Autoscaler:
                 brakes.append("ram")
         load1 = None
         if a.get("max_load") is not None:
-            load1 = self.loadavg()
-            if load1 is not None and load1 > a["max_load"]:
-                brakes.append("load")
+            raw_load = self.loadavg()
+            if raw_load is not None:
+                if not _is_finite_non_negative(raw_load):
+                    # Fail closed: an unreadable-as-a-number load (nan/inf/
+                    # negative/bool) engages the brake instead of disabling
+                    # it. load1 stays None so the decision stays valid JSON.
+                    brakes.append("load")
+                else:
+                    load1 = raw_load
+                    if load1 > a["max_load"]:
+                        brakes.append("load")
         recent_rate_limits = None
         if a.get("rate_limit_brake") is not None:
             recent_rate_limits = self.store.recent_rate_limits(

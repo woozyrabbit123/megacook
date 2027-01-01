@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -96,14 +97,88 @@ def sanitize_job_spec(job):
     return job
 
 
-def _validate_checkpoint(data, path) -> dict:
+KNOWN_STATUSES = ACTIVE_STATUSES + RESUMABLE_STATUSES + TERMINAL_STATUSES
+
+
+def _is_finite_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _is_nonneg_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _validate_checkpoint(data, path, expected_job_id=None) -> dict:
+    """Strict schema check; any violation is corrupt (quarantine), never a
+    raw ValueError/TypeError escaping into recovery/summary/prune.
+
+    Fields written by every checkpoint producer are validated when present;
+    optional fields may be absent (minimal records) but never malformed.
+    Unknown extra fields are tolerated for forward compatibility within v1.
+    """
+    def corrupt(reason):
+        raise CheckpointError(f"corrupt checkpoint {path}: {reason}")
+
     if not isinstance(data, dict):
-        raise CheckpointError(f"corrupt checkpoint {path}: not an object")
+        corrupt("not an object")
     version = data.get("version")
-    if version != VERSION:
+    if type(version) is not int or version != VERSION:
         raise CheckpointError(
             f"unsupported checkpoint version {version!r} in {path} "
             f"(expected {VERSION}); refusing to resume")
+    job_id = data.get("job_id")
+    if not isinstance(job_id, str) or not job_id:
+        corrupt("missing job_id")
+    if expected_job_id is not None and job_id != expected_job_id:
+        corrupt(f"job_id {job_id!r} does not match {expected_job_id!r}")
+    if data.get("status") not in KNOWN_STATUSES:
+        corrupt(f"unknown status {data.get('status')!r}")
+    for field in ("created_at", "updated_at", "heartbeat_at"):
+        if field in data and not (_is_finite_number(data[field])
+                                  and data[field] >= 0):
+            corrupt(f"{field} is not a finite non-negative number")
+    for field in ("steps", "attempt_index", "resume_count"):
+        if field in data and not _is_nonneg_int(data[field]):
+            corrupt(f"{field} is not a non-negative int")
+    if "attempts" in data:
+        if not isinstance(data["attempts"], list) or not all(
+                isinstance(a, dict) for a in data["attempts"]):
+            corrupt("attempts is not a list of objects")
+    if "tokens" in data:
+        tokens = data["tokens"]
+        if not isinstance(tokens, dict) or not all(
+                _is_finite_number(v) and v >= 0 for v in tokens.values()):
+            corrupt("tokens is not an object of finite non-negative numbers")
+    owner = data.get("owner")
+    if owner is not None:
+        if not isinstance(owner, dict):
+            corrupt("owner is not an object")
+        pid = owner.get("pid")
+        if pid is not None and not (_is_nonneg_int(pid) and pid > 0):
+            corrupt("owner pid is not a positive int")
+        start = owner.get("start")
+        if start is not None and not _is_nonneg_int(start):
+            corrupt("owner start is not a non-negative int")
+        instance = owner.get("instance")
+        if instance is not None and not isinstance(instance, str):
+            corrupt("owner instance is not a string")
+    child_pid = data.get("child_pid")
+    if child_pid is not None and not (_is_nonneg_int(child_pid) and child_pid > 0):
+        corrupt("child_pid is not a positive int")
+    child_start = data.get("child_start")
+    if child_start is not None and not _is_nonneg_int(child_start):
+        corrupt("child_start is not a non-negative int")
+    for field in ("prompt_sha256", "model", "workdir", "session_id",
+                  "answer", "error", "run_id"):
+        value = data.get(field)
+        if value is not None and not isinstance(value, str):
+            corrupt(f"{field} is not a string")
+    if "resumed" in data and not isinstance(data["resumed"], bool):
+        corrupt("resumed is not a bool")
+    record = data.get("record")
+    if record is not None and not isinstance(record, dict):
+        corrupt("record is not an object")
     return data
 
 
@@ -281,7 +356,7 @@ class CheckpointStore:
             data = json.loads(raw)
         except ValueError as e:
             raise CheckpointError(f"corrupt checkpoint {path}: {e}") from e
-        return _validate_checkpoint(data, path)
+        return _validate_checkpoint(data, path, expected_job_id=job_id)
 
     def _quarantine_path(self, path: Path, *, reason: str = "corrupt") -> Path | None:
         """Move one unreadable checkpoint aside (0600) and return its new path."""
@@ -350,11 +425,31 @@ class CheckpointStore:
         return payload
 
     def load_job(self, job_id: str) -> dict | None:
+        """Job spec, or None only when no spec exists.
+
+        A present-but-corrupt spec raises CheckpointError instead of looking
+        missing, so save_job/claim never silently overwrite it (losing the
+        resolved prompt); the corrupt file is left in place for inspection.
+        """
+        path = self.job_path(job_id)
         try:
-            data = json.loads(self.job_path(job_id).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return None
-        return data if isinstance(data, dict) else None
+        except OSError as e:
+            raise CheckpointError(f"cannot read job spec {path}: {e}") from e
+        try:
+            data = json.loads(raw)
+        except ValueError as e:
+            raise CheckpointError(f"corrupt job spec {path}: {e}") from e
+        if not isinstance(data, dict):
+            raise CheckpointError(f"corrupt job spec {path}: not an object")
+        spec_job_id = data.get("job_id")
+        if spec_job_id is not None and spec_job_id != job_id:
+            raise CheckpointError(
+                f"corrupt job spec {path}: job_id {spec_job_id!r} does not "
+                f"match {job_id!r}")
+        return data
 
     def claim(self, job: dict, owner: dict, *, now: float | None = None,
               fresh: bool = False) -> dict:
@@ -378,6 +473,7 @@ class CheckpointStore:
                 log.error("quarantined unreadable checkpoint for %s -> %s: %s",
                           job_id, dest, e)
                 raise CheckpointError(f"{e} (quarantined to {dest})") from e
+            self.load_job(job_id)  # corrupt spec fails loudly, never overwritten
             if fresh or cp is None or cp.get("status") in TERMINAL_STATUSES:
                 cp = {
                     "version": VERSION, "job_id": job_id, "status": "claimed",
@@ -429,8 +525,10 @@ class CheckpointStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 _validate_checkpoint(data, path)
-                if not isinstance(data.get("job_id"), str):
-                    raise CheckpointError(f"corrupt checkpoint {path}: missing job_id")
+                if checkpoint_key(data["job_id"]) + ".json" != path.name:
+                    raise CheckpointError(
+                        f"corrupt checkpoint {path}: job_id "
+                        f"{data['job_id']!r} does not match its file")
             except (OSError, ValueError, CheckpointError) as e:
                 job_id = self._job_id_from_spec(path)
                 dest = self._quarantine_path(path, reason="corrupt")
@@ -457,8 +555,11 @@ class CheckpointStore:
 
     def prune(self, keep_terminal: int = 500) -> int:
         """Drop the oldest terminal checkpoints beyond ``keep_terminal``."""
+        if not _is_nonneg_int(keep_terminal):
+            raise ValueError(
+                f"keep_terminal must be a non-negative int, got {keep_terminal!r}")
         terminal = [cp for cp in self.all_checkpoints() if cp.get("status") in TERMINAL_STATUSES]
-        excess = len(terminal) - max(0, int(keep_terminal))
+        excess = len(terminal) - keep_terminal
         if excess <= 0:
             return 0
         removed = 0

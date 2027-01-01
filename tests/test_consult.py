@@ -216,14 +216,18 @@ def test_ledger_append_record_outcome_and_hit_rates(tmp_path):
 
 
 def test_ledger_unverified_proposal_is_not_a_hit(tmp_path):
-    # validate_row refuses this combination outright; if a raw row carries it anyway,
-    # hit-rate counting must still refuse to call it a hit.
+    # validate_row refuses this combination outright; a raw on-disk row carrying
+    # it anyway is corrupt (#274): loading/reporting fail closed with UsageError
+    # instead of counting it either way.
     with pytest.raises(UsageError):
         ledger.validate_row(_row(id="c1", result="verified-proposal", verified=False))
     path = tmp_path / "ledger.jsonl"
     path.write_text(json.dumps(_row(id="c1", result="verified-proposal", verified=False)) + "\n",
                     encoding="utf-8")
-    assert ledger.hit_rates(ledger.load_rows(path))["grok"]["hits"] == 0
+    with pytest.raises(UsageError, match=r":1: .*requires verified=true"):
+        ledger.load_rows(path)
+    with pytest.raises(UsageError, match="requires verified=true"):
+        ledger.hit_rates([_row(id="c1", result="verified-proposal", verified=False)])
 
 
 def test_ledger_append_creates_a_0600_file(tmp_path):

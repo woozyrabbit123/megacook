@@ -500,6 +500,37 @@ def main(argv=None):
     vcheck = vsub.add_parser("check", help="verify spec.md acceptance checks map to tests and "
                                             "the DAG waves have no file conflicts")
     vcheck.add_argument("dir", help="vibe run directory to check")
+    vbuild = vsub.add_parser("build", help="execute a vibe plan: parallel sandboxed task "
+                                            "waves into a dedicated local branch, with resume")
+    vbuild.add_argument("dir", help="vibe plan directory (spec.md + dag.json)")
+    vbuild.add_argument("--repo", required=True,
+                        help="clean git repository to build in (never modified in place)")
+    vbuild.add_argument("--branch", help="dedicated local integration branch "
+                                         "(default: vibe-build/<plan>-<hash>)")
+    vbuild.add_argument("--max-parallel", type=int, default=4,
+                        help="maximum tasks running at once within a wave (default 4)")
+    vbuild.add_argument("--retries", type=int, default=1,
+                        help="bounded retries per task after a failed test or merge "
+                             "conflict (default 1)")
+    vbuild.add_argument("--worker-cmd", default=None,
+                        help="run this command with the task prompt as last argument "
+                             "instead of the free opencode worker (still sandboxed)")
+    vbuild.add_argument("--model", action="append", default=None,
+                        help="opencode/<free-model> to use, repeatable")
+    vbuild.add_argument("--timeout", type=float, default=900.0,
+                        help="per worker run timeout in seconds")
+    vbuild.add_argument("--test-timeout", type=float, default=900.0,
+                        help="per declared-test timeout in seconds")
+    vbuild.add_argument("--work-root", default=None,
+                        help="where task/integration worktrees live "
+                             "(default: <plan-dir>/.vibe-build)")
+    vbuild.add_argument("--kill-switch-path", default=None,
+                        help="kill-switch file to honour in addition to the system "
+                             "and user-layout switches")
+    vbuild.add_argument("--json", action="store_true", help="print the build report as JSON")
+    vstatus = vsub.add_parser("status", help="show vibe build state for a plan directory")
+    vstatus.add_argument("dir", help="vibe plan directory")
+    vstatus.add_argument("--json", action="store_true", help="print status as JSON")
 
     batch = sub.add_parser("batch", help="resumable batch/document processing via the loopback router")
     bsub = batch.add_subparsers(dest="batch_command", required=True)

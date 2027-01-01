@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -30,8 +31,21 @@ def check_autoscaler(cfg, store, now=None):
         return {"ok": False, "status": "missing"}
     try:
         data = json.loads(raw)
-        ts = float(data["timestamp"])
-    except (TypeError, ValueError, KeyError):
+        stamp = data["timestamp"]
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+            raise ValueError("timestamp is not a number")
+        ts = float(stamp)
+        now = float(now)
+        stale = float(stale)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return {"ok": False, "status": "invalid"}
+    # Fail closed on an untrustworthy clock reading: a NaN/Infinity or
+    # future timestamp (corrupt state, clock stepped backwards) would make
+    # the staleness comparison False forever, so the watchdog would keep
+    # pinging for a hung autoscaler.  Config validation already requires a
+    # finite stale threshold; re-checking keeps direct callers honest too.
+    if not (math.isfinite(ts) and math.isfinite(now)
+            and math.isfinite(stale) and stale >= 0 and ts <= now):
         return {"ok": False, "status": "invalid"}
     if now - ts > stale:
         return {"ok": False, "status": "stale", "age_seconds": now - ts}

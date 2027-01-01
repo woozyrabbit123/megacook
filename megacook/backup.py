@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -711,3 +713,101 @@ def verify(cfg, snap=None, dest_dir=None) -> dict:
     finally:
         if cleanup:
             shutil.rmtree(dest, ignore_errors=True)
+
+
+def _snapshot_size(snap: Path) -> int:
+    total = 0
+    for name in ("megacook.sqlite3", "config.toml", "SHA256SUMS", MARKER):
+        path = snap / name
+        if _regular_file(path):
+            try:
+                total += path.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def backup_status(cfg, limit=20, now=None) -> dict:
+    """Read-only inventory of good backup snapshots, newest first.
+
+    Only snapshots that pass the same integrity/manifest checks as
+    list_backups are counted, so a corrupt or partial directory is never
+    presented as a usable backup. Nothing is written or restored.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise BackupError("backup list limit must be an integer between 1 and 1000")
+    now = time.time() if now is None else now
+    snaps = list_backups(cfg)
+    entries = []
+    for snap in reversed(snaps[-limit:]):
+        match = _SNAPSHOT_NAME.match(snap.name)
+        if match:
+            mtime = datetime.strptime(
+                match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+        else:
+            try:
+                mtime = snap.stat().st_mtime
+            except OSError:
+                mtime = now
+        entries.append({
+            "name": snap.name,
+            "path": str(snap),
+            "age_seconds": max(0, int(now - mtime)),
+            "size_bytes": _snapshot_size(snap),
+            "has_manifest": _regular_file(snap / "SHA256SUMS"),
+        })
+    return {
+        "dir": str(backup_dir(cfg)),
+        "keep": cfg["backup"].get("keep"),
+        "count": len(snaps),
+        "newest": snaps[-1].name if snaps else None,
+        "oldest": snaps[0].name if snaps else None,
+        "snapshots": entries,
+    }
+
+
+def render_backup_status(status: dict) -> str:
+    if not status["count"]:
+        return f"no backups in {status['dir']} (keep={status['keep']})"
+    lines = [f"{status['count']} backup(s) in {status['dir']} (keep={status['keep']}), newest first:"]
+    for entry in status["snapshots"]:
+        manifest = "manifest" if entry["has_manifest"] else "no-manifest"
+        lines.append(
+            f"  {entry['name']}  age={entry['age_seconds']}s  "
+            f"size={entry['size_bytes']}B  {manifest}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python3 -m megacook.backup",
+        description="Inspect megacook backup snapshots (read-only).")
+    sub = ap.add_subparsers(dest="command", required=True)
+    listing = sub.add_parser("list", help="list good backup snapshots, newest first")
+    listing.add_argument("--config", default=None, help="config.toml path")
+    listing.add_argument("--dir", default=None,
+                         help="backups directory (skips config loading)")
+    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--json", action="store_true", help="print JSON")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.dir:
+            cfg = {"backup": {"dir": args.dir, "keep": None}}
+        else:
+            from .config import load
+            cfg = load(args.config)
+        status = backup_status(cfg, limit=args.limit)
+    except (BackupError, OSError, ValueError) as exc:
+        print(f"backup: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(status, indent=1, sort_keys=True))
+    else:
+        print(render_backup_status(status))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

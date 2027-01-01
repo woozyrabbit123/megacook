@@ -975,6 +975,28 @@ def kill_switch_any(cfg=None) -> bool:
     return kill_switch_active(USER_KILL_SWITCH)
 
 
+def kill_switch_any_paths(paths=None) -> bool:
+    """True when any of ``paths`` (str/tuple/list/None) or a default switch is on.
+
+    The base case is unconditional: ``kill_switch_any(None)`` (env, system
+    and user paths) is always checked first, so an empty/None path set can
+    never skip those checks.  Extra paths only ever add to the OR.
+    """
+    if kill_switch_any(None):
+        return True
+    if not paths:
+        return False
+    if isinstance(paths, (str, os.PathLike)):
+        paths = (paths,)
+    flat = []
+    for p in paths:
+        if isinstance(p, (tuple, list)):
+            flat.extend(q for q in p if q)
+        elif p:
+            flat.append(p)
+    return any(kill_switch_active(p) for p in flat)
+
+
 def kill_switch_on(cfg) -> bool:
     path = (cfg.get("security") or {}).get("kill_switch_path")
     env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()

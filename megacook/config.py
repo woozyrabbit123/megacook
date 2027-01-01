@@ -812,6 +812,19 @@ def load(path=None) -> dict:
     return cfg
 
 
+def load_optional() -> dict | None:
+    """load(), but None when no config is installed at the default path.
+
+    An explicitly configured MEGACOOK_CONFIG that is missing, and any
+    other load failure (unparseable, unsafe permissions, invalid), still
+    raise: callers gating on security.kill_switch_path must fail closed
+    rather than silently drop the operator's custom path.
+    """
+    if not os.environ.get("MEGACOOK_CONFIG") and not config_path().exists():
+        return None
+    return load()
+
+
 def state_dir(cfg) -> Path:
     server = cfg.get("server") if isinstance(cfg, dict) else None
     raw = server.get("state_dir") if isinstance(server, dict) else None

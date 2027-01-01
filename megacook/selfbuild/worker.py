@@ -13,6 +13,7 @@ scripted worker.
 """
 from __future__ import annotations
 
+import inspect
 import os
 import signal
 import subprocess
@@ -20,7 +21,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..privacy import kill_switch_any
+from ..privacy import kill_switch_any_paths
 from ..opencode_workers import (
     DEFAULT_MODEL_PRIORITY,
     RATE_LIMIT_RE,
@@ -71,14 +72,13 @@ class WorkerResult:
         }
 
 
-def _kill_switch_refusal(model: str, path: str | None) -> WorkerResult | None:
+def _kill_switch_refusal(model: str, path=None) -> WorkerResult | None:
     """A refusal result when the kill switch is on, else None.
 
-    ``path`` is the configured ``security.kill_switch_path``; None falls back to
-    the env/user/system paths.
+    ``path`` is a configured kill-switch path or tuple of paths; every one
+    is ORed with the env/user/system base checks (empty/None included).
     """
-    cfg = {"security": {"kill_switch_path": path}} if path else None
-    if not kill_switch_any(cfg):
+    if not kill_switch_any_paths(path):
         return None
     return WorkerResult(model=model, ok=False, rc=None, seconds=0.0,
                         error="kill switch is active: refusing to run a worker")
@@ -114,7 +114,7 @@ class OpencodeCodeWorker:
 
     def __init__(self, *, models=None, binary: str = "opencode", timeout: float = 900.0,
                  sandbox: bool = True, home=None, auth_file=None, bwrap: str = "bwrap",
-                 kill_switch_path: str | None = None):
+                 kill_switch_path: str | tuple[str, ...] | None = None):
         self.models = list(models or DEFAULT_MODELS)
         if not self.models:
             raise WorkerError("no worker models configured")
@@ -165,9 +165,11 @@ class OpencodeCodeWorker:
         return env
 
     # -- one run ---------------------------------------------------------
-    def run(self, prompt: str, *, workdir, model: str | None = None) -> WorkerResult:
+    def run(self, prompt: str, *, workdir, model: str | None = None,
+            kill_switch_path=None) -> WorkerResult:
         model = model or self.models[0]
-        refusal = _kill_switch_refusal(model, self.kill_switch_path)
+        refusal = _kill_switch_refusal(
+            model, (self.kill_switch_path, kill_switch_path))
         if refusal is not None:
             return refusal
         if not isinstance(prompt, str) or not prompt.strip():
@@ -212,7 +214,8 @@ class OpencodeCodeWorker:
             timed_out=timed_out, sandboxed=self.sandbox,
         )
 
-    def run_with_failover(self, prompt: str, *, workdir, rotate: int = 0) -> WorkerResult:
+    def run_with_failover(self, prompt: str, *, workdir, rotate: int = 0,
+                          kill_switch_path=None) -> WorkerResult:
         """Try the models in order (starting at ``rotate``) until one answers.
 
         The Zen free tier is a per-IP bucket shared by every model on the rig,
@@ -221,12 +224,19 @@ class OpencodeCodeWorker:
         last: WorkerResult | None = None
         total_seconds = 0.0
         tokens: dict = {}
-        refusal = _kill_switch_refusal(self.models[0], self.kill_switch_path)
+        refusal = _kill_switch_refusal(
+            self.models[0], (self.kill_switch_path, kill_switch_path))
         if refusal is not None:
             return refusal
         for i in range(len(self.models)):
             model = self.models[(rotate + i) % len(self.models)]
-            res = self.run(prompt, workdir=workdir, model=model)
+            # Tolerate monkeypatched/legacy run() without the parameter;
+            # the refusal check above already ORed the per-job path.
+            if "kill_switch_path" in inspect.signature(self.run).parameters:
+                res = self.run(prompt, workdir=workdir, model=model,
+                               kill_switch_path=kill_switch_path)
+            else:
+                res = self.run(prompt, workdir=workdir, model=model)
             total_seconds += res.seconds
             if res.ok:
                 res.seconds = round(total_seconds, 3)
@@ -250,7 +260,7 @@ class CommandWorker:
 
     def __init__(self, worker_cmd, *, timeout: float = 900.0, sandbox: bool = True,
                  home=None, extra_args=(), bwrap: str = "bwrap",
-                 kill_switch_path: str | None = None):
+                 kill_switch_path: str | tuple[str, ...] | None = None):
         if isinstance(worker_cmd, str):
             worker_cmd = [worker_cmd]
         self.worker_cmd = [str(p) for p in worker_cmd]
@@ -273,8 +283,10 @@ class CommandWorker:
         return bwrap_argv(inner, workdir=workdir, home=self.home, ro_files=ro_files,
                           bwrap=self.bwrap)
 
-    def run_with_failover(self, prompt: str, *, workdir, rotate: int = 0) -> WorkerResult:
-        refusal = _kill_switch_refusal(self.models[0], self.kill_switch_path)
+    def run_with_failover(self, prompt: str, *, workdir, rotate: int = 0,
+                          kill_switch_path=None) -> WorkerResult:
+        refusal = _kill_switch_refusal(
+            self.models[0], (self.kill_switch_path, kill_switch_path))
         if refusal is not None:
             return refusal
         if not isinstance(prompt, str) or not prompt.strip():

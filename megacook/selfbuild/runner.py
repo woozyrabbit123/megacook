@@ -20,6 +20,7 @@ refusing the change).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -30,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..privacy import kill_switch_any
+from ..privacy import kill_switch_any_paths
 from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
 from .sandbox import SANDBOX_PATH, bwrap_argv, sandbox_available
 from .worker import WorkerError
@@ -68,7 +69,7 @@ class BuildConfig:
     git_email: str = "selfbuild@localhost"
     max_artifact_chars: int = 20000    # cap on the diff handed to the security gate
     notify = None                      # callable(str) for progress lines
-    kill_switch_path: str | None = None  # security.kill_switch_path to honour (None: defaults only)
+    kill_switch_path: str | tuple[str, ...] | None = None  # path(s) to honour, ORed (None: defaults only)
 
 
 def default_secgate_cmd() -> tuple:
@@ -470,11 +471,12 @@ def _say(cfg: BuildConfig, msg: str) -> None:
 
 
 def _kill_switch_active(cfg: BuildConfig | None) -> bool:
-    """Kill-switch check that honours a configured path when one is given."""
-    path = getattr(cfg, "kill_switch_path", None)
-    if path:
-        return kill_switch_any({"security": {"kill_switch_path": path}})
-    return kill_switch_any()
+    """Kill-switch check honouring every configured path (OR, never replace).
+
+    An empty/None path set still runs the unconditional env/system/user
+    base check inside kill_switch_any_paths.
+    """
+    return kill_switch_any_paths(getattr(cfg, "kill_switch_path", None))
 
 
 def run_rounds(job: dict, store: JobStore, cfg: BuildConfig, worker) -> bool:
@@ -498,7 +500,19 @@ def run_rounds(job: dict, store: JobStore, cfg: BuildConfig, worker) -> bool:
         prompt = build_prompt(job, rnd, failure_tail, cfg.test_cmd)
         store.event(job, "round_start", round=rnd)
         _say(cfg, f"{job['id']} round {rnd}/{job['max_rounds']}: worker running")
-        res = worker.run_with_failover(prompt, workdir=wt, rotate=rnd - 1)
+        # Pass the per-job path(s) explicitly when the worker supports it:
+        # no mutation of shared worker state, so no cross-job leak and no
+        # concurrent-reuse race.  Legacy workers without the parameter are
+        # still gated by the _kill_switch_active(cfg) check above each round
+        # plus their own kill_switch_path check.
+        _params = inspect.signature(worker.run_with_failover).parameters
+        if "kill_switch_path" in _params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in _params.values()):
+            res = worker.run_with_failover(
+                prompt, workdir=wt, rotate=rnd - 1,
+                kill_switch_path=getattr(cfg, "kill_switch_path", None))
+        else:
+            res = worker.run_with_failover(prompt, workdir=wt, rotate=rnd - 1)
         changed = changed_files(wt)
         attempt = {
             "round": rnd,
@@ -866,10 +880,9 @@ def run_job(job: dict, store: JobStore, cfg: BuildConfig, worker, *,
     if _kill_switch_active(cfg):
         park(job, store, "kill switch is active: refusing to run this job")
         return job
-    path = getattr(cfg, "kill_switch_path", None)
-    if path and hasattr(worker, "kill_switch_path"):
-        # The worker honours the same configured switch path as the runner.
-        worker.kill_switch_path = path
+    # worker.kill_switch_path is deliberately NOT mutated here: run_rounds
+    # passes cfg's path(s) explicitly per call, so a reused/concurrent
+    # worker can neither leak nor lose a job's kill-switch path.
     try:
         if job["stage"] == "queued":
             wt = prepare_worktree(job, store, cfg)

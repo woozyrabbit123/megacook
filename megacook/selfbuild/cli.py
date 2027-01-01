@@ -109,16 +109,23 @@ def config_from_args(args) -> BuildConfig:
     gates = tuple(g.strip() for g in (args.gates or "").split(",") if g.strip())
     secgate_cmd = tuple(shlex.split(args.secgate_cmd)) if getattr(args, "secgate_cmd", None) else ()
     pr_repo = None if getattr(args, "no_pr", False) else getattr(args, "pr_repo", None)
-    kill_switch_path = getattr(args, "kill_switch_path", None)
-    if not kill_switch_path:
-        # No --kill-switch-path on the command line: honour the configured
-        # security.kill_switch_path so a switch at the operator's path stops
-        # the build without every caller having to pass the flag.
-        try:
-            from .. import config as _config
-            kill_switch_path = (_config.load().get("security") or {}).get("kill_switch_path")
-        except Exception:
-            kill_switch_path = None
+    # --kill-switch-path ADDS to the configured security.kill_switch_path,
+    # never replaces it (help text: "also honour").  Always load the
+    # configured path and union the two.  No config at the default path is benign
+    # (no config => no custom path; env/user/system defaults still apply),
+    # but any other load failure fails closed: proceeding could silently
+    # drop the operator's custom kill-switch path.
+    flag_path = getattr(args, "kill_switch_path", None)
+    try:
+        from .. import config as _config
+        loaded = _config.load_optional()
+        configured = ((loaded or {}).get("security") or {}).get("kill_switch_path")
+    except Exception as e:
+        raise OSError(
+            f"cannot load config to determine kill_switch_path; "
+            f"refusing to run ungated: {e}") from e
+    kill_switch_path = tuple(
+        dict.fromkeys(p for p in (configured, flag_path) if p)) or None
     cfg = BuildConfig(
         repo=repo, base=args.base, base_branch=args.base_branch,
         test_cmd=args.test_cmd, max_rounds=args.max_rounds, stuck_after=args.stuck_after,

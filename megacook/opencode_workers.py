@@ -659,6 +659,20 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     ``$HOME`` and a cleared environment; if bwrap is unavailable the job fails
     closed instead of running with the host home directory readable.
     """
+    if cfg is None:
+        # Lazy-load so a direct caller still honours the configured
+        # security.kill_switch_path.  No config at the default path is benign
+        # (defaults only); any other load failure fails closed rather than running
+        # without knowing the operator's custom path.
+        try:
+            from . import config as _config
+            cfg = _config.load_optional()
+        except Exception as e:
+            return WorkerResult(
+                model=model, success=False, rc=None, seconds=0.0,
+                error=f"kill switch check failed: cannot load config ({e}); "
+                      f"refusing to run a worker",
+                started=time.time())
     if kill_switch_any(cfg):
         return WorkerResult(model=model, success=False, rc=None, seconds=0.0,
                             error="kill switch is active: refusing to run a worker",

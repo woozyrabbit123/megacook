@@ -18,7 +18,7 @@ _REAP_TIMEOUT_SECONDS = 5.0
 MAX_HOOK_TIMEOUT_SECONDS = 3600.0
 
 
-def _valid_timeout(timeout) -> bool:
+def valid_hook_timeout(timeout) -> bool:
     # Bounds first: math.isfinite(10**400) raises OverflowError, while the
     # comparison short-circuits huge ints, NaN and infinities safely.
     return (not isinstance(timeout, bool)
@@ -37,7 +37,7 @@ def kill_and_reap(proc, reap_timeout=None) -> None:
     An invalid reap timeout falls back to the bounded default: it must
     never skip the kill/reap or raise raw from communicate().
     """
-    if not _valid_timeout(reap_timeout):
+    if not valid_hook_timeout(reap_timeout):
         reap_timeout = _REAP_TIMEOUT_SECONDS
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -120,7 +120,7 @@ def run_command(command, timeout, env=None, extra=None, hide=None):
     """
     if command in ("", None, []):
         return None
-    if not _valid_timeout(timeout):
+    if not valid_hook_timeout(timeout):
         raise ValueError(
             f"hook timeout must be a finite number in (0, "
             f"{MAX_HOOK_TIMEOUT_SECONDS:g}] seconds, got {timeout!r}")
@@ -177,7 +177,7 @@ def plan_command(command, timeout, env=None, extra=None, hide=None) -> dict:
         return {"would_run": False, "reason": "empty command", "argv": None,
                 "shell": None, "timeout": timeout, "env_names": [],
                 "extra_names": [], "hidden_names": []}
-    if not _valid_timeout(timeout):
+    if not valid_hook_timeout(timeout):
         raise ValueError(
             f"hook timeout must be a finite number in (0, "
             f"{MAX_HOOK_TIMEOUT_SECONDS:g}] seconds, got {timeout!r}")

@@ -34,10 +34,28 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b"),
      "JSON Web Token"),
     ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"), "Bearer token"),
+    # The keyword must be the final component of the name: a plain \b anchor
+    # misses the normal env/config shapes (MYSQL_PASSWORD=..., STRIPE_SECRET_KEY=...)
+    # because "_" is a word character, misses quoted JSON keys
+    # ({"password": "..."}) because the closing quote precedes the colon, and
+    # misses camelCase (dbPassword).  Prefix components are bounded so a long
+    # line cannot make the scan backtrack, and a keyword that is not final
+    # (password_hint, token_count) is not a credential assignment.
     ("credential-assignment", re.compile(
-        r"(?i)\b(?:password|passwd|pwd|passphrase|api[_-]?key|apikey|secret(?:[_-]?key)?"
-        r"|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\s*[:=]\s*"
-        r"[\"']?([^\s\"']{3,})"), "literal password / secret assignment"),
+        r"(?i)(?<![A-Za-z0-9$])"
+        r"((?:[A-Za-z0-9]{1,32}[_.-]){0,4}"
+        r"(?:password|passwd|passphrase|pwd|api[_-]?key|apikey"
+        r"|secret[_-]?access[_-]?key|secret(?:[_-]?key)?"
+        r"|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)"
+        r"(?:[_.-](?:hash|digest))?"
+        r"|(?:[A-Za-z0-9]{1,32}[_.-]){1,4}token"
+        # Bare PASS is only a credential in env-style caps (DB_PASS=...);
+        # lowercase *_pass is ordinary code (retry_pass=..., checks_pass).
+        r"|(?-i:(?:[A-Z][A-Z0-9]{0,31}[_.-]){1,4}PASS)"
+        r"|(?-i:[a-z][a-z0-9]{0,31}(?:Password|Passwd|Passphrase|Pass|Secret|ApiKey"
+        r"|AccessToken|AuthToken|PrivateKey|Token)))"
+        r"\s*[\"']?\s*[:=]\s*[\"']?([^\s\"']{3,})"),
+     "literal password / secret assignment"),
     ("national-insurance", re.compile(
         r"\b[A-Za-z]{2}[\s-]?\d{2}[\s-]?\d{2}[\s-]?\d{2}[\s-]?[A-Da-d]\b"),
      "UK National Insurance number"),
@@ -77,16 +95,36 @@ class Finding:
         return f"{self.label} (rule {self.rule}, line {self.line}{where})"
 
 
-def _looks_like_code_value(value: str) -> bool:
+def _looks_like_code_value(value: str, name: str = "") -> bool:
     v = value.strip()
     if not v:
         return True
+    core = v.rstrip(",;}]")
+    # A self-reference ({"node_token": node_token}, self.llm_token = llm_token)
+    # or an angle-bracket placeholder (join_token=<redacted>) carries no secret.
+    if name and (re.search(r"[_.-]", name) or re.search(r"[A-Z]", name[1:])):
+        if core in {name, name.rsplit(".", 1)[-1], re.split(r"[_.-]", name)[-1]}:
+            return True
+    if re.fullmatch(r"<[^<>\s]{1,64}>", core):
+        return True
+    # A function call (node_token=getattr(args, ...)) or a documentation
+    # placeholder (join_token=..., "OPENAI_API_KEY": key) is code, not a literal.
+    if re.match(r"[A-Za-z_][A-Za-z0-9_.]*\(", v):
+        return True
+    if core.lower() in {"...", "…", "key", "token", "changeme", "change-me"}:
+        return True
+    # A crypt/bcrypt hash starts with "$" like an env placeholder, but it is
+    # credential material, not a reference to one.
+    if re.match(r"\$(?:2[aby]|5|6)\$", v):
+        return False
     if v.startswith(_CODE_PREFIXES):
         return True
     # An env-var style placeholder is not a secret.
     if re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", v):
         return True
-    if v.lower() in {"none", "null", "nil", "true", "false", "unset"}:
+    # Trailing JSON/YAML punctuation rides along on an unquoted placeholder
+    # ({"password": null}); it does not turn the placeholder into a secret.
+    if v.lower().rstrip(",;}]") in {"none", "null", "nil", "true", "false", "unset"}:
         return True
     return False
 
@@ -98,8 +136,7 @@ def scan(text: str) -> list[Finding]:
         for rule, pattern, label in _RULES:
             for match in pattern.finditer(line):
                 if rule == "credential-assignment":
-                    value = match.group(1) if match.groups() else ""
-                    if _looks_like_code_value(value):
+                    if _looks_like_code_value(match.group(2), match.group(1)):
                         continue
                 findings.append(Finding(rule=rule, line=lineno, label=label))
                 break  # one finding per rule per line is enough to refuse
@@ -118,8 +155,7 @@ def redact(text: str) -> str:
         for rule, pattern, label in _RULES:
             def _sub(match, rule=rule, label=label):
                 if rule == "credential-assignment":
-                    value = match.group(1) if match.groups() else ""
-                    if _looks_like_code_value(value):
+                    if _looks_like_code_value(match.group(2), match.group(1)):
                         return match.group(0)
                 return f"[redacted: {label}]"
             line = pattern.sub(_sub, line)

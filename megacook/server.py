@@ -135,6 +135,14 @@ class ConfigWatcher(threading.Thread):
         must never block the poll loop, and an unbounded read would). Metadata is
         taken with fstat on the same descriptor as the bytes so a poll can never
         pair one file's stat with another file's content.
+
+        The fingerprint is identity, size, mode and content digest only.
+        mtime/ctime are deliberately excluded: the digest already detects
+        every content change (even same-size with a restored mtime), mode
+        covers the not-writable trust check, and timestamps change without
+        any reload-relevant change — a touch, or a chmod to the existing
+        mode by permission/ACL sync — which made an unchanged config
+        spuriously reload on the next poll.
         """
         fd = -1
         try:
@@ -151,8 +159,7 @@ class ConfigWatcher(threading.Thread):
             if len(data) > MAX_WATCH_BYTES:
                 return None
             digest = hashlib.sha256(data).hexdigest()
-            return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
-                    st.st_mode, digest)
+            return (st.st_ino, st.st_size, st.st_mode, digest)
         except OSError:
             return None
         finally:

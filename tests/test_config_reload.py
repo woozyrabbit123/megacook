@@ -115,7 +115,7 @@ def test_watcher_fingerprint_covers_content_and_mode(tmp_path, router, cfg):
     before = watcher._stat()
     assert isinstance(before[-1], str) and len(before[-1]) == 64  # sha256 hex
 
-    # Same size and restored mtime: only the content digest and ctime tell them apart.
+    # Same size and restored mtime: only the content digest tells them apart.
     st = os.stat(p)
     text = p.read_text().replace("max_attempts_per_task = 6", "max_attempts_per_task = 3", 1)
     unlock(p)
@@ -135,7 +135,7 @@ def test_watcher_fingerprint_covers_content_and_mode(tmp_path, router, cfg):
     os.chmod(p, 0o440)
     after_mode = watcher._stat()
     assert after_mode != sig
-    assert after_mode[4] != sig[4]  # st_mode itself is in the tuple
+    assert after_mode[2] != sig[2]  # st_mode itself is in the tuple
 
 
 def test_watcher_stat_refuses_fifo_without_blocking(tmp_path, router, cfg):

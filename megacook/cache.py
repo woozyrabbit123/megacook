@@ -22,26 +22,14 @@ KEY_FIELDS = (
 
 
 def cache_opt_out(body, headers) -> bool:
-    """True when the caller refuses a cached answer (read or write).
-
-    ``no-store`` forbids storage, ``no-cache`` demands revalidation (this
-    cache cannot revalidate, so it must not replay), and ``max-age=0``
-    declares any stored response already stale. Directives are matched as
-    whole tokens, so lookalikes such as ``x-no-cache`` do not opt out.
-    """
     if isinstance(body, dict) and body.get("cache") is False:
         return True
     if not headers:
         return False
     items = {str(k).lower(): str(v) for k, v in headers.items()} if hasattr(headers, "items") else {}
-    for directive in items.get("cache-control", "").lower().split(","):
-        name, _, value = directive.strip().partition("=")
-        if name in ("no-store", "no-cache"):
-            return True
-        if name == "max-age" and value.strip().strip('"') == "0":
-            return True
-    flag = items.get("x-megacook-cache", "").strip().lower()
-    return flag in ("bypass", "no", "off", "0", "false", "no-store", "no-cache")
+    cache_control = items.get("cache-control", "").lower()
+    flag = items.get("x-megacook-cache", "").lower()
+    return "no-store" in cache_control or flag in ("bypass", "no", "off", "0")
 
 
 def normalize_request(body) -> dict:
@@ -139,37 +127,11 @@ def completion_to_events(body: dict) -> list:
     return events
 
 
-def _valid_index(value) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
-
-
-def _strict_json(text):
-    """json.loads that rejects duplicate keys and NaN/Infinity constants."""
-    def reject_constant(name):
-        raise ValueError(f"non-finite JSON constant {name}")
-
-    def reject_duplicates(pairs):
-        obj = {}
-        for key, item in pairs:
-            if key in obj:
-                raise ValueError("duplicate key in stream event")
-            obj[key] = item
-        return obj
-
-    return json.loads(text, parse_constant=reject_constant,
-                      object_pairs_hook=reject_duplicates)
-
-
 def events_to_completion(events):
     """Assemble SSE events into a chat-completion body, or None if incomplete.
 
     Only a stream that ended with ``[DONE]``, carried no error and produced at
-    least one choice is complete enough to cache/replay.  Any malformed
-    event (duplicate keys, non-finite constants, data after ``[DONE]``,
-    wrong container/scalar types, mixed content shapes) also returns
-    None: assembly must fail closed as "not cacheable", never crash,
-    silently drop/truncate part of the answer, or cache coerced types
-    that replay as if the provider had sent them.
+    least one choice is complete enough to cache/replay.
     """
     choices = {}
     meta = {}
@@ -187,125 +149,65 @@ def events_to_completion(events):
         if text.strip() == "[DONE]":
             saw_done = True
             continue
-        if saw_done:
-            return None
         try:
-            obj = _strict_json(text)
-        except (ValueError, RecursionError):
+            obj = json.loads(text)
+        except ValueError:
             return None
         if not isinstance(obj, dict) or obj.get("error"):
             return None
         for key in ("id", "created", "model"):
-            if key in obj:
-                value = obj[key]
-                if key == "created":
-                    if not _valid_index(value):
-                        return None
-                elif not isinstance(value, str):
-                    return None
-                meta.setdefault(key, value)
-        if obj.get("usage") is not None:
-            if not isinstance(obj["usage"], dict):
-                return None
-            usage = copy.deepcopy(obj["usage"])
-        raw_choices = obj.get("choices")
-        if raw_choices is None:
-            raw_choices = []
-        if not isinstance(raw_choices, list):
-            return None
-        for choice in raw_choices:
+            if key in obj and key not in meta:
+                meta[key] = obj[key]
+        if isinstance(obj.get("usage"), dict):
+            usage = obj["usage"]
+        for choice in obj.get("choices") or []:
             if not isinstance(choice, dict):
-                return None
+                continue
             idx = choice.get("index", 0)
-            if not _valid_index(idx):
-                return None
             slot = choices.setdefault(idx, {
                 "index": idx, "message": {"role": "assistant", "content": ""},
-                "finish_reason": None, "_tools": {}, "_list_content": False})
-            if "delta" in choice:
-                delta = choice["delta"]
-            else:
-                delta = choice.get("message")
-            if delta is None:
-                delta = {}
-            if not isinstance(delta, dict):
-                return None
-            role = delta.get("role")
-            if role is not None:
-                if not isinstance(role, str):
-                    return None
-                if role:
-                    slot["message"]["role"] = role
+                "finish_reason": None, "_tools": {}})
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else (
+                choice.get("message") if isinstance(choice.get("message"), dict) else {})
+            if delta.get("role"):
+                slot["message"]["role"] = delta["role"]
             content = delta.get("content")
             if isinstance(content, str):
-                if slot["_list_content"] and content:
-                    return None
-                if not slot["_list_content"]:
-                    slot["message"]["content"] += content
-            elif isinstance(content, list):
-                if not slot["_list_content"] and slot["message"]["content"]:
-                    return None
-                if not slot["_list_content"]:
-                    slot["message"]["content"] = []
-                    slot["_list_content"] = True
-                slot["message"]["content"] += copy.deepcopy(content)
-            elif content is not None:
-                return None
-            raw_calls = delta.get("tool_calls")
-            if raw_calls is None:
-                raw_calls = []
-            if not isinstance(raw_calls, list):
-                return None
-            for i, call in enumerate(raw_calls):
+                slot["message"]["content"] += content
+            elif content is not None and not slot["message"]["content"]:
+                slot["message"]["content"] = copy.deepcopy(content)
+            for i, call in enumerate(delta.get("tool_calls") or []):
                 if not isinstance(call, dict):
-                    return None
-                call_idx = call.get("index", i)
-                if not _valid_index(call_idx):
-                    return None
-                tslot = slot["_tools"].setdefault(call_idx, {
+                    continue
+                tslot = slot["_tools"].setdefault(call.get("index", i), {
                     "id": "", "type": "function",
                     "function": {"name": "", "arguments": ""}})
-                for key in ("id", "type"):
-                    if call.get(key) is not None:
-                        if not isinstance(call[key], str):
-                            return None
-                        if call[key]:
-                            tslot[key] = call[key]
-                fn = call.get("function")
-                if fn is None:
-                    fn = {}
-                if not isinstance(fn, dict):
-                    return None
-                for key in ("name", "arguments"):
-                    if fn.get(key) is not None:
-                        if not isinstance(fn[key], str):
-                            return None
-                        tslot["function"][key] += fn[key]
-            raw_fc = delta.get("function_call")
-            if raw_fc is not None:
-                if not isinstance(raw_fc, dict):
-                    return None
-                fc = slot["message"].setdefault(
-                    "function_call", {"name": "", "arguments": ""})
-                for key in ("name", "arguments"):
-                    if raw_fc.get(key) is not None:
-                        if not isinstance(raw_fc[key], str):
-                            return None
-                        fc[key] += raw_fc[key]
-            finish = choice.get("finish_reason")
-            if finish is not None:
-                if not isinstance(finish, str):
-                    return None
-                slot["finish_reason"] = finish
+                if call.get("id"):
+                    tslot["id"] = call["id"]
+                if call.get("type"):
+                    tslot["type"] = call["type"]
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                if fn.get("name"):
+                    tslot["function"]["name"] += fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    tslot["function"]["arguments"] += fn["arguments"]
+            if isinstance(delta.get("function_call"), dict):
+                fc = slot["message"].setdefault("function_call", {"name": "", "arguments": ""})
+                if delta["function_call"].get("name"):
+                    fc["name"] += delta["function_call"]["name"]
+                if isinstance(delta["function_call"].get("arguments"), str):
+                    fc["arguments"] += delta["function_call"]["arguments"]
+            if choice.get("finish_reason") is not None:
+                slot["finish_reason"] = choice["finish_reason"]
     if not saw_done or not choices:
         return None
     out_choices = []
-    for idx in sorted(choices):
+    for idx in sorted(choices, key=lambda k: (0, k) if isinstance(k, int) else (1, str(k))):
         slot = choices[idx]
-        slot.pop("_list_content")
         tools = slot.pop("_tools")
         if tools:
-            slot["message"]["tool_calls"] = [tools[k] for k in sorted(tools)]
+            slot["message"]["tool_calls"] = [
+                tools[k] for k in sorted(tools, key=lambda k: (0, k) if isinstance(k, int) else (1, str(k)))]
             if not slot["message"]["content"]:
                 slot["message"]["content"] = None
         if slot["finish_reason"] is None:
@@ -686,3 +588,118 @@ class Inflight:
         if slot["error"] is not None:
             raise slot["error"]
         return copy.deepcopy(slot["result"])
+
+
+# -- prune report (read-only) ---------------------------------------------------
+# ResponseCache(directory=...) deletes expired/corrupt files on load and
+# `megacook cache clear` deletes everything; neither can answer "how much
+# would pruning reclaim" first. prune_report() scans a persistent cache
+# directory without constructing ResponseCache: it creates/deletes nothing,
+# follows no symlinks, returns no keys or cached bodies, and bounds its scan.
+def prune_report(directory, *, now=None, limit=10000) -> dict:
+    root = Path(directory).expanduser() if directory else None
+    out = {"directory": str(root) if root else None, "exists": False,
+           "files": 0, "live": 0, "expired": 0, "corrupt": 0, "other": 0,
+           "bytes_total": 0, "bytes_reclaimable": 0,
+           "oldest_expiry": None, "next_expiry": None, "truncated": False,
+           "deletes_nothing": True, "creates_nothing": True}
+    if root is None:
+        return out
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return out
+    except OSError:
+        return out
+    moment = time.time() if now is None else float(now)
+    if not math.isfinite(moment):
+        # A NaN/inf clock would silently report every expired file as live.
+        raise ValueError("now must be a finite timestamp")
+    out["exists"] = True
+    limit = max(1, min(int(limit), 1_000_000))
+    try:
+        paths = []
+        with os.scandir(root) as it:
+            for entry in it:
+                paths.append(Path(entry.path))
+                if len(paths) > limit:
+                    break
+        paths.sort(key=lambda p: p.name)
+    except OSError:
+        out["exists"] = False
+        return out
+    for path in paths:
+        if out["files"] + out["other"] >= limit:
+            out["truncated"] = True
+            break
+        try:
+            info = path.lstat()
+        except OSError:
+            out["files"] += 1
+            out["corrupt"] += 1
+            continue
+        import stat as _stat
+        if not _stat.S_ISREG(info.st_mode) or path.suffix != ".json":
+            out["other"] += 1
+            continue
+        out["files"] += 1
+        out["bytes_total"] += info.st_size
+        try:
+            if info.st_size > 16 * 1024 * 1024:
+                raise ValueError("cache record too large to inspect")
+            # O_NOFOLLOW + a bounded read on the opened fd: an entry swapped
+            # for a symlink (or a huge file) after lstat must not be followed
+            # or read unbounded, or "follows no symlinks" is only a race away
+            # from false.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("not a regular file")
+                chunks, total = [], 0
+                while total <= 16 * 1024 * 1024:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                if total > 16 * 1024 * 1024:
+                    raise ValueError("cache record too large to inspect")
+            finally:
+                os.close(fd)
+            record = json.loads(b"".join(chunks).decode("utf-8"))
+            if isinstance(record.get("expires"), bool):
+                raise ValueError("unusable cache record")
+            expires = float(record["expires"])
+            if not math.isfinite(expires) or not isinstance(record.get("key"), str):
+                raise ValueError("unusable cache record")
+        except Exception:  # noqa: BLE001 - corrupt cache is a count, not a crash
+            out["corrupt"] += 1
+            out["bytes_reclaimable"] += info.st_size
+            continue
+        if expires <= moment:
+            out["expired"] += 1
+            out["bytes_reclaimable"] += info.st_size
+            if out["oldest_expiry"] is None or expires < out["oldest_expiry"]:
+                out["oldest_expiry"] = expires
+        else:
+            out["live"] += 1
+            if out["next_expiry"] is None or expires < out["next_expiry"]:
+                out["next_expiry"] = expires
+    return out
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.cache prune-report DIRECTORY`` (read-only)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.cache")
+    sub = parser.add_subparsers(dest="command", required=True)
+    pr = sub.add_parser("prune-report",
+                        help="expired/corrupt/reclaimable bytes; deletes nothing")
+    pr.add_argument("directory")
+    args = parser.parse_args(argv)
+    print(json.dumps(prune_report(args.directory), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

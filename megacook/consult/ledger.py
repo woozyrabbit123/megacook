@@ -22,6 +22,16 @@ must not repeat, and a corrupt on-disk row is reported as ``path:line`` instead 
 being counted.  Missing/``None`` optional fields keep their historical defaults
 (``ts`` = now, ``rounds`` = 1, ``changed``/``hit_for`` = ``[]``, ``verified`` = false,
 ``item``/``note`` = ``""``) so well-formed existing ledgers keep loading.
+
+The file itself is treated as untrusted state too (#367): ``load_rows`` opens it
+``O_NOFOLLOW|O_NONBLOCK``, refuses symlinked/hardlinked/non-regular ledgers instead
+of following or blocking on them, bounds the total and per-row bytes it will read,
+and rejects duplicate JSON keys, non-finite constants and deeply nested JSON as
+``path:line`` ``UsageError`` rather than last-wins or a raw ``RecursionError``.
+``append_row`` refuses a hardlinked ledger, tightens an existing ledger to 0600,
+never writes a row (or grows the file) past the caps ``load_rows`` enforces, and
+``validate_row`` rejects lone-surrogate strings that could never be encoded as the
+UTF-8 JSONL on disk.
 """
 from __future__ import annotations
 
@@ -49,6 +59,13 @@ RESULT_VALUES = ("verified-change", "verified-proposal", "rejected", "unresolved
 HIT_RESULTS = ("verified-change", "verified-proposal")
 ROW_KEYS = ("ts", "id", "item", "question", "surfaces", "rounds", "result", "changed",
             "hit_for", "verified", "note")
+# Generous bounds for a ledger of one-line consult rows: anything larger is
+# corrupt or planted, and reading it unbounded would let it OOM reporting.
+MAX_LEDGER_BYTES = 16 * 1024 * 1024
+MAX_LEDGER_ROW_BYTES = 1024 * 1024
+# A consult runs a handful of rounds; an absurd count is corrupt state (and a
+# huge int cannot even be serialised back to JSONL).
+MAX_ROUNDS = 1_000_000
 
 
 def _timestamp(now: float | None) -> float:
@@ -167,8 +184,10 @@ def validate_row(row: dict) -> dict:
     rounds = clean["rounds"]
     if rounds is None:
         clean["rounds"] = 1
-    elif isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
-        raise UsageError(f"rounds must be an int >= 1; got {rounds!r}")
+    elif isinstance(rounds, bool) or not isinstance(rounds, int) \
+            or rounds < 1 or rounds > MAX_ROUNDS:
+        raise UsageError(
+            f"rounds must be an int between 1 and {MAX_ROUNDS}; got {rounds!r}")
     if clean["result"] not in RESULT_VALUES:
         raise UsageError(
             f"result must be one of {', '.join(RESULT_VALUES)}; got {clean['result']!r}")
@@ -191,6 +210,20 @@ def validate_row(row: dict) -> dict:
         raise UsageError(
             f"result {clean['result']!r} requires verified=true (a change that was not "
             "verified is unresolved)")
+    # Every string must survive the UTF-8 JSONL encoding on disk: a lone
+    # surrogate (e.g. copied from a provider reply) used to pass validation
+    # and then crash append_row with a raw UnicodeEncodeError.
+    strings = [clean[key] for key in ("ts", "id", "item", "question", "note")]
+    strings += [part for surface in clean["surfaces"]
+                for part in (surface["name"], surface["role"])]
+    strings += clean["changed"] + clean["hit_for"]
+    for value in strings:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise UsageError(
+                "ledger row contains a string that is not encodable as UTF-8 "
+                "(lone surrogate)") from None
     return clean
 
 
@@ -232,13 +265,22 @@ def _unlock(fd: int) -> None:
 def append_row(row: dict, path: Path | str | None = None) -> dict:
     clean = validate_row(row)
     target = _path(path)
+    try:
+        data = (json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise UsageError(f"ledger row is not encodable as UTF-8 JSON: {exc}") from None
+    if len(data) - 1 > MAX_LEDGER_ROW_BYTES:
+        raise UsageError(
+            f"ledger row exceeds the {MAX_LEDGER_ROW_BYTES}-byte row cap; "
+            "refusing to write a row load_rows could never read back")
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     lock_fd = _lock(target)
     try:
         # O_NOFOLLOW + fstat, mirroring crashlog: a planted symlink (or a fifo /
         # device) at the ledger path is refused, never appended through.
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        # O_NONBLOCK keeps a planted FIFO from blocking the open forever.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT \
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(target, flags, 0o600)
         except OSError as exc:
@@ -247,8 +289,21 @@ def append_row(row: dict, path: Path | str | None = None) -> dict:
                     f"refusing to append to symlinked ledger {target}") from None
             raise
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise UsageError(f"ledger {target} is not a regular file")
+            if info.st_nlink != 1:
+                raise UsageError(
+                    f"refusing to append to hardlinked ledger {target}: "
+                    "the row would also land in the other link")
+            if info.st_size + len(data) > MAX_LEDGER_BYTES:
+                raise UsageError(
+                    f"appending would grow ledger {target} so it exceeds the "
+                    f"{MAX_LEDGER_BYTES}-byte cap; refusing to write a ledger "
+                    "load_rows could never read back")
+            # Rows carry questions/notes: an existing loose-permission ledger
+            # is tightened, not left at the umask default.
+            os.fchmod(fd, 0o600)
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
@@ -264,43 +319,119 @@ def append_row(row: dict, path: Path | str | None = None) -> dict:
 
 
 def load_rows(path: Path | str | None = None) -> list[dict]:
-    """Load and strictly validate every row; corrupt rows raise ``path:line`` UsageError."""
+    """Load and strictly validate every row; corrupt rows raise ``path:line`` UsageError.
+
+    A genuinely absent ledger is ``[]``.  A planted symlink/hardlink/FIFO or
+    other non-regular file, an oversized ledger or row, duplicate JSON keys,
+    non-finite constants and deeply nested JSON all fail closed with
+    ``UsageError`` -- never followed, blocked on, buffered unbounded,
+    counted last-wins or crashed on raw.
+    """
     target = _path(path)
-    if not target.exists():
-        return []
-    rows: list[dict] = []
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
     try:
-        fh = open(target, "rb")
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UsageError(
+                f"refusing to read symlinked ledger {target}") from None
+        raise UsageError(f"cannot read ledger {target}: {exc}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UsageError(f"ledger {target} is not a private regular file")
+        if info.st_size > MAX_LEDGER_BYTES:
+            raise UsageError(
+                f"ledger {target} is {info.st_size} bytes, exceeds the "
+                f"{MAX_LEDGER_BYTES}-byte cap")
+        chunks = []
+        remaining = MAX_LEDGER_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except UsageError:
+        raise
     except OSError as exc:
         raise UsageError(f"cannot read ledger {target}: {exc}") from None
-    with fh:
-        for lineno, raw in enumerate(fh, 1):
-            try:
-                text = raw.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                raise UsageError(f"{target}:{lineno}: invalid UTF-8") from None
-            if not text:
-                continue
-            try:
-                row = json.loads(text)
-            except ValueError as exc:
-                raise UsageError(f"{target}:{lineno}: invalid JSON ({exc})") from None
-            if not isinstance(row, dict):
-                raise UsageError(f"{target}:{lineno}: row is not a JSON object")
-            try:
-                rows.append(validate_row(row))
-            except UsageError as exc:
-                raise UsageError(f"{target}:{lineno}: {exc}") from None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_LEDGER_BYTES:
+        raise UsageError(
+            f"ledger {target} exceeds the {MAX_LEDGER_BYTES}-byte cap")
+    rows: list[dict] = []
+    for lineno, raw_line in enumerate(raw.split(b"\n"), 1):
+        if len(raw_line) > MAX_LEDGER_ROW_BYTES:
+            raise UsageError(
+                f"{target}:{lineno}: row exceeds the "
+                f"{MAX_LEDGER_ROW_BYTES}-byte row cap")
+        try:
+            text = raw_line.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise UsageError(f"{target}:{lineno}: invalid UTF-8") from None
+        if not text:
+            continue
+
+        def _no_duplicates(pairs, _lineno=lineno):
+            data = {}
+            for key, value in pairs:
+                if key in data:
+                    raise UsageError(
+                        f"{target}:{_lineno}: duplicate key {key!r}")
+                data[key] = value
+            return data
+
+        def _reject_constant(name, _lineno=lineno):
+            raise UsageError(
+                f"{target}:{_lineno}: non-finite constant {name}")
+
+        try:
+            row = json.loads(text, object_pairs_hook=_no_duplicates,
+                             parse_constant=_reject_constant)
+        except UsageError:
+            raise
+        except RecursionError:
+            raise UsageError(
+                f"{target}:{lineno}: JSON nested too deeply") from None
+        except ValueError as exc:
+            raise UsageError(f"{target}:{lineno}: invalid JSON ({exc})") from None
+        if not isinstance(row, dict):
+            raise UsageError(f"{target}:{lineno}: row is not a JSON object")
+        try:
+            rows.append(validate_row(row))
+        except UsageError as exc:
+            raise UsageError(f"{target}:{lineno}: {exc}") from None
     return rows
 
 
 def _rewrite(rows: list[dict], target: Path) -> None:
+    try:
+        lines = [(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+                 for row in rows]
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise UsageError(f"ledger row is not encodable as UTF-8 JSON: {exc}") from None
+    if any(len(line) - 1 > MAX_LEDGER_ROW_BYTES for line in lines):
+        raise UsageError(
+            f"ledger row exceeds the {MAX_LEDGER_ROW_BYTES}-byte row cap; "
+            "refusing to write a row load_rows could never read back")
+    payload = b"".join(lines)
+    if len(payload) > MAX_LEDGER_BYTES:
+        raise UsageError(
+            f"rewriting ledger {target} would exceed the "
+            f"{MAX_LEDGER_BYTES}-byte cap; refusing to write a ledger "
+            "load_rows could never read back")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=target.name + ".", dir=str(target.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, target)
@@ -310,6 +441,14 @@ def _rewrite(rows: list[dict], target: Path) -> None:
         except OSError:
             pass
         raise
+    try:  # make the rename itself durable where the platform allows it
+        dir_fd = os.open(str(target.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,

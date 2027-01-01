@@ -51,6 +51,15 @@ OPENCODE_AI = "opencode.ai:443"
 RUNS_DIR = CREW / "runs"
 SOCK_DIR = CREW / ".run-socks"
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A run/job id becomes a directory name under RUNS_DIR and is rmtree'd, so it
+# must be a single inert path component: no separators, dot-components,
+# whitespace/control/NUL, or shell metacharacters, and bounded in length.
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Allow hosts land verbatim in the generated /etc/hosts, so only a real IPv4
+# literal or a strict DNS hostname may pass — nothing that could inject an
+# extra hosts line (whitespace/newline) or smuggle a bogus address.
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_PORT = re.compile(r"[0-9]{1,5}")
 
 # base environment set via bwrap --setenv (no secrets)
 BASE_ENV = {
@@ -93,14 +102,29 @@ def plan_allow(allow: list[str]) -> tuple[list[str], list[str]]:
     relay_maps: list[str] = []
     next_ip = 20
     for item in allow:
+        if not isinstance(item, str):
+            raise ValueError(f"allow entry must be host:port, got {item!r}")
         host, sep, port_s = item.rpartition(":")
-        if not sep or not host or not port_s.isdigit():
+        if not sep or not host or not _PORT.fullmatch(port_s):
             raise ValueError(f"allow entry must be host:port, got {item!r}")
         port = int(port_s)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"allow port out of range 1-65535, got {item!r}")
         parts = host.split(".")
-        if len(parts) == 4 and all(p.isdigit() for p in parts):
+        if all(p.isascii() and p.isdigit() for p in parts):
+            # All-numeric host: only a real IPv4 literal is acceptable
+            # (999.1.1.1 / 1.2.3 must not slip through as a "hostname").
+            if len(parts) != 4 or any(
+                    len(p) > 3 or (len(p) > 1 and p.startswith("0"))
+                    or int(p) > 255 for p in parts):
+                raise ValueError(f"allow host is not a valid IPv4 literal: {item!r}")
             relay_maps.append(f"{host}:{port}={host}:{port}")
         else:
+            if len(host) > 253 or not all(
+                    _HOST_LABEL.fullmatch(label) for label in parts):
+                raise ValueError(f"allow host is not a valid hostname: {item!r}")
+            if next_ip > 254:
+                raise ValueError("too many hostname allow entries")
             bind_ip = f"127.0.0.{next_ip}"
             next_ip += 1
             hosts_lines.append(f"{bind_ip} {host}")
@@ -123,17 +147,31 @@ def run_sandbox(
     """Run cmd inside the bwrap sandbox; returns metadata dict (rc, seconds, ...)."""
     workdir = str(Path(workdir).resolve())
     allow = list(dict.fromkeys(allow if allow is not None else [ROUTER]))
-    run_id = job_id or f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
+    if job_id is None:
+        run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid.uuid4().hex[:6]}"
+    elif isinstance(job_id, str) and _RUN_ID.fullmatch(job_id):
+        run_id = job_id
+    else:
+        # Refuse before touching the filesystem: run_id is rmtree'd below, so
+        # a traversing id ("../x", absolute path) would delete outside RUNS_DIR.
+        raise ValueError(f"invalid job_id: {job_id!r}")
+    # Validate the allowlist before deleting/creating anything, so a bad
+    # entry cannot destroy a previous run dir or reach the bridge/hosts file.
+    hosts_lines, relay_maps = plan_allow(allow)
     run_dir = RUNS_DIR / run_id
+    if run_dir.is_symlink():
+        raise ValueError(f"run dir is a symlink, refusing: {run_dir}")
     if run_dir.exists():
         shutil.rmtree(run_dir)
     sandbox_home = run_dir / "home"
     toolbin = run_dir / "toolbin"
-    sandbox_home.mkdir(parents=True)
-    toolbin.mkdir(parents=True)
+    # exist_ok=False: a concurrent run with the same id fails closed here
+    # instead of sharing/clobbering this run's private HOME.
+    run_dir.mkdir(parents=True)
+    sandbox_home.mkdir()
+    toolbin.mkdir()
 
     # --- hosts + relay maps ------------------------------------------------
-    hosts_lines, relay_maps = plan_allow(allow)
     hosts_file = run_dir / "hosts"
     hosts_file.write_text("\n".join(hosts_lines) + "\n", encoding="utf-8")
     resolv_file = run_dir / "resolv.conf"

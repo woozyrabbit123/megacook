@@ -1,6 +1,6 @@
 """Structured-output validation shared by the router and the vibe client.
 
-Issue #244. Pure standard-library helpers, no I/O: capability declarations,
+Issue #244. Pure standard-library helpers: capability declarations,
 a documented subset of JSON Schema, single-fence normalisation, and
 validation of a chat completion against the request that produced it
 (``response_format`` plus tool-call names/arguments).
@@ -10,16 +10,37 @@ Documented JSON Schema subset: ``type``, ``properties``, ``required``,
 ``anyOf``, ``minimum``/``maximum`` and ``minLength``/``maxLength``.
 Keywords outside the subset are ignored, never treated as failures, so a
 schema using e.g. ``pattern`` still validates on the supported keywords.
+
+The same validator is available offline, with no router or provider:
+
+    python3 -m megacook.structured validate SCHEMA.json DATA.json [--json]
+
+Exit 0 when valid, 1 when invalid (including unreadable, malformed,
+non-UTF-8 or oversized files), 2 on usage errors.
 """
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import math
+import os
 import re
+import stat
+import sys
 
 CAPABILITIES = frozenset({"tools", "json_object", "json_schema"})
+
+# Bounds for the offline validate CLI: files are read capped, parsed
+# values are counted iteratively, and reported errors are truncated, so
+# a hostile or accidental huge input fails closed instead of exhausting
+# memory or flooding the terminal.
+MAX_VALIDATE_FILE_BYTES = 1024 * 1024
+MAX_VALIDATE_DEPTH = 100
+MAX_VALIDATE_NODES = 100_000
+MAX_VALIDATE_ERRORS = 20
+MAX_VALIDATE_ERROR_CHARS = 500
 
 _FENCE_RE = re.compile(r"```([A-Za-z0-9_-]*)\n(.*)\n```", re.S)
 
@@ -331,3 +352,226 @@ def previous_content(obj):
     except (KeyError, IndexError, TypeError, AttributeError):
         return None
     return content if isinstance(content, str) else None
+
+
+# -- offline validate CLI -----------------------------------------------------
+# Internal only: reads two local files and judges them with validate_schema
+# exactly as the router does. Parsing is stricter than json.loads defaults
+# (duplicate keys, NaN/Infinity, lone surrogates and oversized/deep inputs
+# are refused) so an ambiguous file can never pass by accident; the schema
+# semantics themselves are unchanged.
+
+
+class _ValidateError(Exception):
+    """A bounded, user-facing validate failure (already label-prefixed)."""
+
+
+class _BadJson(ValueError):
+    """Strict-JSON refusal with a safe, content-free message."""
+
+
+def _reject_constant(name):
+    raise _BadJson(f"non-finite number {name} is not valid JSON")
+
+
+def _parse_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise _BadJson("non-finite number is not valid JSON")
+    return value
+
+
+def _object_no_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _BadJson("duplicate object key")
+        obj[key] = value
+    return obj
+
+
+def _check_bounds(value, label):
+    """Iteratively bound node count/depth and refuse lone surrogates."""
+    nodes = 0
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_VALIDATE_NODES:
+            raise _ValidateError(
+                f"{label}: too many JSON values (over {MAX_VALIDATE_NODES})")
+        if isinstance(item, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
+                raise _ValidateError(f"{label}: contains a lone surrogate")
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise _ValidateError(f"{label}: non-finite number is not valid JSON")
+        elif isinstance(item, (dict, list)):
+            if depth + 1 > MAX_VALIDATE_DEPTH:
+                raise _ValidateError(
+                    f"{label}: JSON nested deeper than {MAX_VALIDATE_DEPTH} levels")
+            if isinstance(item, dict):
+                for key, sub in item.items():
+                    stack.append((key, depth + 1))
+                    stack.append((sub, depth + 1))
+            else:
+                stack.extend((sub, depth + 1) for sub in item)
+
+
+def _read_json_file(path, label):
+    """Read one bounded regular file and parse it as strict JSON."""
+    try:
+        # O_NONBLOCK so a FIFO/device swapped in after any check can never
+        # block the open; the fstat below then refuses non-regular files.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise _ValidateError(f"{label}: no such file") from None
+    except PermissionError:
+        raise _ValidateError(f"{label}: permission denied") from None
+    except (OSError, ValueError):
+        raise _ValidateError(f"{label}: cannot read file") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _ValidateError(f"{label}: not a regular file")
+        if info.st_size > MAX_VALIDATE_FILE_BYTES:
+            raise _ValidateError(
+                f"{label}: file exceeds the {MAX_VALIDATE_FILE_BYTES}-byte cap")
+        chunks = []
+        remaining = MAX_VALIDATE_FILE_BYTES + 1
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            while remaining > 0:
+                chunk = fh.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+    except PermissionError:
+        raise _ValidateError(f"{label}: permission denied") from None
+    except OSError:
+        raise _ValidateError(f"{label}: cannot read file") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > MAX_VALIDATE_FILE_BYTES:
+        raise _ValidateError(
+            f"{label}: file exceeds the {MAX_VALIDATE_FILE_BYTES}-byte cap")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _ValidateError(f"{label}: not valid UTF-8") from None
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_object_no_duplicates,
+            parse_constant=_reject_constant,
+            parse_float=_parse_float,
+        )
+    except _BadJson as exc:
+        raise _ValidateError(f"{label}: {exc}") from None
+    except json.JSONDecodeError as exc:
+        raise _ValidateError(
+            f"{label}: not valid JSON (line {exc.lineno} column {exc.colno})"
+        ) from None
+    except RecursionError:
+        raise _ValidateError(f"{label}: JSON nested too deeply") from None
+    except ValueError:
+        # e.g. an integer past Python's digit limit
+        raise _ValidateError(f"{label}: not valid JSON") from None
+    _check_bounds(value, label)
+    return value
+
+
+def _bounded_error(text):
+    """One printable, length-capped error line (no terminal escapes)."""
+    clean = "".join(
+        ch if ch == " " or ch.isprintable() else f"\\u{ord(ch):04x}"
+        for ch in text)
+    if len(clean) > MAX_VALIDATE_ERROR_CHARS:
+        clean = clean[:MAX_VALIDATE_ERROR_CHARS - 1] + "…"
+    return clean
+
+
+def _print(text):
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write((text + "\n").encode("utf-8", "backslashreplace"))
+    else:
+        print(text)
+
+
+def _cmd_validate(schema_path, data_path, as_json) -> int:
+    errors = []
+    try:
+        schema = _read_json_file(schema_path, "schema")
+        if not isinstance(schema, dict):
+            # validate_schema treats a non-object schema as "no check";
+            # a file the user named as their schema must not pass all data.
+            raise _ValidateError("schema: top-level schema must be a JSON object")
+        data = _read_json_file(data_path, "data")
+    except _ValidateError as exc:
+        errors = [str(exc)]
+    if not errors:
+        try:
+            errors = validate_schema(data, schema)
+        except RecursionError:
+            errors = ["data: nested too deeply to validate"]
+    shown = [_bounded_error(error) for error in errors[:MAX_VALIDATE_ERRORS]]
+    if as_json:
+        _print(json.dumps({
+            "valid": not errors,
+            "errors": shown,
+            "error_count": len(errors),
+            "truncated": len(errors) > len(shown),
+        }))
+    elif not errors:
+        _print("valid")
+    else:
+        for error in shown:
+            _print(error)
+        if len(errors) > len(shown):
+            _print(f"... and {len(errors) - len(shown)} more errors")
+    return 0 if not errors else 1
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m megacook.structured", allow_abbrev=False,
+        description="Structured-output validation, offline.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    validate = sub.add_parser(
+        "validate", allow_abbrev=False,
+        help="validate DATA.json against SCHEMA.json",
+        description=(
+            "Validate DATA.json against SCHEMA.json using exactly the "
+            "router's documented JSON Schema subset (type, properties, "
+            "required, additionalProperties, items, enum, anyOf, "
+            "minimum/maximum, minLength/maxLength; other keywords are "
+            "ignored). Exit 0 valid, 1 invalid, 2 usage error."),
+        epilog=(
+            f"Each file must be a regular UTF-8 JSON file of at most "
+            f"{MAX_VALIDATE_FILE_BYTES} bytes, nested at most "
+            f"{MAX_VALIDATE_DEPTH} levels with at most "
+            f"{MAX_VALIDATE_NODES} values; anything else fails closed. "
+            f"At most {MAX_VALIDATE_ERRORS} errors are shown."))
+    validate.add_argument("schema", metavar="SCHEMA.json")
+    validate.add_argument("data", metavar="DATA.json")
+    validate.add_argument("--json", action="store_true",
+                          help="report {valid, errors, error_count, truncated} as JSON")
+    args = parser.parse_args(argv)
+    if args.command == "validate":
+        try:
+            return _cmd_validate(args.schema, args.data, args.json)
+        except BrokenPipeError:
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            except (OSError, ValueError, AttributeError):
+                pass
+            return 1
+    parser.error(f"unknown command {args.command!r}")  # unreachable: required subparser
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

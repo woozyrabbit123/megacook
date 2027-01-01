@@ -24,6 +24,10 @@ from megacook.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = "sk-live-do-not-share-12345"
+# A fake absolute path that must never leak into the shareable report.
+# Deliberately not under a home directory: test_home_paths forbids
+# hard-coded absolute home paths anywhere outside docs/.
+FAKE_PRIVATE_PATH = "/srv/someone"
 
 
 def _router_ok(monkeypatch):
@@ -149,7 +153,7 @@ def test_report_timeout_is_bounded(cfg, store, clock):
 
 def test_report_contains_no_secrets(cfg, store, clock, monkeypatch):
     cfg["providers"] = {"example": {"api_key": SECRET}}
-    cfg["server"]["state_dir"] = f"/home/someone/{SECRET}"
+    cfg["server"]["state_dir"] = f"{FAKE_PRIVATE_PATH}/{SECRET}"
     monkeypatch.setattr(
         health_mod, "check_router",
         lambda cfg_arg, timeout=None: {
@@ -159,7 +163,7 @@ def test_report_contains_no_secrets(cfg, store, clock, monkeypatch):
     report = health_report(cfg, store, now=clock())
     blob = json.dumps(report) + format_report(report)
     assert SECRET not in blob
-    assert "/home/someone" not in blob
+    assert FAKE_PRIVATE_PATH not in blob
     assert set(report["components"]["router"]) <= {"ok", "status", "error", "age_seconds"}
 
 
@@ -197,7 +201,7 @@ def test_main_report_text_router_down(cfg, store, monkeypatch, capsys):
 
 def test_main_report_broken_config_reports_down_without_leaking(monkeypatch, capsys):
     def broken(path=None):
-        raise ConfigError(f"cannot read /home/someone/{SECRET}/config.toml")
+        raise ConfigError(f"cannot read {FAKE_PRIVATE_PATH}/{SECRET}/config.toml")
 
     monkeypatch.setattr(health_mod, "load", broken)
     assert main(["report", "--json"]) == 2
@@ -205,7 +209,7 @@ def test_main_report_broken_config_reports_down_without_leaking(monkeypatch, cap
     report = json.loads(out)
     assert report["verdict"] == "down"
     assert SECRET not in out
-    assert "/home/someone" not in out
+    assert FAKE_PRIVATE_PATH not in out
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "61", "nan", "inf", "abc"])

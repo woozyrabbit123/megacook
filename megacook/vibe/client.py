@@ -13,6 +13,8 @@ import time
 import urllib.error
 import urllib.request
 
+from ..structured import strip_single_fence
+
 
 class VibeError(RuntimeError):
     """The vibe plan stage could not produce a validated artifact."""
@@ -171,6 +173,12 @@ def extract_json(text: str):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("empty reply")
     chunks = []
+    # Shared deterministic normalisation first (issue #244): a single
+    # surrounding fence is stripped exactly as the router does it; the
+    # looser prose-tolerant extraction below remains vibe-only.
+    inner = strip_single_fence(text)
+    if inner is not None:
+        chunks.append(inner)
     m = _FENCE_RE.search(text)
     if m:
         chunks.append(m.group(1).strip())

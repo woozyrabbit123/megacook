@@ -523,6 +523,38 @@ the failover tail and explicitly requested models are not rotated. This has no c
 key and is **on by default**: unlike queueing, which is opt-in, it takes effect as soon
 as this version is installed.
 
+## Reliable structured output and tool calls
+
+Free models often wrap JSON in Markdown fences, omit required fields, or return tool
+calls with broken arguments. Models can declare capabilities in config
+(`capabilities = ["tools", "json_object"]`, or a table such as
+`capabilities = { tools = true, json_schema = false }`); for `model = "auto"`, a
+request needing `tools`, `json_object` or `json_schema` skips models explicitly
+marked as lacking it, while undeclared models keep current behaviour.
+
+Validation itself is opt-in: `[structured] strict = true` in config, overridden per
+request by the `x-megacook-strict-output: true|false` header. When strict, the router
+validates `json_object` answers and a documented subset of `json_schema` (`type`,
+`properties`, `required`, `additionalProperties`, `items`, `enum`, `anyOf`,
+`minimum`/`maximum`, `minLength`/`maxLength`; other keywords are ignored), plus
+tool-call names against the declared tools, that arguments are a JSON object, and
+arguments against each function's parameter schema. A single surrounding Markdown
+fence is stripped deterministically with no extra upstream call. Otherwise the router
+makes at most one repair attempt on the same model (the validation errors are sent
+back), then tries another eligible free model — never cohere, which is never a
+failover target — within `limits.max_attempts_per_task`, every attempt reserving
+quota. If the answer still fails validation the call returns 502
+`invalid_model_output` and the invalid answer is not cached. A tool call that
+sendguard or the send-tool policy refused is never repaired, rewritten or retried:
+the refusal stands.
+
+Streaming: strict structured streams are buffered in full, validated (including
+send-tool checks) and only then emitted, so no tool call reaches the client before it
+has passed validation; non-strict streams remain unbuffered. Per-model valid/invalid
+counts appear in `/stats` (each model row's `structured_valid`/`structured_invalid`,
+plus a top-level `structured` summary) and influence `auto` ordering for requests
+that need structured output or tools.
+
 ## Adaptive provider routing
 
 `[adaptive]` (all values optional; the defaults are in the shipped template):

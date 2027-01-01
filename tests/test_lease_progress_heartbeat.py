@@ -400,3 +400,471 @@ def test_long_expired_unrenewed_lease_heartbeat_reason_is_lease_expired(
     history = store.job(job_id)["job"]["history"]
     assert any(e["event"] == "lease_expired"
                and e.get("reason") == "lease_expired" for e in history)
+
+
+def _rewrite_lease(tmp_path, **changes):
+    """Mutate the sole stored lease in place; value ... deletes the key."""
+    path = tmp_path / "queue.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    lease = next(j["lease"] for j in state["jobs"] if j.get("lease"))
+    for key, value in changes.items():
+        if value is ...:
+            lease.pop(key, None)
+        else:
+            lease[key] = value
+    state["jobs"][0].pop("max_quiet", None)
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return lease
+
+
+_LEGACY_STRIP = dict(
+    progress=..., last_progress_ts=..., last_progress_at=...,
+    acquired_ts=..., acquired_at=..., max_quiet=..., max_lease_age=...,
+    lease_deadline=..., lease_deadline_ts=...)
+
+
+def test_legacy_lease_no_timestamps_anchors_and_quiet_expires(tmp_path, clock):
+    # Pre-tracking lease: neither timestamp present.  The first heartbeat
+    # anchors both at now (persisted), so progress-free renewals are then
+    # bounded by max_quiet instead of resetting the window every beat.
+    store = make_store(tmp_path, clock, max_quiet=50.0, max_lease_age=120.0)
+    job_id = store.enqueue("legacy zombie")["job"]["id"]
+    lease = claim_one(store)["lease_id"]
+    _rewrite_lease(tmp_path, **_LEGACY_STRIP)
+
+    # Adjudicated semantics: acquisition is inferred from the last
+    # renewal (lease_until_ts - lease_seconds = claim time here), not
+    # granted fresh at first heartbeat, so quiet/age run from then.
+    clock.advance(30)
+    beat = store.heartbeat(lease)  # first beat: stamps inferred anchor
+    assert beat["ok"] is True and beat["lease_deadline"] is not None
+    stored = store.job(job_id)["job"]["lease"]
+    assert stored["acquired_ts"] == pytest.approx(clock.now - 30)
+    assert stored["last_progress_ts"] == pytest.approx(clock.now - 30)
+    assert stored["lease_deadline_ts"] == pytest.approx(clock.now + 90)
+
+    clock.advance(15)  # 45s quiet since inferred anchor: inside 50
+    assert store.heartbeat(lease)["ok"] is True
+    clock.advance(10)  # 55s quiet since inferred anchor: expires
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_legacy_lease_no_timestamps_max_age_caps_progress(tmp_path, clock):
+    # Anchoring also gives the legacy lease a max-age deadline: even
+    # progressing renewals cannot run past anchor + max_lease_age.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=120.0)
+    job_id = store.enqueue("legacy endless")["job"]["id"]
+    lease = claim_one(store)["lease_id"]
+    _rewrite_lease(tmp_path, **_LEGACY_STRIP)
+
+    clock.advance(30)
+    assert store.heartbeat(lease, output_bytes=10)["ok"] is True
+    anchor = clock.now
+    clock.advance(60)  # t=anchor+60; renewal capped at the deadline
+    assert store.heartbeat(lease, output_bytes=20)["ok"] is True
+    stored = store.job(job_id)["job"]["lease"]
+    assert stored["lease_until_ts"] == pytest.approx(anchor + 120)
+
+    clock.advance(61)  # past anchor + max_lease_age, progress or not
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=30)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" in err.value.message
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_legacy_lease_missing_acquired_only_still_gets_deadline(
+        tmp_path, clock):
+    # Partial legacy state: last_progress_ts present, acquired_ts absent.
+    # Progressing renewals must still acquire a max-age deadline.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=120.0)
+    store.enqueue("partial legacy")
+    lease = claim_one(store)["lease_id"]
+    _rewrite_lease(tmp_path, acquired_ts=..., acquired_at=...,
+                   max_lease_age=..., lease_deadline=...,
+                   lease_deadline_ts=...)
+
+    clock.advance(30)
+    assert store.heartbeat(lease, output_bytes=10)["ok"] is True
+    clock.advance(60)
+    assert store.heartbeat(lease, output_bytes=20)["ok"] is True
+    clock.advance(61)  # past first-beat anchor + max_lease_age
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=30)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_null_acquired_ts_fails_closed_not_legacy(tmp_path, clock):
+    # Explicit JSON null is corrupt state, not a legacy lease: it must
+    # expire for re-claim even on a progressing heartbeat.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("null acquired")
+    lease = claim_one(store)["lease_id"]
+    _rewrite_lease(tmp_path, acquired_ts=None, last_progress_ts=None)
+    clock.advance(10)
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=10)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_null_last_progress_ts_fails_closed_not_acquired(tmp_path, clock):
+    # Explicit null last_progress_ts must not fall back to acquired_ts
+    # (which would grant a fresh quiet window); no progress => lost.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("null progress ts")
+    lease = claim_one(store)["lease_id"]
+    _rewrite_lease(tmp_path, last_progress_ts=None)
+    clock.advance(10)
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "no progress" in err.value.message
+    assert store.status()["counts"]["pending"] == 1
+
+
+
+# --------------------------------------------------------------------------
+# Corrupt stored counters / inflated stored max_lease_age (#232 review
+# defects 2 and 4).  Stored state is hand-editable / foreign-writer
+# territory: a corrupt counter must never escape heartbeat() as a bare
+# ValueError/TypeError/OverflowError/AttributeError (HTTP 500), and a
+# stored max_lease_age must never beat the store-level hard cap.
+# Decision (reviewer-prescribed): corrupt counters coerce to 0 -- the
+# same repair as corrupt stored max_quiet/max_lease_age -- rather than
+# fencing the lease; max_quiet/max_lease_age still bound renewal.
+# --------------------------------------------------------------------------
+
+def _surgery(tmp_path, mutate):
+    path = tmp_path / "queue.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    mutate(state)
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return state
+
+
+def _leased_lease(state):
+    return next(j["lease"] for j in state["jobs"] if j.get("lease"))
+
+
+@pytest.mark.parametrize("corrupt", [
+    "lots", -10, True, 1.5, float("inf"), float("nan"), [1], {"x": 1},
+])
+def test_corrupt_stored_progress_counters_coerced_not_500(
+        tmp_path, clock, corrupt):
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("corrupt counters")
+    lease = claim_one(store)["lease_id"]
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        progress={"state": None, "output_bytes": corrupt, "step": corrupt},
+        heartbeats=corrupt))
+
+    clock.advance(10)  # inside max_quiet: progress-free renewal is fine
+    beat = store.heartbeat(lease)
+    assert beat["ok"] is True
+    assert beat["progress"] == {"state": None, "output_bytes": 0, "step": 0}
+    assert beat["heartbeats"] == 1
+    # The repaired counters are persisted, so real progress counts from 0.
+    beat = store.heartbeat(lease, output_bytes=5, step=1)
+    assert beat["progress"] == {"state": None, "output_bytes": 5, "step": 1}
+    assert beat["heartbeats"] == 2
+
+
+@pytest.mark.parametrize("corrupt", ["lots", [1], 42, True])
+def test_non_dict_stored_progress_coerced_not_500(tmp_path, clock, corrupt):
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("non-dict progress")
+    lease = claim_one(store)["lease_id"]
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(progress=corrupt))
+
+    clock.advance(10)
+    beat = store.heartbeat(lease, output_bytes=5)
+    assert beat["ok"] is True
+    assert beat["progress"] == {"state": None, "output_bytes": 5, "step": 0}
+    assert beat["heartbeats"] == 1
+
+
+def test_corrupt_stored_progress_state_sanitised_counters_kept(tmp_path, clock):
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("corrupt state")
+    lease = claim_one(store)["lease_id"]
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        progress={"state": 123, "output_bytes": 7, "step": 2}))
+
+    clock.advance(10)
+    beat = store.heartbeat(lease)
+    assert beat["progress"] == {"state": None, "output_bytes": 7, "step": 2}
+
+
+def test_corrupt_negative_stored_counter_does_not_fabricate_progress(
+        tmp_path, clock):
+    # max_quiet=0: every renewal needs progress.  Stored output_bytes=-10
+    # must not make a report of 0 count as growth.
+    store = make_store(tmp_path, clock, max_lease_age=10000.0)
+    store.enqueue("strict", max_quiet=0)
+    lease = claim_one(store)["lease_id"]
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        progress={"state": None, "output_bytes": -10, "step": -1}))
+
+    clock.advance(10)
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=0, step=0)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+
+
+def test_inflated_stored_max_lease_age_clamped_to_store_cap(tmp_path, clock):
+    # Store cap 250 is a hard ceiling: a stored 604800 (7d) must not mint
+    # a week, and heartbeat must return/persist the clamped deadline, not
+    # the stale stored one.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=250.0)
+    store.enqueue("inflated cap")
+    job = claim_one(store)
+    lease = job["lease_id"]
+    acquired = clock.now
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        max_lease_age=604800.0, lease_deadline_ts=acquired + 604800.0,
+        lease_deadline="2999-01-01T00:00:00Z"))
+
+    clock.advance(90)
+    beat = store.heartbeat(lease, output_bytes=100)
+    assert beat["ok"] is True
+    assert beat["lease_deadline"] == job["lease_deadline"]  # acquired + 250
+    state = json.loads((tmp_path / "queue.json").read_text(encoding="utf-8"))
+    assert _leased_lease(state)["lease_deadline_ts"] == acquired + 250.0
+    assert _leased_lease(state)["lease_deadline"] == job["lease_deadline"]
+
+    clock.advance(90)   # t=+180, still inside the store cap
+    assert store.heartbeat(lease, output_bytes=200)["ok"] is True
+    clock.advance(90)   # t=+270, past acquired+250 despite stored 604800
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=300)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" in err.value.message
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_inflated_stored_max_lease_age_sweep_reaps_at_store_cap(
+        tmp_path, clock):
+    # Same clamp on the _expire() sweep path, with lease_until inflated
+    # too: status() past the store cap reaps as max_lease_age.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=250.0)
+    job_id = store.enqueue("inflated sweep")["job"]["id"]
+    claim_one(store)
+    acquired = clock.now
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        max_lease_age=604800.0, lease_until_ts=acquired + 604800.0))
+
+    clock.advance(251)
+    assert store.status()["counts"]["pending"] == 1
+    history = store.job(job_id)["job"]["history"]
+    assert any(e["event"] == "lease_expired"
+               and e.get("reason") == "max_lease_age" for e in history)
+
+
+def test_lowered_store_cap_clamps_existing_lease(tmp_path, clock):
+    # Claimed under a 10000s cap; the store is then reconfigured to 250s.
+    # The store cap is a hard ceiling, so the existing lease is clamped.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("lowered cap")
+    lease = claim_one(store)["lease_id"]
+    acquired = clock.now
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=250.0)
+
+    clock.advance(90)
+    beat = store.heartbeat(lease, output_bytes=100)
+    assert beat["ok"] is True
+    state = json.loads((tmp_path / "queue.json").read_text(encoding="utf-8"))
+    assert _leased_lease(state)["lease_deadline_ts"] == acquired + 250.0
+
+    clock.advance(90)   # t=+180, still inside the lowered cap
+    assert store.heartbeat(lease, output_bytes=200)["ok"] is True
+    clock.advance(90)   # t=+270, past the lowered cap
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=300)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" in err.value.message
+
+
+def test_stored_max_lease_age_below_store_cap_still_wins(tmp_path, clock):
+    # Clamp is a ceiling, not a floor: a tighter stored cap (250) under a
+    # looser store cap (10000) must still fence at 250, never be raised.
+    store = make_store(tmp_path, clock, max_quiet=10000.0,
+                       max_lease_age=10000.0)
+    store.enqueue("tighter stored cap")
+    lease = claim_one(store)["lease_id"]
+    acquired = clock.now
+    _surgery(tmp_path, lambda s: _leased_lease(s).update(
+        max_lease_age=250.0))
+
+    clock.advance(90)
+    beat = store.heartbeat(lease, output_bytes=100)
+    assert beat["ok"] is True
+    state = json.loads((tmp_path / "queue.json").read_text(encoding="utf-8"))
+    assert _leased_lease(state)["lease_deadline_ts"] == acquired + 250.0
+
+    clock.advance(90)   # t=+180, still inside the tighter stored cap
+    assert store.heartbeat(lease, output_bytes=200)["ok"] is True
+    clock.advance(90)   # t=+270, past the tighter stored cap
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, output_bytes=300)
+    assert err.value.code == "lease_lost" and err.value.http_status == 409
+    assert "max_lease_age" in err.value.message
+
+
+def test_worker_refuses_incompatible_max_quiet_before_llm(tmp_path, clock):
+    # Defect 3: the worker emits no progress, so claiming a job whose
+    # max_quiet cannot cover a worst-case LLM call risks mid-call expiry,
+    # requeue and repeated paid calls.  It must refuse before the LLM.
+    from megacook.remote_queue import RemoteQueueWorker
+
+    class FakeClient:
+        def __init__(self, job):
+            self.job = job
+            self.abandoned = []
+            self.finished = []
+
+        def claim(self, node, worker_id, cap=1, accept_models=None):
+            return {"job": self.job}
+
+        def heartbeat(self, lease_id, progress=None, **fields):
+            return {"ok": True}
+
+        def finish(self, lease_id, **fields):
+            self.finished.append((lease_id, fields))
+            return {"ok": True}
+
+        def abandon(self, lease_id, reason="abandoned"):
+            self.abandoned.append((lease_id, reason))
+            return {"ok": True}
+
+    base = {"id": "j-1", "prompt": "work", "lease_id": "l-1",
+            "lease_seconds": 120.0, "max_lease_age": 3600.0,
+            "max_quiet": 300.0, "attempts": 1}
+    for bad in ({"max_quiet": 0}, {"max_quiet": 60.0},
+                {"max_quiet": 180.0},  # == llm_timeout: not enough
+                {"max_quiet": "soon"}, {"max_quiet": True},
+                {"max_quiet": float("nan")}, {"max_lease_age": 60.0}):
+        client = FakeClient({**base, **bad})
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="w1",
+                                   llm_url="http://127.0.0.1:9",
+                                   llm_timeout=180.0)
+        chats = []
+        worker._chat = lambda job: chats.append(job) or {
+            "answer": "x", "model": "m", "provider": "p",
+            "tokens_in": 1, "tokens_out": 1}
+        record = worker.run_once()
+        assert chats == [], bad  # LLM never invoked
+        assert record["outcome"] == "incompatible_lease", bad
+        assert client.abandoned and client.finished == [], bad
+
+    # A compatible job still runs; a corrupt lease_seconds in the claim
+    # response must not crash the worker either.
+    client = FakeClient({**base, "lease_seconds": "soon"})
+    worker = RemoteQueueWorker(client, node="laptop", worker_id="w1",
+                               llm_url="http://127.0.0.1:9", llm_timeout=180.0)
+    worker._chat = lambda job: {"answer": "x", "model": "m", "provider": "p",
+                                "tokens_in": 1, "tokens_out": 1}
+    assert worker.run_once()["outcome"] == "done"
+
+    # Integration: a real max_quiet=0 job is abandoned, never run.
+    store = make_store(tmp_path, clock)
+    store.enqueue("strict job", max_quiet=0)
+
+    class StoreClient(FakeClient):
+        def claim(self, node, worker_id, cap=1, accept_models=None):
+            return store.claim(node, worker_id, cap=cap,
+                               accept_models=accept_models)
+
+        def abandon(self, lease_id, reason="abandoned"):
+            return store.abandon(lease_id, reason=reason)
+
+    worker = RemoteQueueWorker(StoreClient(None), node="laptop",
+                               worker_id="w1", llm_url="http://127.0.0.1:9")
+    chats = []
+    worker._chat = lambda job: chats.append(job)
+    record = worker.run_once()
+    assert chats == [] and record["outcome"] == "incompatible_lease"
+    assert store.status()["counts"]["pending"] == 1
+
+
+def test_caveats_whitespace_state_submit_zero_and_non_dict_body(
+        tmp_path, clock, monkeypatch):
+    # Review caveats: whitespace progress.state, --max-quiet 0 forwarding,
+    # non-dict HTTP body.  The first was a real hole (whitespace variants
+    # counted as state-change progress); the other two already held.
+    store = make_store(tmp_path, clock, max_lease_age=10000.0)
+    store.enqueue("strict", max_quiet=0)
+    lease = claim_one(store)["lease_id"]
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, state="   ")
+    assert err.value.code == "bad_request" and err.value.http_status == 400
+    assert store.heartbeat(lease, state="running")["ok"] is True
+    with pytest.raises(QueueError) as err:
+        store.heartbeat(lease, state=" running ")  # same state, padded
+    assert err.value.http_status == 409
+
+    code, payload = handle_store_request(store, "POST", "/queue/heartbeat",
+                                         ["not", "a", "dict"])
+    assert code == 400 and payload["error"] == "bad_request"
+
+    import megacook.remote_queue as rq
+    sent = {}
+
+    class FakeClient:
+        def __init__(self, url, token=""):
+            pass
+
+        def enqueue(self, prompt, **fields):
+            sent.update(fields)
+            return {"job": {"id": "j-1"}}
+
+    monkeypatch.setattr(rq, "QueueClient", FakeClient)
+
+    class Args:
+        url = "http://127.0.0.1:9"
+        token = None
+        token_file = None
+        prompt = "work"
+        prompt_file = None
+        json = False
+        id = kind = model = max_attempts = max_tokens = None
+        idempotency_key = None
+        max_quiet = 0
+
+    assert rq._cmd_submit(Args()) == 0
+    assert sent == {"max_quiet": 0}  # 0 forwarded, not dropped as falsy
+
+
+def test_validation_coverage_already_correct_on_6e47c7b(tmp_path, clock):
+    # Defect 8 coverage for behaviour that already held on 6e47c7b
+    # (passes before and after; not claimed as proof-gate evidence):
+    # non-dict progress and nan/inf/bool max_quiet are bad_request.
+    store = make_store(tmp_path, clock)
+    for bad in (float("nan"), float("inf"), True, "ages"):
+        with pytest.raises(QueueError) as err:
+            store.enqueue("bad quiet", max_quiet=bad)
+        assert err.value.code == "bad_request"
+        with pytest.raises(ValueError):
+            QueueStore(tmp_path / "q2.json", clock=clock, max_quiet=bad)
+    store.enqueue("work")
+    lease = claim_one(store)["lease_id"]
+    for bad in ("junk", [1], 42):
+        with pytest.raises(QueueError) as err:
+            store.heartbeat(lease, progress=bad)
+        assert err.value.code == "bad_request" and err.value.http_status == 400
+    assert store.heartbeat(lease, output_bytes=1)["ok"] is True

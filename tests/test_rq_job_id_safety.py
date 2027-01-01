@@ -22,8 +22,10 @@ class FakeClient:
     def claim(self, node, worker_id, cap=1, accept_models=None):
         return self.store.claim(node, worker_id, cap=cap, accept_models=accept_models)
 
-    def heartbeat(self, lease_id, progress=None, **fields):
-        return self.store.heartbeat(lease_id, progress=progress, **fields)
+    def heartbeat(self, lease_id, progress=None, *, state=None,
+                  output_bytes=None, step=None):
+        return self.store.heartbeat(lease_id, progress=progress, state=state,
+                                    output_bytes=output_bytes, step=step)
 
     def finish(self, lease_id, **fields):
         return self.store.finish(lease_id, **fields)

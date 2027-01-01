@@ -17,7 +17,8 @@ Safety properties:
   explicitly starts over;
 - symlinks are never followed out of a document input directory, input files
   are never overwritten, and an existing output symlink is never written
-  through;
+  through; the document scan fails closed (unreadable subtree, hardlink,
+  FIFO or swapped-in symlink refuses the whole document);
 - prompts and upstream error bodies never appear in error messages.
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import json
 import math
 import os
 import re
+import stat
 import time
 import urllib.error
 import urllib.parse
@@ -143,6 +145,46 @@ def _read_bounded(path: Path, cap: int, label: str) -> bytes:
     if len(data) > cap:
         raise BatchError(f"{label} {path} is too large (over {cap} bytes); refusing")
     return data
+
+
+def _read_document_entry(path: Path, cap: int) -> bytes:
+    """Read one document entry fail-closed; at most cap bytes.
+
+    The scan-time symlink/regular checks are racy, so the open itself is
+    the guard: O_NOFOLLOW refuses a symlink swapped in after the checks,
+    O_NONBLOCK keeps a planted FIFO from blocking the open, and fstat
+    requires a single-link regular file, so a hardlink to a file outside
+    the document tree is refused instead of read.  The cap+1 bounded
+    read also catches a file that grows after the fstat size check.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise BatchError(f"document source {path} cannot be read") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BatchError(f"document source {path} is not a single-link "
+                             f"regular file; refusing")
+        if info.st_size > cap:
+            raise BatchError(f"document source {path} is too large "
+                             f"(over {cap} bytes); refusing")
+        chunks, total = [], 0
+        while total <= cap:
+            chunk = os.read(fd, min(65536, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        raise BatchError(f"document source {path} cannot be read") from None
+    finally:
+        os.close(fd)
+    if total > cap:
+        raise BatchError(f"document source {path} is too large "
+                         f"(over {cap} bytes); refusing")
+    return b"".join(chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -820,7 +862,13 @@ def chunk_document(relpath: str, text: str, max_chars: int) -> list:
 
 
 def _load_document(source):
-    """Return (chunks, identity_hash, files, skipped_symlinks)."""
+    """Return (files, identity_hash, skipped_symlinks), fail-closed.
+
+    An unreadable subtree, a non-regular document entry, or an entry
+    swapped for a link/FIFO after the scan checks refuses the whole
+    document instead of silently processing a partial or foreign one.
+    Stable symlinks keep the documented skip-and-count behaviour.
+    """
     source = Path(source)
     files = []          # (relpath, bytes)
     skipped = 0
@@ -831,10 +879,13 @@ def _load_document(source):
         if len(files) >= MAX_DOCUMENT_FILES:
             raise BatchError(f"document source has too many files "
                              f"(over {MAX_DOCUMENT_FILES}); refusing")
-        data = _read_bounded(entry, MAX_DOCUMENT_BYTES - total_bytes,
-                             "document source")
+        data = _read_document_entry(entry, MAX_DOCUMENT_BYTES - total_bytes)
         total_bytes += len(data)
         files.append((relpath, data))
+
+    def walk_error(err):
+        raise BatchError(f"document source {err.filename or source} cannot "
+                         f"be scanned; refusing partial document") from None
 
     if source.is_symlink():
         raise BatchError(f"document source {source} is a symlink; refusing to follow it")
@@ -845,7 +896,8 @@ def _load_document(source):
     elif source.is_dir():
         root = source.resolve()
         visited = 0
-        for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(
+                source, followlinks=False, onerror=walk_error):
             visited += len(dirnames) + len(filenames)
             if visited > MAX_QUEUE_STEPS:
                 raise BatchError("document source has too many entries; refusing")
@@ -861,15 +913,23 @@ def _load_document(source):
                 entry = Path(dirpath) / name
                 if entry.suffix.lower() not in DOCUMENT_SUFFIXES:
                     continue
-                if entry.is_symlink() or not entry.is_file():
+                if entry.is_symlink():
                     skipped += 1
                     continue
+                if not entry.is_file():
+                    # FIFO/device/socket (or vanished mid-scan): refuse
+                    # rather than silently drop part of the document.
+                    raise BatchError(f"document file {entry} is not a "
+                                     f"regular file; refusing")
                 # Belt and braces: the real path must stay under the root.
                 if root not in entry.resolve().parents:
                     skipped += 1
                     continue
                 add_file(str(entry.relative_to(source)), entry)
         files.sort(key=lambda item: item[0])
+    elif os.path.lexists(source):
+        raise BatchError(f"document source {source} is not a regular "
+                         f"file or directory; refusing")
     else:
         raise BatchError(f"document source {source} does not exist")
     if not files:

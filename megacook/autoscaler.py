@@ -15,9 +15,13 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from .hooks import kill_and_reap
 from .router import NoRedirect, remaining_capacity
 
 log = logging.getLogger("megacook")
+
+# Bounded grace for reaping a timed-out adapter command; see hooks.kill_and_reap.
+_REAP_TIMEOUT_SECONDS = 5.0
 
 
 class WorkerAdapter(Protocol):
@@ -87,8 +91,7 @@ class GenericAdapter:
             try:
                 stdout, _ = proc.communicate(timeout=self.timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
+                kill_and_reap(proc, _REAP_TIMEOUT_SECONDS)
                 raise RuntimeError(f"adapter {name} timed out") from None
             if proc.returncode:
                 raise RuntimeError(f"adapter {name} exited with status {proc.returncode}")

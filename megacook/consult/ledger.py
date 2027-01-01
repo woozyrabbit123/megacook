@@ -13,12 +13,24 @@ Every consult appends one JSON row to ``~/.hermes/state/jarvis-consult.jsonl`` (
 
 Hit rate per chatbot = hit_for hits / consults that surface sat in.  A consult that was
 only agreement, or was never verified, is not a hit -- it is a consult and nothing more.
+
+Rows are validated strictly and fail closed (``UsageError``) on both write and load:
+types are never coerced (``verified: "false"`` is corrupt, not true; ``rounds`` must be
+a non-bool int >= 1 when present), unknown keys are rejected rather than preserved,
+``changed``/``hit_for`` must be lists of strings, surface names and ``hit_for`` entries
+must not repeat, and a corrupt on-disk row is reported as ``path:line`` instead of
+being counted.  Missing/``None`` optional fields keep their historical defaults
+(``ts`` = now, ``rounds`` = 1, ``changed``/``hit_for`` = ``[]``, ``verified`` = false,
+``item``/``note`` = ``""``) so well-formed existing ledgers keep loading.
 """
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import secrets
+import stat
 import tempfile
 import threading
 import time
@@ -39,70 +51,139 @@ ROW_KEYS = ("ts", "id", "item", "question", "surfaces", "rounds", "result", "cha
             "hit_for", "verified", "note")
 
 
+def _timestamp(now: float | None) -> float:
+    """A finite, in-range epoch second, or UsageError -- never a raw crash."""
+    if now is None:
+        return time.time()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise UsageError(f"timestamp must be a number; got {now!r}")
+    try:
+        ts = float(now)
+    except OverflowError:
+        raise UsageError(f"timestamp out of range: {now!r}") from None
+    if not math.isfinite(ts):
+        raise UsageError(f"timestamp must be finite; got {now!r}")
+    try:
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        raise UsageError(f"timestamp out of range: {now!r}") from None
+    return ts
+
+
 def utc_now(now: float | None = None) -> str:
-    ts = time.time() if now is None else float(now)
+    ts = _timestamp(now)
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def make_id(now: float | None = None) -> str:
-    ts = time.time() if now is None else float(now)
+    ts = _timestamp(now)
     stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%m%d-%H%M%S")
     return f"{stamp}-{secrets.token_hex(2)}"
 
 
 def _path(path: Path | str | None) -> Path:
-    return Path(path).expanduser() if path else ledger_path()
+    if path is None or path == "":
+        return ledger_path()
+    if not isinstance(path, (str, Path)):
+        raise UsageError(f"ledger path must be a string or Path; got {path!r}")
+    return Path(path).expanduser()
+
+
+def _non_empty_str(value, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise UsageError(f"{what} must be a non-empty string; got {value!r}")
+    return value
 
 
 def _normalize_surfaces(surfaces) -> list[dict]:
     out: list[dict] = []
     if not isinstance(surfaces, list) or not surfaces:
         raise UsageError("surfaces must be a non-empty list of {name, role}")
+    seen: set[str] = set()
     for item in surfaces:
         if isinstance(item, dict):
+            if set(item) - {"name", "role"}:
+                raise UsageError(
+                    f"each surface must have only name and role; got {sorted(map(repr, item))!r}")
             name, role = item.get("name"), item.get("role")
-        else:
+        elif isinstance(item, (list, tuple)):
             try:
                 name, role = item
-            except (TypeError, ValueError):
+            except ValueError:
                 raise UsageError("each surface must be {name, role}") from None
-        if not name or not role:
-            raise UsageError("each surface needs a name and a role")
-        out.append({"name": str(name), "role": str(role)})
+        else:
+            raise UsageError("each surface must be {name, role}")
+        if (not isinstance(name, str) or not name.strip()
+                or not isinstance(role, str) or not role.strip()):
+            raise UsageError(
+                f"each surface needs a name and a role (non-empty strings); "
+                f"got name={name!r} role={role!r}")
+        if name in seen:
+            raise UsageError(f"duplicate surface {name!r} in one consult")
+        seen.add(name)
+        out.append({"name": name, "role": role})
+    return out
+
+
+def _str_list(value, what: str, *, unique: bool = False) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise UsageError(f"{what} must be a list of strings; got {value!r}")
+    out = [_non_empty_str(item, f"each {what} entry") for item in value]
+    if unique and len(set(out)) != len(out):
+        raise UsageError(f"{what} must not contain duplicates; got {value!r}")
     return out
 
 
 def validate_row(row: dict) -> dict:
-    """Return a clean row with every contract key present; raise UsageError on bad values."""
+    """Return a clean row with every contract key present; raise UsageError on bad values.
+
+    Strict and fail-closed: present values are never coerced, so a corrupt row
+    (``verified: "false"``, ``rounds: "3"``, ``hit_for: "grok"``) is rejected
+    instead of silently inflating hit rates.  Only missing/``None`` optional
+    fields take their historical defaults (see the module docstring).
+    """
     if not isinstance(row, dict):
         raise UsageError("ledger row must be an object")
-    clean = dict(row)
-    for key in ROW_KEYS:
-        clean.setdefault(key, None)
-    if not clean["ts"]:
+    unknown = set(row) - set(ROW_KEYS)
+    if unknown:
+        raise UsageError(f"ledger row has unknown keys: {', '.join(sorted(map(repr, unknown)))}")
+    clean = {key: row.get(key) for key in ROW_KEYS}
+    if clean["ts"] is None or clean["ts"] == "":
         clean["ts"] = utc_now()
-    if not clean["id"]:
-        raise UsageError("ledger row needs an id")
-    if not clean["question"]:
-        raise UsageError("ledger row needs a question")
+    else:
+        clean["ts"] = _non_empty_str(clean["ts"], "ledger row ts")
+    if not isinstance(clean["id"], str) or not clean["id"].strip():
+        raise UsageError("ledger row needs an id (a non-empty string)")
+    if not isinstance(clean["question"], str) or not clean["question"].strip():
+        raise UsageError("ledger row needs a question (a non-empty string)")
+    for key in ("item", "note"):
+        if clean[key] is None:
+            clean[key] = ""
+        elif not isinstance(clean[key], str):
+            raise UsageError(f"ledger row {key} must be a string; got {clean[key]!r}")
     clean["surfaces"] = _normalize_surfaces(clean["surfaces"])
-    clean["rounds"] = int(clean["rounds"] or 1)
+    rounds = clean["rounds"]
+    if rounds is None:
+        clean["rounds"] = 1
+    elif isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+        raise UsageError(f"rounds must be an int >= 1; got {rounds!r}")
     if clean["result"] not in RESULT_VALUES:
         raise UsageError(
             f"result must be one of {', '.join(RESULT_VALUES)}; got {clean['result']!r}")
-    if clean["changed"] is None:
-        clean["changed"] = []
-    if clean["hit_for"] is None:
-        clean["hit_for"] = []
-    if not isinstance(clean["hit_for"], list):
-        clean["hit_for"] = [clean["hit_for"]]
+    clean["changed"] = _str_list(clean["changed"], "changed")
+    clean["hit_for"] = _str_list(clean["hit_for"], "hit_for", unique=True)
     names = {s["name"] for s in clean["surfaces"]}
     for hit in clean["hit_for"]:
         if hit not in names:
             raise UsageError(
                 f"hit_for names {hit!r}, which did not sit in this consult "
                 f"({', '.join(sorted(names))})")
-    clean["verified"] = bool(clean["verified"])
+    if clean["verified"] is None:
+        clean["verified"] = False
+    elif not isinstance(clean["verified"], bool):
+        raise UsageError(f"verified must be true or false; got {clean['verified']!r}")
     if clean["verified"] and clean["result"] not in HIT_RESULTS:
         raise UsageError(
             "verified=true only fits a verified-change or verified-proposal result")
@@ -110,10 +191,6 @@ def validate_row(row: dict) -> dict:
         raise UsageError(
             f"result {clean['result']!r} requires verified=true (a change that was not "
             "verified is unresolved)")
-    if clean["item"] is None:
-        clean["item"] = ""
-    if clean["note"] is None:
-        clean["note"] = ""
     return clean
 
 
@@ -156,12 +233,28 @@ def append_row(row: dict, path: Path | str | None = None) -> dict:
     clean = validate_row(row)
     target = _path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n"
+    data = (json.dumps(clean, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     lock_fd = _lock(target)
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        # O_NOFOLLOW + fstat, mirroring crashlog: a planted symlink (or a fifo /
+        # device) at the ledger path is refused, never appended through.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
-            os.write(fd, line.encode("utf-8"))
+            fd = os.open(target, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UsageError(
+                    f"refusing to append to symlinked ledger {target}") from None
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise UsageError(f"ledger {target} is not a regular file")
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(f"short write appending to ledger {target}")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -171,13 +264,21 @@ def append_row(row: dict, path: Path | str | None = None) -> dict:
 
 
 def load_rows(path: Path | str | None = None) -> list[dict]:
+    """Load and strictly validate every row; corrupt rows raise ``path:line`` UsageError."""
     target = _path(path)
     if not target.exists():
         return []
     rows: list[dict] = []
-    with open(target, encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            text = line.strip()
+    try:
+        fh = open(target, "rb")
+    except OSError as exc:
+        raise UsageError(f"cannot read ledger {target}: {exc}") from None
+    with fh:
+        for lineno, raw in enumerate(fh, 1):
+            try:
+                text = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                raise UsageError(f"{target}:{lineno}: invalid UTF-8") from None
             if not text:
                 continue
             try:
@@ -186,7 +287,10 @@ def load_rows(path: Path | str | None = None) -> list[dict]:
                 raise UsageError(f"{target}:{lineno}: invalid JSON ({exc})") from None
             if not isinstance(row, dict):
                 raise UsageError(f"{target}:{lineno}: row is not a JSON object")
-            rows.append(row)
+            try:
+                rows.append(validate_row(row))
+            except UsageError as exc:
+                raise UsageError(f"{target}:{lineno}: {exc}") from None
     return rows
 
 
@@ -212,6 +316,8 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
                    verified: bool = False, note: str | None = None,
                    path: Path | str | None = None) -> dict:
     """Update the ledger row for ``consult_id`` with the verified outcome."""
+    if not isinstance(consult_id, str) or not consult_id.strip():
+        raise UsageError(f"consult id must be a non-empty string; got {consult_id!r}")
     target = _path(path)
     # Serialise read-modify-rewrite with append_row: flock the ledger's directory
     # so concurrent writers cannot drop each other's update.  A directory lock leaves
@@ -231,8 +337,10 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
         if changed is not None:
             row["changed"] = changed
         if hit_for is not None:
+            # A single surface name is a convenience here; validate_row itself
+            # stays strict (an on-disk string hit_for is corrupt, not wrapped).
             row["hit_for"] = hit_for if isinstance(hit_for, list) else [hit_for]
-        row["verified"] = bool(verified)
+        row["verified"] = verified
         if note is not None:
             row["note"] = note
         rows[idx] = validate_row(row)
@@ -243,23 +351,39 @@ def record_outcome(consult_id: str, *, result: str, changed=None, hit_for=None,
 
 
 def _is_hit(row: dict) -> bool:
-    return (bool(row.get("verified")) and row.get("result") in HIT_RESULTS
-            and bool(row.get("hit_for")))
+    """Only meaningful on a validated row (see _validated_rows)."""
+    return (row["verified"] and row["result"] in HIT_RESULTS and bool(row["hit_for"]))
+
+
+def _validated_rows(rows: list[dict] | None,
+                    path: Path | str | None) -> list[dict]:
+    """Rows from disk or from the caller, strictly validated either way.
+
+    Reporting must never crash raw on, or silently count, a corrupt row, so
+    caller-supplied rows go through the same validator as loaded ones.
+    """
+    if rows is None:
+        return load_rows(path)
+    if not isinstance(rows, (list, tuple)):
+        raise UsageError(f"ledger rows must be a list; got {rows!r}")
+    out = []
+    for i, row in enumerate(rows, 1):
+        try:
+            out.append(validate_row(row))
+        except UsageError as exc:
+            raise UsageError(f"ledger row {i}: {exc}") from None
+    return out
 
 
 def hit_rates(rows: list[dict] | None = None,
               path: Path | str | None = None) -> dict[str, dict]:
     """Per-chatbot hit rate: hits / consults sat in."""
-    rows = load_rows(path) if rows is None else rows
+    rows = _validated_rows(rows, path)
     stats: dict[str, dict] = {}
     for row in rows:
-        names: list[str] = []
-        for s in row.get("surfaces") or []:
-            name = s.get("name") if isinstance(s, dict) else None
-            if name and name not in names:
-                names.append(name)
-        hits = set(row.get("hit_for") or []) if _is_hit(row) else set()
-        for name in names:
+        hits = set(row["hit_for"]) if _is_hit(row) else set()
+        for surface in row["surfaces"]:
+            name = surface["name"]
             slot = stats.setdefault(name, {"consults": 0, "hits": 0, "rate": 0.0})
             slot["consults"] += 1
             if name in hits:
@@ -271,15 +395,11 @@ def hit_rates(rows: list[dict] | None = None,
 
 def summary(rows: list[dict] | None = None,
             path: Path | str | None = None) -> dict:
-    rows = load_rows(path) if rows is None else rows
+    rows = _validated_rows(rows, path)
     results = {r: 0 for r in RESULT_VALUES}
     for row in rows:
-        if row.get("result") in results:
-            results[row["result"]] += 1
-    changed = []
-    for row in rows:
-        if _is_hit(row) and row.get("changed"):
-            changed.append(row["changed"])
+        results[row["result"]] += 1
+    changed = [row["changed"] for row in rows if _is_hit(row) and row["changed"]]
     return {
         "consults": len(rows),
         "results": results,
@@ -292,9 +412,11 @@ def summary(rows: list[dict] | None = None,
 def daily_line(rows: list[dict] | None = None,
                path: Path | str | None = None, day: str | None = None) -> str:
     """One-line daily report: count, best win, per-chatbot hit rate."""
-    rows = load_rows(path) if rows is None else rows
+    if day is not None and not isinstance(day, str):
+        raise UsageError(f"day must be a string; got {day!r}")
+    rows = _validated_rows(rows, path)
     if day:
-        rows = [r for r in rows if str(r.get("ts", "")).startswith(day)]
+        rows = [r for r in rows if r["ts"].startswith(day)]
     info = summary(rows)
     per = ", ".join(f"{name} {s['hits']}/{s['consults']} ({s['rate']:.0%})"
                     for name, s in info["per_surface"].items()) or "none"

@@ -116,10 +116,12 @@ megacook secgate --kind merge --file artifact.txt
 
 `megacook enable-provider <provider>` clears a hard-disable on a provider after
 the owner has checked the account. A disabled provider is skipped by the router
-until it is re-enabled this way; the provider name is the only argument.
+until it is re-enabled this way; the provider name is the only argument. The
+name must be a provider key from the config (e.g. `zai`), not a model id;
+anything else is refused as an unknown provider.
 
 ```bash
-megacook enable-provider deepseek
+megacook enable-provider zai
 ```
 
 ## megacook alert
@@ -259,6 +261,45 @@ directory to check.
 megacook vibe check ~/.local/state/megacook/vibe/<run-id>
 ```
 
+## megacook vibe build
+
+`megacook vibe build <plan-dir> --repo <git-repo>` executes a vibe plan. It
+revalidates the plan and refuses to run when the plan is invalid, the target
+repository has uncommitted changes, bubblewrap is missing, or the kill switch
+is active. Each dependency wave runs in parallel (up to `--max-parallel`,
+default 4), every task in its own git worktree based on the completed
+previous wave, using the sandboxed free-model worker (`--worker-cmd` runs a
+scripted command instead, still sandboxed; there is no unsandboxed mode).
+Changes outside a task's declared files — including symlink escapes and
+`.git` tampering — are rejected, and the task's declared test runs inside
+the sandbox. Successful tasks are integrated into a dedicated local branch
+(`--branch`, default `vibe-build/<plan>-<hash>`); a merge conflict or failed
+test gets a bounded retry (`--retries`, default 1), then dependent tasks are
+marked blocked while unrelated tasks continue. State is persisted privately
+in `<plan-dir>/build-state.json` after every task, so re-running resumes
+without repeating completed tasks and safely rebuilds an interrupted one.
+Finally every acceptance check's mapped tests run on the integration branch
+and `<plan-dir>/build-report.json` (mode 600) maps each check to its result;
+the exit code is non-zero unless everything passes. The current branch and
+working tree are never modified, and nothing is pushed or turned into a pull
+request. Other options: `--model` (repeatable `opencode/<free-model>`),
+`--timeout`, `--test-timeout`, `--work-root` (default
+`<plan-dir>/.vibe-build`), `--kill-switch-path`, and `--json`.
+
+```bash
+megacook vibe build ./vibe-demo --repo ~/src/my-app --max-parallel 4
+```
+
+## megacook vibe status
+
+`megacook vibe status <plan-dir>` shows the persisted build state for a plan
+(per-task status and attempts, integration branch); `--json` prints it as
+JSON. Before any build it reports every task as pending.
+
+```bash
+megacook vibe status ./vibe-demo
+```
+
 ## megacook remote-queue
 
 `megacook remote-queue` is a shared lease-based queue for workers on several
@@ -289,3 +330,51 @@ request. Its subcommands are `run`, `serve`, `submit` and `status`. Run
 ```bash
 megacook selfbuild status
 ```
+
+## megacook batch
+
+`megacook batch` runs resumable record and document processing through the
+loopback router (literal `127.0.0.1`/`[::1]` only; `--router-url` overrides
+the config port). It needs no provider keys of its own: the router enforces
+the kill switch, the £0/free-model wall, privacy and approval checks on every
+call. Results are written locally only.
+
+```bash
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch document ./notes --task summarise|extract|translate --out result.json
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl
+megacook batch cancel --out results.jsonl
+```
+
+`run` reads JSONL records, each with a stable string/integer `id`; the prompt
+template supports `{field}` placeholders (and `{{`/`}}` for literal braces)
+with no attribute access, format specs or code evaluation, and a missing
+field fails the batch before any model call. `document` takes a plain-text or
+Markdown file or directory, splits at headings/paragraphs into
+`--chunk-chars` chunks (default 6000), maps each chunk, then hierarchically
+reduces groups of `--reduce-group` (default 4) to one result; extracted items
+keep `source_file`/`chunk`/`chunk_id` references, and `--language` sets the
+translate target (default English). Document output defaults to
+`<name>.megacook-batch.json` in the current directory.
+
+Shared options: `--concurrency N` (default 4), `--max-calls N` (default 1000,
+counting retries; reaching it pauses the batch), `--max-wait-seconds S`
+(default 3600; overall limit for waiting out quota `Retry-After`),
+`--model` (default `auto`), `--state-dir`, and `--new-batch` (discard the
+checkpoint and start over — required after inputs change, since resume
+otherwise refuses changed input/template/document hashes). `run` and
+`document` accept `--dry-run`, which prints record/chunk counts and estimated
+calls (map + reduce) without contacting a model or writing state.
+
+Progress is persisted after every record in `<out>.megacook-batch/`
+(directory 0700, files 0600), output records are written in deterministic
+input order with `id`/`status`/`model`/`result`, and a lock file prevents two
+processes running the same batch. A kill switch turning on mid-run, quota
+exhaustion past the wait limit, the call cap, or `cancel` all pause/cancel
+without losing completed records; `resume` (identified by `--out` or
+`--state-dir`) skips completed records. Exit code is 0 only when the batch
+completes. Symlinks are never followed out of a document input directory,
+input files are never overwritten, output must not be inside the document
+input directory, and writing through an existing output symlink is refused.
+Prompts and upstream error bodies never appear in error messages.

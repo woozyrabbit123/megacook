@@ -219,6 +219,8 @@ def test_main_exit_codes_json_and_error_paths(monkeypatch, tmp_path, capsys):
         raise visual_review.ReviewError("review down")
 
     monkeypatch.setattr(visual_review, "review", review_boom)
+    # A requested review that errors is UNVERIFIED/error (2) per
+    # docs/vibe-see.md, never a PASS (0) on the deterministic verdict alone.
     assert see.main(["--url", "http://127.0.0.1:9/", "--out", str(tmp_path),
-                     "--spec", str(spec)]) == 0
+                     "--spec", str(spec)]) == 2
     assert "REVIEW ERROR: review down" in capsys.readouterr().err

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -46,11 +47,52 @@ def cache_key(body, agent: str, trust: str, gate: str = "") -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _validate_ttl(ttl_seconds) -> float:
+    """A TTL must be finite and positive, mirroring config validation.
+
+    NaN/inf TTLs never expire (``expires <= now`` is False for NaN), and
+    bool/zero/negative TTLs silently turn the cache off or shrink it to a
+    second, so reject them instead of coercing.
+    """
+    if isinstance(ttl_seconds, bool):
+        raise ValueError("ttl_seconds must be a finite number > 0")
+    try:
+        ttl = float(ttl_seconds)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("ttl_seconds must be a finite number > 0") from None
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("ttl_seconds must be a finite number > 0")
+    return ttl
+
+
+def _validate_limit(name, value) -> int:
+    """An entry/byte limit must be an integer >= 1, mirroring config.
+
+    Bool, fractional, non-finite, zero and negative limits were silently
+    coerced by int() (True -> 1, 2.9 -> 2, -5 -> evict everything).
+    Integral floats and numeric strings keep working as before.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer >= 1")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be an integer >= 1")
+        value = int(value)
+    else:
+        try:
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{name} must be an integer >= 1") from None
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
 class ResponseCache:
     def __init__(self, ttl_seconds=300, max_entries=256, max_bytes=8 * 1024 * 1024, clock=time.time):
-        self.ttl = float(ttl_seconds)
-        self.max_entries = int(max_entries)
-        self.max_bytes = int(max_bytes)
+        self.ttl = _validate_ttl(ttl_seconds)
+        self.max_entries = _validate_limit("max_entries", max_entries)
+        self.max_bytes = _validate_limit("max_bytes", max_bytes)
         self.clock = clock
         self._lock = threading.Lock()
         self._items = OrderedDict()
@@ -110,9 +152,9 @@ class ResponseCache:
         """
         # Validate/convert and read the clock before mutating anything, so a
         # bad argument or clock error leaves the old limits fully intact.
-        ttl = None if ttl_seconds is None else float(ttl_seconds)
-        entries = None if max_entries is None else int(max_entries)
-        nbytes = None if max_bytes is None else int(max_bytes)
+        ttl = None if ttl_seconds is None else _validate_ttl(ttl_seconds)
+        entries = None if max_entries is None else _validate_limit("max_entries", max_entries)
+        nbytes = None if max_bytes is None else _validate_limit("max_bytes", max_bytes)
         now = self.clock()
         with self._lock:
             if ttl is not None:

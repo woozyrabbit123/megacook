@@ -29,8 +29,11 @@ What one call does:
 
 * opens the URL in headless Chromium at **desktop 1280×800** and **mobile 390×844**
   (`is_mobile`, touch, DPR 2),
-* takes `shot-<vp>.png` before and `shot-<vp>-after.png` after the main flow
-  (full page), plus `shot-<vp>-<name>.png` for any `{"op": "screenshot", "name": ...}` step,
+* takes `shot-<vp>.png` before the main flow and, when a flow is given,
+  `shot-<vp>-after.png` after it (full page by default), plus
+  `shot-<vp>-<name>.png` for any `{"op": "screenshot", "name": ...}` step
+  (named-step shots are files in the out directory only: they are not listed
+  in `report["screenshots"]` and are not sent to the reviewer),
 * runs the flow steps on **both** viewports,
 * records `console.error` text, uncaught page errors, failed requests and 4xx/5xx
   responses, tagged with viewport and phase (`load` / `flow`),
@@ -69,15 +72,24 @@ python -m megacook.vibe.see --url http://127.0.0.1:8000 --out shots \
 python -m megacook.vibe.visual_review --report shots/see-report.json --spec spec.md
 ```
 
-Exit codes: `0` PASS, `1` FAIL, `2` UNVERIFIED / error. `--no-vision` skips
-screenshots and reviews page structure + console evidence only. `--no-review`
-stops after capture. `--allow-direct-gemini` opts in to the direct Gemini
-free-tier endpoint (it is refused while the kill switch is on or content is
-private).
+Exit codes: `0` PASS, `1` FAIL, `2` UNVERIFIED / error. That includes a
+requested review that produces no verdict (unreadable `--spec`, or no reviewer
+model returning a valid reply): it exits `2`, never `0` on the deterministic
+verdict alone — unless the deterministic verdict is already FAIL, which stays
+`1` because the browser proved it. Capture-only runs (no `--spec`, or
+`--no-review`) exit `0`/`1` on the deterministic verdict. `--no-vision` still
+captures screenshots, but does not send them to a model: the review uses page
+structure + console evidence only. `--no-review` stops after capture (a
+`--spec` given with it is ignored). `--allow-direct-gemini` opts in to the
+direct Gemini free-tier endpoint (it is refused while the kill switch is on or
+content is private). Both CLIs also accept `--router-url` (default
+`http://127.0.0.1:8787`) and `--json` (print the full JSON result instead of
+the summary); `visual_review` additionally accepts `--out` for where to write
+the review JSON (default: `see-review.json` next to the report).
 
 The reviewer sends the spec, the deterministic evidence (flow results, errors,
-structure) and the screenshots (desktop/mobile, before/after) to a vision model and
-requires one JSON object:
+structure) and the readable screenshots (desktop/mobile, before and — when a
+flow ran — after) to a vision model and requires one JSON object:
 
 ```json
 {"verdict": "PASS|FAIL|UNVERIFIED",
@@ -93,7 +105,9 @@ next target is tried; the model gets its validation errors back once per target)
 * `verdict` must be in `PASS` / `FAIL` / `UNVERIFIED`; at least one check.
 * `PASS` needs every check `pass`, no blocker/major issue **and no `unknown` check**.
 * `FAIL` needs at least one failed check or a blocker/major issue.
-* `UNVERIFIED` is for "no failure found, but something could not be confirmed".
+* `UNVERIFIED` is for "no failure found, but something could not be confirmed";
+  it is rejected if any check failed or any blocker/major issue is present
+  (that is a `FAIL`).
 * Checks with `pass`/`fail` need non-empty evidence; the reply must be parseable JSON
   (a fenced ```json block is tolerated).
 
@@ -168,8 +182,10 @@ runs the real model review end-to-end; without the variable it skips.
 
 * `summary_markdown(report, review)` renders a PR-comment table (verdict, check
   list, screenshots, machine defects) — attach it with the screenshot PNGs to the PR.
-* The screenshots in `report["screenshots"]` are absolute paths; the caller copies
-  them where the PR body can link them (`summary_markdown(..., shot_prefix=...)`).
+* The screenshots in `report["screenshots"]` (and `report["report_path"]`) are
+  absolute paths, even when the out directory was given as a relative path; the
+  caller copies them where the PR body can link them
+  (`summary_markdown(..., shot_prefix=...)`).
 * SEE evidence is evidence for the PR stage, not a merge gate by itself: a `FAIL`
   goes back to the builder like a failing test; the reviewer stays a different model
   from the builder.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import ipaddress
 import math
 import os
@@ -324,9 +325,155 @@ def _extra_providers(cfg: dict) -> dict:
     return out
 
 
+# Every key validate() understands, per section.  Anything else is
+# rejected: an unknown key is almost always a typo (kill_swtich_path,
+# enabeld = false, a misspelled [securty] table), and silently ignoring
+# it leaves the operator believing a safeguard or limit is configured
+# while the default applies.  Free-form tables whose keys are names,
+# not settings -- extra_providers, providers, roles, routing.prefer,
+# security.send_recipient_paths -- are checked one level down instead.
+# Synthesised keys (local_models providers) are listed so a validated
+# config re-validates.
+_KNOWN_SECTION_KEYS = {
+    "server": {"host", "port", "timeout_seconds", "max_body_bytes",
+               "state_dir", "backoff_base_seconds", "backoff_max_seconds"},
+    "ranking": {"half_life_seconds", "latency_scale_seconds",
+                "latency_penalty", "quality_aware", "quality_min_samples",
+                "quality_half_life_seconds", "quality_weight",
+                "quality_live_outcomes"},
+    "adaptive": {"enabled", "half_life_seconds", "rate_limit_threshold",
+                 "rate_limit_streak", "slow_seconds"},
+    "limits": {"max_attempts_per_task", "max_identical_requests_per_task"},
+    "retry": {"enabled", "max_retries", "max_wait_seconds",
+              "queue_when_exhausted", "queue_max_wait_seconds"},
+    "tool_results": {"enabled", "compact_over_chars", "keep_fields"},
+    "prefix_guard": {"enabled"},
+    "structured": {"strict"},
+    "priority": {"interactive_reserve_fraction", "normal_reserve_fraction",
+                 "queue_ageing_seconds", "low_quota_fraction"},
+    "local_models": {"enabled", "policy", "endpoints", "models",
+                     "max_concurrency", "queue_timeout_seconds",
+                     "recheck_seconds", "timeout_seconds",
+                     "probe_timeout_seconds"},
+    "autoscaler": {"dry_run", "max_workers", "min_workers",
+                   "ram_brake_fraction", "max_load", "rate_limit_brake",
+                   "rate_limit_window_seconds", "interval_seconds",
+                   "tasks_per_worker", "worker_mb", "requests_per_task",
+                   "scale_up_cycles", "scale_down_cycles", "reserve_mb",
+                   "swap_extra_reserve_mb", "pacing_minutes",
+                   "swap_pressure_fraction", "quota_safety_fraction",
+                   "adapter_timeout_seconds", "adapter"},
+    "heartbeat": {"enabled", "node_id", "peer_id", "transport",
+                  "shared_dir", "bind", "port", "peer_url",
+                  "interval_seconds", "miss_threshold", "down_threshold",
+                  "max_skew_seconds", "secret_env", "on_peer_down",
+                  "takeover_command", "takeover_priority",
+                  "hook_timeout_seconds"},
+    "backup": {"dir", "keep"},
+    "health": {"router_timeout_seconds", "autoscaler_stale_seconds",
+               "watchdog_interval_seconds"},
+    "alert": {"hook", "timeout_seconds"},
+    "nodes": {"join_token", "stale_after_seconds"},
+    "security": {"kill_switch_path", "send_tool_policy",
+                 "send_tool_patterns", "send_tool_names",
+                 "send_tool_strict", "send_recipient_paths",
+                 "private_providers", "private_patterns",
+                 "redact_denylist", "redact_denylist_file",
+                 "private_markers"},
+    "routing": {"enabled", "long_context_chars", "compact_context",
+                "context_learned_ttl_seconds", "prefer"},
+    "cache": {"enabled", "ttl_seconds", "max_entries", "max_bytes",
+              "persistent", "dir", "recover_streams"},
+    "opencode_workers": {"bin", "models", "queue_file", "checkpoint_dir",
+                         "events_max_bytes", "max_concurrency",
+                         "job_timeout_seconds", "max_attempts",
+                         "backoff_base_seconds", "backoff_max_seconds",
+                         "poll_seconds", "state_refresh_seconds",
+                         "retry_delay_seconds", "max_retries",
+                         "retry_backoff_seconds", "dead_letter_file"},
+    "sendguard": {"owner_email", "owner_email_env", "plus_addressing"},
+}
+_KNOWN_TOP_KEYS = set(_KNOWN_SECTION_KEYS) | {
+    "providers", "extra_providers", "roles"}
+_KNOWN_PROVIDER_KEYS = {
+    "enabled", "base_url", "anonymous", "api_key_env", "account_id_env",
+    "chat_path", "reset_timezone", "reset_time", "models",
+    "allowed_classes", "no_personal_context", "max_concurrency",
+    "monthly", "rpm", "daily", "neurons_daily",
+    # Synthesised for [local_models] endpoints by validate() itself.
+    "local_models", "queue_timeout_seconds", "recheck_seconds",
+    "timeout_seconds",
+}
+_KNOWN_MODEL_KEYS = {
+    "id", "free", "enabled", "rpm", "daily", "training", "capabilities",
+    "max_output_tokens", "min_output_tokens", "max_request_bytes",
+    "context_tokens", "input_neurons_per_million",
+    "output_neurons_per_million",
+}
+_KNOWN_ROLE_KEYS = {"max_output_tokens", "model", "reasoning_effort",
+                    "priority"}
+_KNOWN_ADAPTER_KEYS = {"type", "plugin", "queue_depth",
+                       "current_workers", "set_workers"}
+_KNOWN_ADAPTER_ACTION_KEYS = {"command", "url", "method", "json_path",
+                              "token_env", "body_field"}
+
+
+def _unknown_keys(table, known, path, problems):
+    if not isinstance(table, dict):
+        return  # shape errors are reported by the main validation below
+    for key in table:
+        if key in known:
+            continue
+        shown = key if isinstance(key, str) and key.isprintable() \
+            and len(key) <= 64 else repr(key)[:64]
+        where = f"{path}.{shown}" if path else shown
+        hint = ""
+        if isinstance(key, str):
+            close = difflib.get_close_matches(key, sorted(known), n=1)
+            if close:
+                hint = f" (did you mean {close[0]}?)"
+        problems.append(f"{where}{hint}")
+
+
+def _reject_unknown_keys(cfg: dict) -> None:
+    problems = []
+    _unknown_keys(cfg, _KNOWN_TOP_KEYS, "", problems)
+    for section, known in _KNOWN_SECTION_KEYS.items():
+        _unknown_keys(cfg.get(section), known, section, problems)
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for name, spec in providers.items():
+            _unknown_keys(spec, _KNOWN_PROVIDER_KEYS,
+                          f"providers.{name}", problems)
+            models = spec.get("models") if isinstance(spec, dict) else None
+            if isinstance(models, list):
+                for i, model in enumerate(models):
+                    _unknown_keys(model, _KNOWN_MODEL_KEYS,
+                                  f"providers.{name}.models[{i}]", problems)
+    roles = cfg.get("roles")
+    if isinstance(roles, dict):
+        for name, spec in roles.items():
+            _unknown_keys(spec, _KNOWN_ROLE_KEYS, f"roles.{name}", problems)
+    autoscaler = cfg.get("autoscaler")
+    adapter = autoscaler.get("adapter") if isinstance(autoscaler, dict) else None
+    _unknown_keys(adapter, _KNOWN_ADAPTER_KEYS, "autoscaler.adapter", problems)
+    if isinstance(adapter, dict):
+        for action in ("queue_depth", "current_workers", "set_workers"):
+            _unknown_keys(adapter.get(action), _KNOWN_ADAPTER_ACTION_KEYS,
+                          f"autoscaler.adapter.{action}", problems)
+    if problems:
+        shown = ", ".join(problems[:20])
+        if len(problems) > 20:
+            shown += f", and {len(problems) - 20} more"
+        raise ConfigError("unknown config key(s): " + shown
+                          + " -- fix the spelling or remove them; "
+                          "unknown keys are never silently ignored")
+
+
 def validate(cfg: dict) -> dict:
     if not isinstance(cfg, dict):
         raise ConfigError("config must be a table")
+    _reject_unknown_keys(cfg)
     cfg = apply_defaults(copy.deepcopy(cfg))
     try:
         s = cfg["server"]

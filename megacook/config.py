@@ -790,6 +790,18 @@ def validate(cfg: dict) -> dict:
         sec.setdefault("kill_switch_path", "/etc/megacook/kill-switch")
         if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
             raise ConfigError("security.kill_switch_path must be a non-empty path")
+        # A relative path would resolve against each process's CWD, so the
+        # router, worker and consult launched from different directories
+        # would check different files and a flipped switch could be missed.
+        # Require an absolute path or ~/... (the user layout provision.py
+        # writes); padded/NUL-bearing values can never name that file.
+        _ks = sec["kill_switch_path"]
+        if (_ks != _ks.strip() or "\x00" in _ks
+                or not (_ks.startswith("/") or _ks.startswith("~/"))):
+            raise ConfigError(
+                "security.kill_switch_path must be an absolute path or "
+                "start with ~/ (a relative path would resolve against each "
+                "process's working directory)")
         sec.setdefault("send_tool_policy", "enforce")
         if sec["send_tool_policy"] not in ("off", "flag", "block", "enforce"):
             raise ConfigError("security.send_tool_policy must be off, flag, block or enforce")
@@ -1084,6 +1096,40 @@ def load(path=None) -> dict:
     if denylist and not Path(denylist).expanduser().is_file():
         raise ConfigError(f"denylist file {denylist} is missing")
     return cfg
+
+
+def load_optional() -> dict | None:
+    """load(), but None when no config is installed at the default path.
+
+    An explicitly configured MEGACOOK_CONFIG that is missing, and any
+    other load failure (unparseable, unsafe permissions, invalid), still
+    raise: callers gating on security.kill_switch_path must fail closed
+    rather than silently drop the operator's custom path.
+    Probe with lstat, not exists(): exists() follows symlinks and
+    swallows OSError, so a dangling symlink or an unsearchable parent
+    directory would read as "no config" and drop the configured path.
+    Only ENOENT/ENOTDIR prove nothing is installed; any other OSError
+    propagates so callers fail closed.  A dangling symlink lstats fine,
+    so load() runs and raises on it.
+
+    ``config_path()`` falls back to the bundled ``DEFAULT_TEMPLATE`` when
+    no config is discovered; that is "nothing installed", not an operator
+    config, so it also returns None.  Loading the template here would
+    fail closed on its production permissions (e.g. a missing
+    /etc/megacook kill-switch directory) in a dev checkout, and its
+    kill_switch_path is the system path callers already check
+    unconditionally, so no configured path is dropped.  An explicit
+    MEGACOOK_CONFIG pointing at the template still loads (and raises).
+    """
+    if not os.environ.get("MEGACOOK_CONFIG"):
+        discovered = config_path()
+        if discovered == DEFAULT_TEMPLATE:
+            return None
+        try:
+            discovered.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    return load()
 
 
 def state_dir(cfg) -> Path:

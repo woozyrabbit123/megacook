@@ -69,6 +69,8 @@ def add_build_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-pr", action="store_true", help="commit only: do not push or open a PR")
     p.add_argument("--no-draft", action="store_true", help="open the PR ready-for-review instead of draft")
     p.add_argument("--gh-bin", default="gh")
+    p.add_argument("--kill-switch-path", default=None,
+                   help="also honour this kill-switch file in addition to the configured security.kill_switch_path")
     p.add_argument("--json", action="store_true", help="print one JSON object to stdout")
 
 
@@ -107,6 +109,23 @@ def config_from_args(args) -> BuildConfig:
     gates = tuple(g.strip() for g in (args.gates or "").split(",") if g.strip())
     secgate_cmd = tuple(shlex.split(args.secgate_cmd)) if getattr(args, "secgate_cmd", None) else ()
     pr_repo = None if getattr(args, "no_pr", False) else getattr(args, "pr_repo", None)
+    # --kill-switch-path ADDS to the configured security.kill_switch_path,
+    # never replaces it (help text: "also honour").  Always load the
+    # configured path and union the two.  No config at the default path is benign
+    # (no config => no custom path; env/user/system defaults still apply),
+    # but any other load failure fails closed: proceeding could silently
+    # drop the operator's custom kill-switch path.
+    flag_path = getattr(args, "kill_switch_path", None)
+    try:
+        from .. import config as _config
+        loaded = _config.load_optional()
+        configured = ((loaded or {}).get("security") or {}).get("kill_switch_path")
+    except Exception as e:
+        raise OSError(
+            f"cannot load config to determine kill_switch_path; "
+            f"refusing to run ungated: {e}") from e
+    kill_switch_path = tuple(
+        dict.fromkeys(p for p in (configured, flag_path) if p)) or None
     cfg = BuildConfig(
         repo=repo, base=args.base, base_branch=args.base_branch,
         test_cmd=args.test_cmd, max_rounds=args.max_rounds, stuck_after=args.stuck_after,
@@ -114,7 +133,7 @@ def config_from_args(args) -> BuildConfig:
         allow_missing_gates=args.allow_missing_gates,
         fork_remote=args.fork_remote, fork_owner=args.fork_owner,
         pr_repo=pr_repo, pr_draft=not getattr(args, "no_draft", False),
-        gh_bin=args.gh_bin,
+        gh_bin=args.gh_bin, kill_switch_path=kill_switch_path,
     )
     if not getattr(args, "json", False):
         cfg.notify = lambda msg: print(f"[selfbuild] {msg}", file=sys.stderr, flush=True)

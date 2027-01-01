@@ -196,6 +196,7 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
                 screens_dir: Path | str | None = None, rounds: int = 1,
                 ledger_path: Path | str | None = None) -> dict:
     """Run one consult end to end (or a side-effect-free plan when ``dry_run``)."""
+    guard.check_kill_switch()
     home_path = Path(home).expanduser() if home else state_home()
     if isinstance(seats, str) or seats is None:
         seat_list = parse_seats(seats)
@@ -355,6 +356,14 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             surface = seat.surface
             out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
             try:
+                # Recheck immediately before sending, per seat: the entry
+                # check may be minutes old by now (seat parsing, context
+                # read, tab opening, rate-limit reservation), and a switch
+                # flipped in that window must stop this send.  No cfg is
+                # passed or cached, so guard re-reads the configured
+                # security.kill_switch_path (plus env/user/system) each
+                # time; PolicyRefusal propagates out of work() below.
+                guard.check_kill_switch()
                 out["sent_at"] = ledger.utc_now(sent_at)
                 answer = reader.deliver_and_read(
                     tab, entry["prompt"], entry["marker"], entry["end_marker"],

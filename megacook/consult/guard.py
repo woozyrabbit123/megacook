@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..privacy import kill_switch_any
 from . import MAX_PACK_CHARS
 from .errors import PolicyRefusal, UsageError
 
@@ -149,6 +150,30 @@ def check_pack_size(text: str, limit: int = MAX_PACK_CHARS) -> None:
 def check_pack(text: str, limit: int = MAX_PACK_CHARS, source: str = "") -> None:
     check_pack_size(text, limit)
     check_text(text, source)
+
+
+def check_kill_switch(cfg: dict | None = None) -> None:
+    """Refuse to open or drive any consult while the kill switch is on.
+
+    The configured ``security.kill_switch_path`` counts, so a switch created at
+    the path the operator configured stops a consult even though no caller
+    passes a config.  A config that cannot be loaded fails closed: the
+    configured path is then unknowable, so falling back to the
+    env/user/system paths could silently drop an active configured switch.
+    Only a genuinely absent default config (``load_optional()`` is None, so
+    no configured path can exist) falls back to those paths.
+    """
+    if cfg is None:
+        try:
+            from .. import config as _config
+            cfg = _config.load_optional()
+        except Exception as exc:
+            raise PolicyRefusal(
+                "kill switch check failed: could not load config, so the "
+                f"configured kill-switch path cannot be verified: {exc}. "
+                "Refusing to contact any chatbot.") from exc
+    if kill_switch_any(cfg):
+        raise PolicyRefusal("kill switch is active: refusing to contact any chatbot")
 
 
 def guard_path(path: str | Path) -> None:

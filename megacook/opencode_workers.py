@@ -77,6 +77,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .privacy import kill_switch_any
 from .private_fs import atomic_write_text
 from .store import Store
 from .worker_checkpoint import (
@@ -634,7 +635,7 @@ class _EventJournal:
 
 
 def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencode",
-               timeout: float = 900.0, env: dict | None = None,
+               timeout: float = 900.0, env: dict | None = None, cfg: dict | None = None,
                answer_file: str | None = None, clock=time.time, sandbox: bool = True,
                home=None, auth_file=None, bwrap: str = "bwrap",
                session_id: str | None = None, continue_prompt: str | None = None,
@@ -658,6 +659,24 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     ``$HOME`` and a cleared environment; if bwrap is unavailable the job fails
     closed instead of running with the host home directory readable.
     """
+    if cfg is None:
+        # Lazy-load so a direct caller still honours the configured
+        # security.kill_switch_path.  No config at the default path is benign
+        # (defaults only); any other load failure fails closed rather than running
+        # without knowing the operator's custom path.
+        try:
+            from . import config as _config
+            cfg = _config.load_optional()
+        except Exception as e:
+            return WorkerResult(
+                model=model, success=False, rc=None, seconds=0.0,
+                error=f"kill switch check failed: cannot load config ({e}); "
+                      f"refusing to run a worker",
+                started=time.time())
+    if kill_switch_any(cfg):
+        return WorkerResult(model=model, success=False, rc=None, seconds=0.0,
+                            error="kill switch is active: refusing to run a worker",
+                            started=time.time())
     if not model.startswith(LOCAL_PREFIX) or "/" in model[len(LOCAL_PREFIX):]:
         raise OpenCodeWorkerError(f"model {model!r} is not an 'opencode/<id>' Zen free model id")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -878,9 +897,24 @@ class WorkerPool:
     rotation, backoff and concurrency without touching the network.
     """
 
-    def __init__(self, cfg: dict, store: Store | None = None, *, runner=None,
-                 discover=discover_models, sleep=time.sleep, clock=time.time,
-                 env: dict | None = None):
+    def __init__(self, cfg: dict | None = None, store: Store | None = None, *,
+                 runner=None, discover=discover_models, sleep=time.sleep,
+                 clock=time.time, env: dict | None = None):
+        if not cfg:
+            # Direct construction without a config must not run ungated:
+            # adopt the on-disk config (incl. security.kill_switch_path),
+            # and refuse if there is none or it cannot be loaded.
+            try:
+                from . import config as _config
+                cfg = _config.load_optional()
+            except Exception as e:
+                raise OpenCodeWorkerError(
+                    f"kill switch check failed: cannot load config ({e}); "
+                    f"refusing to start a worker pool") from e
+            if not cfg:
+                raise OpenCodeWorkerError(
+                    "WorkerPool needs a config: none was passed and no "
+                    "config file is installed")
         self.cfg = cfg
         self.store = store
         self.oc = cfg.get("opencode_workers") or {}
@@ -916,7 +950,7 @@ class WorkerPool:
         self.retry_delay = float(self.oc.get("retry_delay_seconds") or 1)
         self._runner = runner or (lambda model, prompt, workdir, **kw: run_worker(
             model, prompt, workdir, opencode_bin=self.bin, timeout=self.job_timeout,
-            env=env, **kw))
+            env=env, cfg=self.cfg, **kw))
         self._discover = discover
         self._sleep = sleep
         self._clock = clock
@@ -2242,6 +2276,28 @@ class WorkerPool:
         Stops early when a rate-limit backoff is active and nothing is in
         flight; remaining jobs stay in the queue for the next tick.
         """
+        blocked = "kill switch is active" if kill_switch_any(self.cfg) else None
+        if blocked is None and not (
+                (self.cfg.get("security") or {}).get("kill_switch_path")):
+            # Constructed directly with a cfg that carries no configured
+            # switch path: union in the on-disk config's path rather than
+            # silently dropping it.  A load failure blocks (fail closed);
+            # no config at the default path is benign.
+            try:
+                from . import config as _config
+                loaded = _config.load_optional()
+            except Exception as e:
+                blocked = (f"kill switch check failed: cannot load config "
+                           f"({e}); refusing to run workers")
+            else:
+                if loaded and kill_switch_any(loaded):
+                    blocked = "kill switch is active"
+        if blocked is not None:
+            self._load_state()
+            summary = self.summary()
+            summary.update(ran=0, succeeded=0, requeued=0, parked=0, recovered=0,
+                           blocked=blocked)
+            return summary
         self._load_state()
         self.models
         recovered = self.recover()

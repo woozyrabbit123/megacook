@@ -1120,6 +1120,98 @@ def redact_value(value, terms, patterns=None):
     return _redact_structured(value, clean)
 
 
+USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
+
+
+def _xdg_user_kill_switch_on() -> bool:
+    """True when a switch sits beside an XDG-layout config.
+
+    ``USER_KILL_SWITCH`` only names ``~/.config/...``; an operator whose
+    config lives under ``$XDG_CONFIG_HOME/megacook/`` will drop the switch
+    there.  Per the XDG base-directory spec a relative (or empty)
+    ``XDG_CONFIG_HOME`` is ignored, never resolved against the process CWD.
+    """
+    raw = os.environ.get("XDG_CONFIG_HOME", "")
+    if not raw:
+        return False
+    base = Path(raw)
+    if not base.is_absolute():
+        return False
+    return kill_switch_active(base / "megacook" / "kill-switch")
+
+
+def _configured_kill_switch_on() -> bool:
+    """True when the *currently configured* kill-switch path is flipped.
+
+    The config is reloaded on every check, so an explicit, empty or stale
+    ``cfg`` held by a long-lived caller (a worker pool built once, a
+    programmatic ``BuildConfig(kill_switch_path=None)``) can never drop a
+    configured path that has since moved: paths only ever accumulate.
+    ``config.load_optional()`` returning None means no config is installed,
+    so no configured path can exist and the env/user/system checks already
+    done are complete; any other load failure means the configured path
+    cannot be verified, which fails closed (reads ON).
+    """
+    try:
+        # Lazy import: config imports this module, so a top-level import
+        # would be circular.  By call time both modules are fully loaded.
+        from . import config as _config
+        loaded = _config.load_optional()
+    except Exception:
+        return True
+    if loaded is None:
+        return False
+    try:
+        return kill_switch_on(loaded)
+    except Exception:
+        return True
+
+
+def kill_switch_any(cfg=None) -> bool:
+    """True when the kill switch is on: env, configured, user or system path.
+
+    Use at outbound/worker entry points that do not already run behind the
+    router or SendGuard.  Fails closed like :func:`kill_switch_on`.
+
+    ``cfg`` is unioned with, never substituted for, the config currently on
+    disk: the configured ``security.kill_switch_path`` is reloaded on every
+    call, so passing ``{}`` or a stale cfg cannot silently drop it, and a
+    config that cannot be loaded reads as ON.  The user switch is honoured
+    at both ``~/.config/megacook/kill-switch`` and, when
+    ``XDG_CONFIG_HOME`` is absolute, ``$XDG_CONFIG_HOME/megacook/kill-switch``.
+    """
+    if kill_switch_on(cfg or {}):
+        return True
+    if kill_switch_active(USER_KILL_SWITCH):
+        return True
+    if _xdg_user_kill_switch_on():
+        return True
+    return _configured_kill_switch_on()
+
+
+def kill_switch_any_paths(paths=None) -> bool:
+    """True when any of ``paths`` (str/tuple/list/None) or a default switch is on.
+
+    The base case is unconditional: ``kill_switch_any(None)`` (env, system,
+    user/XDG paths and the currently configured path, reloaded) is always
+    checked first, so an empty/None path set can never skip those checks.
+    Extra paths only ever add to the OR.
+    """
+    if kill_switch_any(None):
+        return True
+    if not paths:
+        return False
+    if isinstance(paths, (str, os.PathLike)):
+        paths = (paths,)
+    flat = []
+    for p in paths:
+        if isinstance(p, (tuple, list)):
+            flat.extend(q for q in p if q)
+        elif p:
+            flat.append(p)
+    return any(kill_switch_active(p) for p in flat)
+
+
 def kill_switch_on(cfg) -> bool:
     path = (cfg.get("security") or {}).get("kill_switch_path")
     env_flag = os.environ.get("MEGACOOK_KILL_SWITCH", "").strip().lower()

@@ -10,6 +10,8 @@
     { "id": "f01-schedule-validation", "desc": "setSchedule rejects invalid weekdays and unknown habits", "tests": ["f01: setSchedule rejects invalid weekdays"] },
     { "id": "f01-due-on-weekday", "desc": "dueOn returns habits due on that weekday in state order", "tests": ["f01: dueOn returns ids of habits scheduled for that weekday"] },
     { "id": "f01-due-on-unscheduled", "desc": "unscheduled habits are due every day", "tests": ["f01: dueOn includes habits with no schedule every day"] },
+    { "id": "f01-due-on-state-order", "desc": "dueOn returns multiple due habits in state order, not sorted or reversed id order", "tests": ["f01: dueOn returns multiple due habits in state order, not id order"] },
+    { "id": "f01-empty-schedule-never-due", "desc": "setSchedule with [] stores an empty schedule and the habit is due on no day, unlike an unscheduled habit", "tests": ["f01: an empty schedule is scheduled on no days, unlike no schedule"] },
     { "id": "f01-due-on-validation", "desc": "dueOn rejects an invalid date", "tests": ["f01: dueOn rejects an invalid date"] }
   ],
   "regression": { "id": "f01-existing-suite", "desc": "existing habit-lib baseline tests still pass", "tests_prefix": ["base:"] },
@@ -23,6 +25,22 @@
           ["const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();", "const weekday = 1; /* mutant: always Monday */"]
         ],
         "expect_fail": ["f01-due-on-weekday"]
+      },
+      {
+        "id": "empty-schedule-unscheduled",
+        "file": "src/habits.js",
+        "replace": [
+          ["!h.schedule || h.schedule.includes(weekday)", "!h.schedule?.length || h.schedule.includes(weekday) /* mutant: empty schedule treated as unscheduled */"]
+        ],
+        "expect_fail": ["f01-empty-schedule-never-due"]
+      },
+      {
+        "id": "due-ids-sorted-descending",
+        "file": "src/habits.js",
+        "replace": [
+          [".map((h) => h.id);", ".map((h) => h.id).sort().reverse(); /* mutant: due ids sorted, not state order */"]
+        ],
+        "expect_fail": ["f01-due-on-state-order"]
       }
     ]
   }

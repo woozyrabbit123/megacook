@@ -1711,6 +1711,12 @@ class Router:
                 self.last_flags["cache"] = "coalesced"
                 return replay(selected, obj)
         if context_error is not None:
+            # The leader slot (if any) was taken before this refusal so a
+            # cache hit could still replay; finish it with the error or
+            # followers block to timeout and the leaked slot poisons every
+            # later identical request.
+            if slot is not None:
+                self.inflight.finish(ckey, slot, error=context_error)
             raise context_error
         try:
             selected, result = self._complete_upstream(work, candidates, streaming,

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -23,6 +24,63 @@ MARKER = "quota.initialized"
 
 class QuotaStateError(RuntimeError):
     """The persisted quota database is missing, empty or unreadable after it was initialised."""
+
+
+def _lstat_private(path, label):
+    """lstat `path`, refusing a planted link/non-regular file; None if absent.
+
+    A dangling symlink must not read as "absent": following it would create
+    a fresh quota database (or marker) at the target and silently split or
+    reset the counters, and chmodding through it would damage a foreign
+    file. Mirrors private_fs.open_private_lock's fail-closed check.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise QuotaStateError(f"{label} {path} cannot be inspected: {e}") from e
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise QuotaStateError(
+            f"{label} {path} is not a private regular file "
+            "(planted symlink, hardlink or non-regular file?); refusing to "
+            "follow it and risk resetting quota counters or writing through "
+            "the link. Remove the planted entry, or restore from backup")
+    return info
+
+
+def _open_private(path, label, *, create=False, write_only=False):
+    """Open `path` without following links; return a validated fd.
+
+    O_NOFOLLOW refuses symlinks (incl. dangling), O_NONBLOCK keeps a
+    planted FIFO from blocking the open, and the fstat regular-file /
+    single-link check runs before any chmod or write, so a hardlink or
+    FIFO is refused untouched.
+    """
+    flags = (os.O_WRONLY if write_only else os.O_RDWR) \
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        raise QuotaStateError(
+            f"{label} {path} is not a private regular file "
+            f"({e.strerror or e}); refusing to follow it and risk resetting "
+            "quota counters or writing through a planted link. Remove the "
+            "planted entry, or restore from backup") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise QuotaStateError(
+                f"{label} {path} is not a private regular file "
+                "(planted hardlink or non-regular file?); refusing to "
+                "write through it. Remove the planted entry, or restore "
+                "from backup")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def day_window(now: float, tz: str = "UTC", reset: str = "00:00") -> tuple[float, float]:
@@ -133,8 +191,13 @@ class Store:
         # A missing or zero-length database after initialisation means the quota
         # counters were lost. Recreating it would silently reset today's usage,
         # so refuse instead. SQLite itself treats a zero-length file as new.
-        initialised = marker.exists()
-        present = self.path.exists() and self.path.stat().st_size > 0
+        # Refuse planted links/non-regular files at either path before
+        # anything is created, chmodded or written through them. The
+        # configured state directory itself may legitimately be a symlink
+        # and stays allowed; only the entries inside it are pinned.
+        initialised = _lstat_private(marker, "quota marker") is not None
+        db_info = _lstat_private(self.path, "quota database")
+        present = db_info is not None and db_info.st_size > 0
         if initialised and not present:
             raise QuotaStateError(
                 f"quota database {self.path} is missing or empty but {marker} exists; "
@@ -144,9 +207,11 @@ class Store:
             # Upgrade from a version without the marker: adopt the existing database.
             self._write_marker(marker)
             initialised = True
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        os.chmod(self.path, 0o600)
+        fd = _open_private(self.path, "quota database", create=True)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         with self.tx() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS buckets (
                 key TEXT PRIMARY KEY, tokens REAL NOT NULL, updated REAL NOT NULL,
@@ -262,16 +327,32 @@ class Store:
 
     @staticmethod
     def _write_marker(marker):
-        fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = _open_private(marker, "quota marker", create=True, write_only=True)
         try:
+            os.fchmod(fd, 0o600)
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.chmod(marker, 0o600)
 
     @contextmanager
     def tx(self):
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        # Re-validate on every reopen: a DB path swapped for a planted
+        # link after construction must not be followed into a fresh or
+        # foreign database. Opening sqlite via the validated fd
+        # (/proc/self/fd, Linux-only like the rest of megacook) pins the
+        # inode we checked, so even a swap racing the connect cannot
+        # redirect the write; mode=rw also refuses to recreate a deleted
+        # database. Without /proc, fall back to the validated path.
+        fd = _open_private(self.path, "quota database")
+        try:
+            proc = f"/proc/self/fd/{fd}"
+            if os.path.exists(proc):
+                db = sqlite3.connect(f"file:{proc}?mode=rw", uri=True,
+                                     timeout=30, isolation_level=None)
+            else:
+                db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        finally:
+            os.close(fd)
         db.row_factory = sqlite3.Row
         try:
             db.execute("BEGIN IMMEDIATE")

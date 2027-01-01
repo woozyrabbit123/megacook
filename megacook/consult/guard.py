@@ -13,7 +13,10 @@ Cloudflare/captcha/phone wall instead of trying to get past it.
 """
 from __future__ import annotations
 
+import codecs
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +39,9 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         r"|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)\s*[:=]\s*"
         r"[\"']?([^\s\"']{3,})"), "literal password / secret assignment"),
     ("national-insurance", re.compile(
-        r"\b[A-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b"), "UK National Insurance number"),
-    ("nhs-number", re.compile(r"\b\d{3}[ -]\d{3}[ -]\d{4}\b"), "NHS-number-shaped ID"),
+        r"\b[A-Za-z]{2}[\s-]?\d{2}[\s-]?\d{2}[\s-]?\d{2}[\s-]?[A-Da-d]\b"),
+     "UK National Insurance number"),
+    ("nhs-number", re.compile(r"\b\d{3}[ .-]\d{3}[ .-]\d{4}\b"), "NHS-number-shaped ID"),
     ("id-number-labelled", re.compile(
         r"(?i)\b(?:national insurance|nhs|passport|driving licen[cs]e|ni)\s*"
         r"(?:number|no\.?|#)\s*[:=]?\s*[A-Z0-9][A-Z0-9 -]{4,}"), "labelled ID number"),
@@ -135,10 +139,20 @@ def check_text(text: str, source: str = "") -> None:
             "go to any chatbot.")
 
 
+def _validate_limit(limit: int, label: str) -> None:
+    """Reject bool/non-int/non-finite/non-positive limits, fail closed.
+
+    NaN and inf compare False against every size, so a plain ``limit <= 0``
+    check lets them disable the size guard entirely; bool is an int subclass
+    and floats/strings are not char counts.  Only a positive int is a limit.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise UsageError(f"{label} limit must be positive")
+
+
 def check_pack_size(text: str, limit: int = MAX_PACK_CHARS) -> None:
     """Refuse an oversized context pack instead of truncating it."""
-    if limit <= 0:
-        raise UsageError("context pack limit must be positive")
+    _validate_limit(limit, "context pack")
     if len(text) > limit:
         raise PolicyRefusal(
             f"refused: context pack is {len(text)} chars, over the {limit}-char limit. "
@@ -167,8 +181,76 @@ def guard_path(path: str | Path) -> None:
             f"refused: context path names a private credential store: {p}")
 
 
+def _read_bounded(p: Path, raw: str, remaining: int, total: int,
+                  max_total: int) -> str:
+    """Read one context file, never buffering more than the budget allows.
+
+    Reads are capped by the remaining char budget: each chunk requests only
+    enough bytes to prove the file fits or to cross the limit (a UTF-8 char
+    is at most 4 bytes, so ``remaining + 1 - chars + 3`` bytes always makes
+    progress and a huge file is refused after a bounded prefix).  The file
+    is opened with O_NOFOLLOW, so a symlink -- benign-looking or swapped in
+    after the existence check (TOCTOU) -- is refused instead of followed
+    into a private store the resolved-path check did not see, and the opened
+    file is fstat-checked, so a non-regular file swapped in after the
+    existence check (FIFO, device, directory) is refused instead of read.
+    Only an empty read is EOF: a short read is not, so it neither truncates
+    the pack nor splits a multi-byte character into a spurious refusal.
+    """
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise UsageError(f"context file not found: {raw}") from None
+    except OSError as exc:
+        raise UsageError(f"cannot read context file {raw}: {exc}") from None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise UsageError(f"cannot read context file {raw}: {exc}") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise UsageError(f"context file not found: {raw}")
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        parts: list[str] = []
+        chars = 0
+        seen = 0  # bytes read, for the binary sniff window
+        while True:
+            want = min(65536, remaining + 1 - chars + 3)
+            try:
+                chunk = os.read(fd, want)
+            except OSError as exc:
+                raise UsageError(f"cannot read context file {raw}: {exc}") from None
+            if seen < 8192 and b"\x00" in chunk[:8192 - seen]:
+                raise PolicyRefusal(f"refused: context file is binary: {raw}")
+            seen += len(chunk)
+            # Only an empty read is EOF (a short read is not); decode
+            # final=True there so a truncated multi-byte sequence at true
+            # EOF is non-UTF-8, not oversize.
+            eof = not chunk
+            try:
+                piece = decoder.decode(chunk, final=eof)
+            except UnicodeDecodeError:
+                raise PolicyRefusal(
+                    f"refused: context file is not UTF-8 text: {raw}") from None
+            parts.append(piece)
+            chars += len(piece)
+            if chars > remaining:
+                known = total + chars
+                suffix = "" if eof else " or more"
+                raise PolicyRefusal(
+                    f"refused: context files total {known} chars{suffix}, over the "
+                    f"{max_total}-char limit. Nothing was sent.")
+            if eof:
+                return "".join(parts)
+    finally:
+        os.close(fd)
+
+
 def read_context(paths: list[str], *, max_total: int = MAX_PACK_CHARS) -> list[tuple[str, str]]:
     """Read context files, refusing binary files, private-store paths and oversize input."""
+    _validate_limit(max_total, "context total")
     out: list[tuple[str, str]] = []
     total = 0
     for raw in paths:
@@ -176,20 +258,7 @@ def read_context(paths: list[str], *, max_total: int = MAX_PACK_CHARS) -> list[t
         p = Path(raw).expanduser()
         if not p.is_file():
             raise UsageError(f"context file not found: {raw}")
-        try:
-            data = p.read_bytes()
-        except OSError as exc:
-            raise UsageError(f"cannot read context file {raw}: {exc}") from None
-        if b"\x00" in data[:8192]:
-            raise PolicyRefusal(f"refused: context file is binary: {raw}")
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise PolicyRefusal(f"refused: context file is not UTF-8 text: {raw}") from None
+        text = _read_bounded(p, raw, max_total - total, total, max_total)
         total += len(text)
-        if total > max_total:
-            raise PolicyRefusal(
-                f"refused: context files total {total} chars, over the {max_total}-char "
-                "limit. Nothing was sent.")
         out.append((str(p), text))
     return out

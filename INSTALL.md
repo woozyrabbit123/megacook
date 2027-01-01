@@ -237,9 +237,12 @@ sudo env MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config "$HOME/.config/meg
 ```
 
 These use the default user layout, whose config is not root-owned and therefore needs
-`MEGACOOK_DEV_CONFIG=1`; in the `--system` layout omit both and `--config` defaults to
-`/etc/megacook/config.toml`. Without `--config` the CLI looks in `/etc/megacook/` and
-fails with `config file /etc/megacook/config.toml is missing`.
+`MEGACOOK_DEV_CONFIG=1`; in the `--system` layout omit both and discovery finds
+`/etc/megacook/config.toml` first, before any XDG/user config. Without
+`--config` or `MEGACOOK_CONFIG`, if `/etc/megacook/` exists the CLI looks
+there and fails with `config file /etc/megacook/config.toml is missing`
+rather than downgrading to a user config; with no system directory it falls
+through to XDG/home discovery and then the packaged config.
 
 `verify` is safe for anyone: it restores the latest backup into a temporary directory
 and checks SQLite integrity plus row equality. It does not change the live database.

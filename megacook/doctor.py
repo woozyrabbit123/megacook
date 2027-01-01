@@ -631,30 +631,40 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         if not str(merged.get(k, "")).strip():
             merged[k] = v
 
-    cpath = config_path(config_file, env=base_env)
     cfg = None
     raw = None
     config_error = None
     source = "file"
     try:
-        cfg = load(cpath)
-    except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permission errors
+        cpath = config_path(config_file, env=base_env)
+    except Exception as e:  # discovery itself failed (broken system/XDG config)
+        # Report it as an env.config failure with built-in-defaults
+        # diagnosis; a doctor that crashes on discovery is not a diagnosis.
+        cpath = None
         config_error = f"{type(e).__name__}: {e}"
+        with DEFAULT_TEMPLATE.open("rb") as fh:
+            cfg = validate(tomllib.load(fh))
+        source = "built-in defaults"
+    if cpath is not None:
         try:
-            with open(cpath, "rb") as fh:
-                raw = tomllib.load(fh)
-        except Exception:
-            raw = None
-        if isinstance(raw, dict):
+            cfg = load(cpath)
+        except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permissions
+            config_error = f"{type(e).__name__}: {e}"
             try:
-                cfg = validate(raw)
-                source = "validated raw file"
+                with open(cpath, "rb") as fh:
+                    raw = tomllib.load(fh)
             except Exception:
-                source = "raw file"
-        else:
-            with DEFAULT_TEMPLATE.open("rb") as fh:
-                cfg = validate(tomllib.load(fh))
-            source = "built-in defaults"
+                raw = None
+            if isinstance(raw, dict):
+                try:
+                    cfg = validate(raw)
+                    source = "validated raw file"
+                except Exception:
+                    source = "raw file"
+            else:
+                with DEFAULT_TEMPLATE.open("rb") as fh:
+                    cfg = validate(tomllib.load(fh))
+                source = "built-in defaults"
     inspect_cfg = cfg if isinstance(cfg, dict) else (raw if isinstance(raw, dict) else {})
     provider_rows, key_rows = _inspect_providers(inspect_cfg, base_env, envfile)
 
@@ -680,6 +690,10 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
 
     if config_error is None:
         checks.append(_row("env.config", "ok", f"{cpath} valid ({len(provider_rows)} provider(s))"))
+    elif cpath is None:
+        checks.append(_row("env.config", "fail",
+                           f"config discovery failed: {config_error}; "
+                           f"diagnosis uses {source}"))
     else:
         extra = f"; diagnosis uses {source}" if source != "raw file" else "; diagnosis uses parsed raw file"
         checks.append(_row("env.config", "fail", f"{cpath}: {config_error}{extra}"))
@@ -761,7 +775,8 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         "ok": counts["fail"] == 0,
         "counts": counts,
         "checks": checks,
-        "config": {"path": str(cpath), "source": source, "error": config_error},
+        "config": {"path": str(cpath) if cpath is not None else None,
+                   "source": source, "error": config_error},
         "env": {
             "python": platform.python_version(),
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -863,7 +878,7 @@ def collect_secrets(config_file=None, env=None, env_file=None) -> list:
     envfile = load_env_file(env_file)
     names = _secret_names({})
     try:
-        with open(config_path(config_file), "rb") as fh:
+        with open(config_path(config_file, env=base_env), "rb") as fh:
             raw = tomllib.load(fh)
         providers = raw.get("providers") if isinstance(raw, dict) else {}
         if isinstance(providers, dict):

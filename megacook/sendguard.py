@@ -184,6 +184,12 @@ class KeyStore:
         # sqlite3 reopens by name, so validate first and then confirm the
         # path still names the same inode before BEGIN: a path swapped for
         # a link after construction (or mid-open) is refused, not followed.
+        # The validation fd must stay open for the whole transaction:
+        # closing any fd for a file releases the process's POSIX fcntl
+        # locks on it, including sqlite's, so closing it after BEGIN
+        # IMMEDIATE would let concurrent reservers run unserialised and
+        # silently lose reported wins. _Txn closes it after db.close();
+        # the except below closes it (after db.close()) on error paths.
         fd = self._open_store()
         try:
             db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -206,9 +212,10 @@ class KeyStore:
             except BaseException:
                 db.close()
                 raise
-        finally:
+        except BaseException:
             os.close(fd)
-        return _Txn(db)
+            raise
+        return _Txn(db, fd)
 
     def reserve(self, key: str) -> None:
         with self._db() as db:
@@ -249,8 +256,12 @@ def reserve_external_send(store_path, idempotency_key, kill_switch_path=None) ->
 
 
 class _Txn:
-    def __init__(self, db):
+    def __init__(self, db, fd=None):
         self.db = db
+        # Validation fd for the store file; kept open until after
+        # db.close() so closing it cannot drop sqlite's POSIX locks
+        # mid-transaction (see KeyStore._db).
+        self.fd = fd
 
     def __enter__(self):
         return self.db
@@ -262,7 +273,12 @@ class _Txn:
             elif self.db.in_transaction:
                 self.db.execute("ROLLBACK")
         finally:
-            self.db.close()
+            try:
+                self.db.close()
+            finally:
+                if self.fd is not None:
+                    fd, self.fd = self.fd, None
+                    os.close(fd)
         return False
 
 

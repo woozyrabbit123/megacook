@@ -301,7 +301,13 @@ def make_server(router, port=None):
                 t = body.get("token")
                 if isinstance(t, str) and t:
                     supplied = t
-            if not supplied or not hmac.compare_digest(supplied, want):
+            if not supplied:
+                raise RequestError(403, "invalid node join token", "forbidden")
+            try:
+                ok = hmac.compare_digest(supplied.encode("utf-8"), want.encode("utf-8"))
+            except (UnicodeEncodeError, AttributeError):
+                ok = False
+            if not ok:
                 raise RequestError(403, "invalid node join token", "forbidden")
 
         def _register_node(self, body):

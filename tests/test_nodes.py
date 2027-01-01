@@ -160,6 +160,7 @@ def test_node_join_once_against_fake_router(monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_node_http_json", fake_http)
     monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 4, "ram_mb": 8192, "gpu": None, "platform": "Linux", "arch": "x86_64", "flavor": "linux"})
+    monkeypatch.setattr(cli, "load", lambda path=None: {"nodes": {}})
 
     rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box1", "--token", "secret-join", "--once"])
     assert rc == 0
@@ -191,6 +192,7 @@ def test_node_join_heartbeat_loop_records_heartbeats(monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_node_http_json", fake_http)
     monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2, "ram_mb": 4096, "platform": "Linux"})
+    monkeypatch.setattr(cli, "load", lambda path=None: {"nodes": {}})
     monkeypatch.setattr("time.sleep", fake_sleep)
 
     rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box2", "--token", "t", "--interval", "5"])
@@ -218,3 +220,60 @@ def test_node_token_is_stored_only_as_a_digest(cfg, router, store, local_server)
     status, _ = call(local_server, f"/v1/nodes/{body['node']['node_id']}/heartbeat",
                      {"node_token": token}, headers={"Authorization": "Bearer secret-join"})
     assert status == 200
+
+
+def test_node_register_non_ascii_token_is_403_not_500(cfg, local_server):
+    """A non-ASCII join token must be refused with 403, not crash the compare."""
+    cfg["nodes"]["join_token"] = "secret-join"
+    status, body = call(local_server, "/v1/nodes/register", {"name": "n1", "token": "sécret"})
+    assert status == 403
+    assert body["error"]["code"] == "forbidden"
+    status, body = call(local_server, "/v1/nodes/register", {"name": "n1"},
+                        headers={"Authorization": "Bearer sécret"})
+    assert status == 403
+    assert body["error"]["code"] == "forbidden"
+
+
+def test_node_register_non_ascii_join_token_matches(cfg, local_server):
+    """Non-ASCII on both sides still authenticates (bytes comparison)."""
+    cfg["nodes"]["join_token"] = "sécret-join"
+    status, body = call(local_server, "/v1/nodes/register", {"name": "n1", "token": "sécret-join"})
+    assert status == 200
+    assert body["node"]["name"] == "n1"
+
+
+def test_node_cli_reads_join_token_from_config(monkeypatch, capsys):
+    from megacook import cli
+
+    calls = []
+
+    def fake_http(method, url, token, body=None, timeout=10):
+        calls.append((method, url, token, body))
+        if url.endswith("/v1/nodes/register"):
+            return {"ok": True, "node": {"node_id": "n-1", "token": "ntok", "name": body["name"]}}
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "load", lambda path=None: {"nodes": {"join_token": "cfg-join"}})
+    monkeypatch.setattr(cli, "_node_http_json", fake_http)
+    monkeypatch.setattr(cli, "_node_caps", lambda: {"cpu_logical": 2, "ram_mb": 4096, "platform": "Linux"})
+    monkeypatch.delenv("MEGACOOK_NODE_JOIN_TOKEN", raising=False)
+
+    rc = cli.main(["node", "join", "http://127.0.0.1:8787", "--name", "box4", "--once"])
+    assert rc == 0
+    assert calls[0][2] == "cfg-join"
+
+
+def test_node_config_missing_is_silent_but_named_config_warns(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from megacook import cli
+    from megacook.config import ConfigError
+
+    def boom(path=None):
+        raise ConfigError("config file /nope/config.toml is missing")
+
+    monkeypatch.setattr(cli, "load", boom)
+    assert cli._node_config(SimpleNamespace(config=None)) is None
+    assert capsys.readouterr().err == ""
+    assert cli._node_config(SimpleNamespace(config="/nope/config.toml")) is None
+    assert "cannot read config" in capsys.readouterr().err

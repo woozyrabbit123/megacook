@@ -105,11 +105,26 @@ def _node_http_json(method, url, token, body=None, timeout=10):
     return json.loads(raw.decode() or "{}")
 
 
+def _node_config(args):
+    """Best-effort config load for the node command (join_token fallback only).
+
+    The node command does not need a local config to work; a missing default
+    config is ignored silently, a config named with --config that cannot be
+    read is reported on stderr and the env/--token paths are used instead.
+    """
+    try:
+        return load(args.config)
+    except (ConfigError, OSError, ValueError) as e:
+        if getattr(args, "config", None):
+            print(f"megacook: cannot read config {args.config}: {e}", file=sys.stderr)
+        return None
+
+
 def _node_command(args):
     import socket
     import time as _time
     router_url = args.router_url.rstrip("/")
-    token = _node_join_token_arg(args, None)
+    token = _node_join_token_arg(args, _node_config(args))
     if args.node_command == "leave":
         node_token = getattr(args, "node_token", None) or os.environ.get("MEGACOOK_NODE_TOKEN")
         if not node_token:
@@ -237,7 +252,7 @@ def main(argv=None):
     nl = nsub.add_parser("leave", help="remove a node registration from the router")
     nl.add_argument("router_url")
     nl.add_argument("node_id")
-    nl.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN)")
+    nl.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
     nl.add_argument("--node-token", help="node token returned by join")
     crash = sub.add_parser("record-crash", help="append the last unit crash reason to the persistent log")
     crash.add_argument("--unit", required=True)

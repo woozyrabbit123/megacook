@@ -56,7 +56,7 @@ megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # registe
 megacook node leave http://127.0.0.1:8787 <node_id> --node-token <node_token>
 ```
 
-`GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused.
+`GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused. The join token comes from `--token`, else `MEGACOOK_NODE_JOIN_TOKEN`, else `[nodes] join_token` in the local config. Re-joining after a restart registers a new `node_id`; the old entry stays listed (stale) until removed with `node leave`.
 
 ## Quickstart
 

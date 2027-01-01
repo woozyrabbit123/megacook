@@ -31,6 +31,10 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_FRAME_PAYLOAD = 64 * 1024 * 1024
 MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 MAX_HTTP_BODY_SIZE = 16 * 1024 * 1024
+MAX_HANDSHAKE_HEADER = 65536
+# connection_plan refuses to even parse longer input: real CDP URLs are short,
+# and a diagnostic must never echo an unbounded string back at the caller.
+MAX_PLAN_URL_LENGTH = 8192
 _MAX_CONTROL_PAYLOAD = 125  # RFC 6455 §5.5
 # 1 day: far above the 10s/30s defaults here, far below the magnitudes where
 # socket.settimeout / deadline maths overflow (issue #306).
@@ -73,6 +77,216 @@ def loopback_only(url: str) -> str:
     if host not in _LOOPBACK_HOSTS:
         raise TransportError(f"refused: CDP endpoint must be loopback, got {url!r}")
     return url
+
+
+def _plan_limits() -> dict:
+    return {
+        "max_frame_payload": MAX_FRAME_PAYLOAD,
+        "max_message_size": MAX_MESSAGE_SIZE,
+        "max_http_body_size": MAX_HTTP_BODY_SIZE,
+        "max_control_payload": _MAX_CONTROL_PAYLOAD,
+        "max_handshake_header": MAX_HANDSHAKE_HEADER,
+        "max_timeout": MAX_TIMEOUT,
+    }
+
+
+def connection_plan(url, timeout: float = 30.0) -> dict:
+    """Offline plan for a websocket/CDP endpoint: explain, never connect.
+
+    Returns a JSON-serialisable verdict mirroring what ``WebSocket``/``Tab``
+    (``ws://``) and ``CDP`` (``http://`` discovery) would accept: loopback
+    verdict (same host set as ``loopback_only``), host/port/path, timeout and
+    frame/message limits.  It opens no socket, resolves no name and creates
+    nothing, so it is safe to run on an untrusted or mistyped URL.
+
+    Credentials, query and fragment contents are never echoed -- only their
+    presence (and the query parameter count) is reported -- and embedded
+    credentials are never blessed.  Malformed, oversized or non-loopback
+    input yields ``ok=False`` with ``reasons`` instead of raising.
+    """
+    reasons: list[str] = []
+    notes: list[str] = []
+    try:
+        _validate_timeout(timeout)
+        shown_timeout = float(timeout)
+    except ValueError:
+        shown_timeout = None
+        reasons.append(
+            f"timeout must be a finite number between 0 and "
+            f"{MAX_TIMEOUT:g} seconds")
+    plan = {
+        "ok": False,
+        "offline": True,
+        "connects": False,
+        "kind": None,
+        "scheme": None,
+        "host": None,
+        "port": None,
+        "port_explicit": False,
+        "path": None,
+        "loopback": False,
+        "has_credentials": False,
+        "has_query": False,
+        "query_param_count": 0,
+        "has_fragment": False,
+        "redacted_url": None,
+        "timeout": shown_timeout,
+        "limits": _plan_limits(),
+        "reasons": reasons,
+        "notes": notes,
+    }
+    if not isinstance(url, str) or not url:
+        reasons.append("URL must be a non-empty string")
+        return plan
+    if len(url) > MAX_PLAN_URL_LENGTH:
+        reasons.append(
+            f"URL too long: over {MAX_PLAN_URL_LENGTH} characters; "
+            "not parsed or shown")
+        return plan
+    if any(not 0x21 <= ord(c) <= 0x7E or c == "\\" for c in url):
+        # Whitespace/control/non-ASCII/backslash: urlsplit silently strips
+        # some of these and other parsers treat "\\" as "/", so the endpoint
+        # a reader sees may not be the one dialled. Refuse, echo nothing.
+        reasons.append(
+            "URL must be printable ASCII with no whitespace, control "
+            "characters or backslashes")
+        return plan
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        reasons.append("URL is malformed and cannot be parsed")
+        return plan
+
+    scheme = parts.scheme.lower()
+    if (scheme and len(scheme) <= 16 and scheme[0].isalpha()
+            and all(c.isalnum() or c in "+.-" for c in scheme)):
+        plan["scheme"] = scheme
+    kind = {"ws": "websocket", "http": "cdp_http"}.get(scheme)
+    plan["kind"] = kind
+    if kind is None:
+        reasons.append(
+            "unsupported scheme: only ws:// (websocket) and http:// "
+            "(CDP discovery) are spoken here")
+
+    # Host: echo only a bounded, plainly-safe spelling; anything else is
+    # reported as absent rather than reflected back.
+    if host and len(host) <= 253 and all(
+            c.isalnum() or c in ".-_:%" for c in host):
+        plan["host"] = host
+    plan["loopback"] = host in _LOOPBACK_HOSTS
+    if not host:
+        reasons.append("URL has no host; no default host is assumed")
+    elif not plan["loopback"]:
+        reasons.append(
+            "host is not loopback: CDP/websocket endpoints are "
+            "loopback-only (127.0.0.1, localhost, ::1)")
+
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        plan["port_explicit"] = "]:" in hostport
+    else:
+        plan["port_explicit"] = ":" in hostport
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+        reasons.append("port is not a valid number in 1..65535")
+    if port is None:
+        if plan["port_explicit"]:
+            if not any("port" in r for r in reasons):
+                reasons.append("port is empty; give a port in 1..65535")
+        elif kind is not None:
+            port = 80  # ws/http default, as WebSocket/CDP would use
+    elif port == 0:
+        reasons.append("port 0 is not a connectable endpoint")
+        port = None
+    plan["port"] = port
+
+    plan["path"] = parts.path or "/"
+    plan["has_credentials"] = (
+        parts.username is not None or parts.password is not None)
+    if plan["has_credentials"]:
+        reasons.append(
+            "embedded credentials must be removed; they are omitted "
+            "from this plan")
+    plan["has_query"] = bool(parts.query)
+    plan["query_param_count"] = len(
+        [p for p in parts.query.split("&") if p]) if parts.query else 0
+    plan["has_fragment"] = bool(parts.fragment)
+    if kind == "websocket":
+        if plan["has_query"]:
+            notes.append(
+                "query present: omitted from this plan; a real "
+                "handshake would send it")
+        if plan["has_fragment"]:
+            notes.append("fragment present: omitted; it is never sent")
+    elif kind == "cdp_http":
+        if plan["has_query"]:
+            reasons.append(
+                "query in a CDP base URL breaks the /json/* discovery "
+                "paths; it is omitted from this plan")
+        if plan["has_fragment"]:
+            reasons.append(
+                "fragment in a CDP base URL breaks the /json/* "
+                "discovery paths; it is omitted from this plan")
+        if plan["path"] != "/":
+            notes.append(
+                "non-root base path: CDP discovery paths (/json/version "
+                "etc.) would be appended under it")
+
+    shown_host = plan["host"]
+    # Rebuild the endpoint from validated pieces only -- never slice the
+    # original string, which may carry credentials/query/fragment.
+    host_is_plain = bool(shown_host) and (
+        all(c.isalnum() or c in ".-" for c in shown_host)
+        or all(c in "0123456789abcdef:" for c in shown_host))
+    if kind is not None and host_is_plain and port is not None:
+        bracketed = f"[{shown_host}]" if ":" in shown_host else shown_host
+        plan["redacted_url"] = f"{scheme}://{bracketed}:{port}{plan['path']}"
+
+    plan["ok"] = not reasons
+    return plan
+
+
+def explain_connection(url, timeout: float = 30.0) -> str:
+    """Human-readable ``connection_plan``; offline, redacted, connects to nothing."""
+    plan = connection_plan(url, timeout=timeout)
+    limits = plan["limits"]
+
+    def present(flag: bool, extra: str = "") -> str:
+        return f"present (omitted{extra})" if flag else "absent"
+
+    lines = [
+        "connection plan: "
+        + ("OK" if plan["ok"] else "REFUSED")
+        + " (offline; connects to nothing)",
+        f"kind: {plan['kind'] or 'unknown'}",
+        f"endpoint: {plan['redacted_url'] or '(none)'}",
+        f"loopback: {'yes' if plan['loopback'] else 'no'}",
+        f"host: {plan['host'] or '(none)'}",
+        "port: " + ("(none)" if plan["port"] is None else
+                    f"{plan['port']} "
+                    f"({'explicit' if plan['port_explicit'] else 'default'})"),
+        f"path: {plan['path'] or '(none)'}",
+        f"credentials: {present(plan['has_credentials'])}",
+        "query: " + present(
+            plan["has_query"],
+            f", {plan['query_param_count']} parameter(s)"),
+        f"fragment: {present(plan['has_fragment'])}",
+        "timeout: " + ("(invalid)" if plan["timeout"] is None
+                       else f"{plan['timeout']:g}s"),
+        "limits: "
+        f"frame <= {limits['max_frame_payload']} bytes, "
+        f"message <= {limits['max_message_size']} bytes, "
+        f"http body <= {limits['max_http_body_size']} bytes, "
+        f"control <= {limits['max_control_payload']} bytes, "
+        f"handshake header <= {limits['max_handshake_header']} bytes, "
+        f"timeout <= {limits['max_timeout']:g}s",
+    ]
+    lines += [f"reason: {r}" for r in plan["reasons"]]
+    lines += [f"note: {n}" for n in plan["notes"]]
+    return "\n".join(lines)
 
 
 def _mask(payload: bytes, key: bytes) -> bytes:
@@ -138,7 +352,7 @@ class WebSocket:
                 out = bytes(self._buf[:end])
                 del self._buf[:end]
                 return out
-            if len(self._buf) > 65536:
+            if len(self._buf) > MAX_HANDSHAKE_HEADER:
                 raise WebSocketError("handshake header too large")
             chunk = self._sock.recv(4096)
             if not chunk:

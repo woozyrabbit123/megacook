@@ -47,11 +47,13 @@ def test_surface_items_accept_pairs_and_dicts_and_reject_junk():
             ledger.validate_row(_row(surfaces=[missing]))
 
 
-def test_validate_row_defaults_rounds_and_coerces_the_count():
+def test_validate_row_defaults_missing_rounds_and_rejects_coercion():
+    # #274: a present rounds value is never coerced -- only missing/None defaults.
     assert ledger.validate_row(_row(rounds=None))["rounds"] == 1
-    assert ledger.validate_row(_row(rounds=0))["rounds"] == 1
-    assert ledger.validate_row(_row(rounds="3"))["rounds"] == 3
     assert ledger.validate_row(_row(rounds=2))["rounds"] == 2
+    for bad in (0, -1, "3", 1.9, True, float("nan")):
+        with pytest.raises(UsageError, match="rounds must be an int"):
+            ledger.validate_row(_row(rounds=bad))
 
 
 def test_append_row_refuses_an_invalid_row_and_writes_nothing(tmp_path):
@@ -77,12 +79,14 @@ def test_record_outcome_updates_the_last_matching_row_when_ids_repeat(tmp_path):
     assert rows[0]["note"] == "" and rows[1]["note"] == "no effect"
 
 
-def test_validate_row_defaults_changed_and_hit_for_and_wraps_a_single_hit():
+def test_validate_row_defaults_changed_and_hit_for_and_rejects_a_bare_hit():
     clean = ledger.validate_row(_row(changed=None, hit_for=None))
     assert clean["changed"] == [] and clean["hit_for"] == []
-    clean = ledger.validate_row(_row(result="verified-change", verified=True,
-                                    changed=["a.py"], hit_for="grok"))
-    assert clean["hit_for"] == ["grok"]
+    # #274: a bare-string hit_for is corrupt on disk, not a one-hit shorthand
+    # (record_outcome keeps the convenience wrap for its own argument).
+    with pytest.raises(UsageError, match="hit_for must be a list"):
+        ledger.validate_row(_row(result="verified-change", verified=True,
+                                 changed=["a.py"], hit_for="grok"))
 
 
 def test_load_rows_skips_blank_lines_and_reports_bad_lines(tmp_path):

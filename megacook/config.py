@@ -420,6 +420,16 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("prefix_guard.enabled must be boolean")
         cfg["prefix_guard"] = pg
 
+        st = cfg.get("structured")
+        if st is None:
+            st = {}
+        if not isinstance(st, dict):
+            raise ConfigError("structured must be a table")
+        st.setdefault("strict", False)
+        if not isinstance(st["strict"], bool):
+            raise ConfigError("structured.strict must be boolean")
+        cfg["structured"] = st
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -502,6 +512,24 @@ def validate(cfg: dict) -> dict:
                 _int(m, "daily")
                 if "training" in m and not isinstance(m["training"], bool):
                     raise ConfigError(f"{name}/{m['id']}: training must be boolean")
+                if "capabilities" in m:
+                    caps = m["capabilities"]
+                    known = ("tools", "json_object", "json_schema")
+                    if isinstance(caps, list):
+                        if (any(c not in known for c in caps)
+                                or len(set(caps)) != len(caps)):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities must be a list drawn "
+                                f"from {', '.join(known)} with no duplicates")
+                    elif isinstance(caps, dict):
+                        if (any(k not in known for k in caps)
+                                or any(not isinstance(v, bool) for v in caps.values())):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities table keys must be "
+                                f"drawn from {', '.join(known)} with boolean values")
+                    else:
+                        raise ConfigError(
+                            f"{name}/{m['id']}: capabilities must be a list or a table")
                 trains = TRAINING_MODELS.get(name, frozenset())
                 if m["id"] in trains and m.get("training") is not True:
                     raise ConfigError(
@@ -519,6 +547,10 @@ def validate(cfg: dict) -> dict:
                         raise ConfigError(f"{name}/{m['id']}: min_output_tokens must be <= max_output_tokens")
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+                if "context_tokens" in m:
+                    # Declared context window; auto routing skips models whose
+                    # window cannot hold the estimated request + reserved output.
+                    _int(m, "context_tokens", 1)
             if "allowed_classes" in p:
                 _string_list(p["allowed_classes"], f"{name}.allowed_classes")
             if name in ("cohere", "zai"):
@@ -704,6 +736,11 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("routing.enabled must be boolean")
         routing.setdefault("long_context_chars", 12000)
         _int(routing, "long_context_chars", 1)
+        routing.setdefault("compact_context", False)
+        if not isinstance(routing["compact_context"], bool):
+            raise ConfigError("routing.compact_context must be boolean")
+        routing.setdefault("context_learned_ttl_seconds", 3600)
+        _int(routing, "context_learned_ttl_seconds", 1)
         prefer = routing.setdefault("prefer", {})
         if not isinstance(prefer, dict):
             raise ConfigError("routing.prefer must be a table")

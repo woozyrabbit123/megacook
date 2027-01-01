@@ -126,7 +126,12 @@ megacook vibe check ./vibe-demo
 `vibe plan` writes `spec.md`, `dag.json` and run state into `./vibe-demo`, printing a JSON
 summary of acceptance checks, tests and task waves; `vibe check` confirms every acceptance
 check maps to a test and no two tasks in a wave write the same file
-(`OK: ./vibe-demo: ...`). With no key at all there is nothing for the router to route:
+(`OK: ./vibe-demo: ...`). `megacook vibe build ./vibe-demo --repo <git-repo>` then executes
+the plan: dependency waves run in parallel in per-task sandboxed git worktrees, out-of-scope
+edits are rejected, declared tests run in the sandbox, and successful tasks land on a
+dedicated local `vibe-build/...` branch with resume state and a private acceptance report
+in the plan directory — your current branch and working tree are never touched, and nothing
+is pushed. `megacook vibe status ./vibe-demo` shows the persisted per-task state. With no key at all there is nothing for the router to route:
 `vibe plan` fails with `router HTTP 400 for intake` (`no free model answered`). For a
 credential-free smoke test, declare a local OpenAI-compatible stub under
 `[extra_providers]` (plain `http://127.0.0.1` is allowed for loopback; see
@@ -160,6 +165,19 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   environment win.
 - **Measured routing.** `auto` picks the best-ranked model from observed success rate and
   latency, and fails over before a stream starts. You can also pin one explicit model.
+- **Context-aware routing.** Declare a model's window with `context_tokens` in its
+  `[[providers.<name>.models]]` table and `auto` skips models that cannot hold the
+  conservatively estimated request (messages, tools, tool calls/results, non-ASCII text)
+  plus the reserved output, before reserving quota. An upstream context-length rejection
+  fails `auto` over to the next eligible model and is remembered for that model for
+  `routing.context_learned_ttl_seconds` (default 3600). With the opt-in
+  `routing.compact_context = true`, the oldest conversation turns are dropped (system/
+  developer messages, the latest user turn and tool-call/result pairs are preserved, and
+  a counts-only `X-Megacook-Compaction` header reports the removal) when no eligible model
+  can hold the request; if the protected content itself cannot fit, the router returns
+  413 `context_length_exceeded` without an upstream call. Privacy classification runs on
+  the original request before any compaction. Models without `context_tokens` behave
+  exactly as before.
 - **Adaptive by provider.** A per-provider ledger tracks requests, successes, 429s, tokens
   and latency for the whole provider. `auto` moves a provider behind healthy free ones
   after two consecutive 429s (or a sustained recent 429 share, or recent mean latency over
@@ -182,6 +200,45 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   ledger as router calls, and can be driven by the autoscaler as a plugin adapter.
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
+
+## Batch and document processing (`megacook batch`)
+
+Process many records or a long document through the local router, with
+progress checkpointed after every record so a crash or free-quota exhaustion
+resumes instead of restarting:
+
+```bash
+# one call per JSONL record (each record needs a stable id);
+# the template uses {field} placeholders only -- no code evaluation
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl
+megacook batch run records.jsonl --prompt-file template.txt --out results.jsonl --dry-run
+megacook batch status --out results.jsonl
+megacook batch resume --out results.jsonl   # skips completed records
+megacook batch cancel --out results.jsonl   # stop after in-flight calls
+
+# chunk a text/Markdown file or directory, map each chunk, reduce hierarchically
+megacook batch document ./notes --task summarise --out summary.json
+megacook batch document report.md --task extract --out items.json
+megacook batch document report.md --task translate --language French --out fr.json
+```
+
+Output is one JSON record per input (`id`, `status`, `model`, `result`) in
+input order. Calls run with bounded concurrency (`--concurrency`, default 4)
+through the loopback router only, so the kill switch, £0 wall, privacy and
+approval checks still apply; if the kill switch turns on mid-run the batch
+pauses without losing completed records. Quota responses are waited out up
+to `--max-wait-seconds` (default 3600), and `--max-calls` (default 1000) caps
+total calls including retries. `--dry-run` reports record/chunk counts and
+estimated calls without contacting a model.
+
+Checkpoints live beside the output in `<out>.megacook-batch/` (mode 0700,
+files 0600; override with `--state-dir`) and a lock stops two processes
+running the same batch. Resume refuses an input, template or document that
+changed since the batch started; pass `--new-batch` to deliberately start
+over. Symlinks are not followed out of a document directory, inputs are never
+overwritten, and an existing output symlink is refused. Extracted items keep
+their source file and chunk references. See
+[docs/cli-reference.md](docs/cli-reference.md) for all options.
 
 ## Run megacook for £0
 
@@ -524,6 +581,38 @@ limit is not hit first by every call. Task-class preference, adaptive health ord
 the failover tail and explicitly requested models are not rotated. This has no config
 key and is **on by default**: unlike queueing, which is opt-in, it takes effect as soon
 as this version is installed.
+
+## Reliable structured output and tool calls
+
+Free models often wrap JSON in Markdown fences, omit required fields, or return tool
+calls with broken arguments. Models can declare capabilities in config
+(`capabilities = ["tools", "json_object"]`, or a table such as
+`capabilities = { tools = true, json_schema = false }`); for `model = "auto"`, a
+request needing `tools`, `json_object` or `json_schema` skips models explicitly
+marked as lacking it, while undeclared models keep current behaviour.
+
+Validation itself is opt-in: `[structured] strict = true` in config, overridden per
+request by the `x-megacook-strict-output: true|false` header. When strict, the router
+validates `json_object` answers and a documented subset of `json_schema` (`type`,
+`properties`, `required`, `additionalProperties`, `items`, `enum`, `anyOf`,
+`minimum`/`maximum`, `minLength`/`maxLength`; other keywords are ignored), plus
+tool-call names against the declared tools, that arguments are a JSON object, and
+arguments against each function's parameter schema. A single surrounding Markdown
+fence is stripped deterministically with no extra upstream call. Otherwise the router
+makes at most one repair attempt on the same model (the validation errors are sent
+back), then tries another eligible free model — never cohere, which is never a
+failover target — within `limits.max_attempts_per_task`, every attempt reserving
+quota. If the answer still fails validation the call returns 502
+`invalid_model_output` and the invalid answer is not cached. A tool call that
+sendguard or the send-tool policy refused is never repaired, rewritten or retried:
+the refusal stands.
+
+Streaming: strict structured streams are buffered in full, validated (including
+send-tool checks) and only then emitted, so no tool call reaches the client before it
+has passed validation; non-strict streams remain unbuffered. Per-model valid/invalid
+counts appear in `/stats` (each model row's `structured_valid`/`structured_invalid`,
+plus a top-level `structured` summary) and influence `auto` ordering for requests
+that need structured output or tools.
 
 ## Adaptive provider routing
 

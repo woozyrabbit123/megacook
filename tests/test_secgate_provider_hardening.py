@@ -6,6 +6,7 @@ provider calls and no real keys.
 import json
 import socket
 import threading
+import time
 
 import pytest
 
@@ -38,6 +39,8 @@ class _Server:
         while True:
             try:
                 conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue  # idle stall is not fatal; only close/errors end serving
             except OSError:
                 return
             with conn:
@@ -81,6 +84,21 @@ def _http(status, body=b"{}", headers=()):
 
 
 # --- transport: bounded read, redirects, proxy, URL/timeout validation ---
+
+def test_server_survives_idle_stall_before_first_request():
+    """Regression: accept() timeout must not kill the serving thread.
+
+    A >0.5s stall between server start and the first connection (loaded CI,
+    two-server tests idling the first server) previously made _serve()
+    return on socket.timeout, so requests were never recorded and
+    "never hit" assertions could pass vacuously.
+    """
+    with _Server(lambda req: _http("200 OK", b'{"echo": true}')) as srv:
+        time.sleep(1.2)  # >2x the 0.5s accept timeout
+        assert srv.thread.is_alive()
+        assert secgate.post_json(srv.url(), "k123", {}, timeout=5) == {"echo": True}
+        assert len(srv.requests) == 1
+
 
 def test_oversized_provider_body_is_rejected():
     big = b'{"x":"' + b"a" * (2 * 1024 * 1024) + b'"}'

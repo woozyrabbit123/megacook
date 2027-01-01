@@ -412,6 +412,24 @@ def test_fallback_runtime_when_venv_is_unavailable(tmp_path):
 
 # -- service managers (injected runner) ------------------------------------
 
+def test_fallback_runtime_systemd_units_point_at_fallback_launcher(tmp_path):
+    """No-venv fallback + systemd: units must exec the launcher that was
+    actually installed (megacook-runner), not the venv launcher that was
+    never created — otherwise install succeeds but every service 203/EXECs."""
+    home = tmp_path / "home"
+    python = python_without_venv_or_megacook(tmp_path)
+    installer, lines = make(tmp_path, python=str(python), facts=facts(init="systemd"))
+    assert installer.run_all() == 0
+    assert (home / ".local/share/megacook/megacook-runner").exists()
+    assert not (home / ".local/share/megacook/venv/bin/megacook").exists()
+    units = home / ".config/systemd/user"
+    for name in provision.UNITS:
+        text = (units / name).read_text()
+        assert "venv/bin/megacook" not in text, name
+        if name.endswith(".service"):
+            assert "%h/.local/share/megacook/megacook-runner" in text, name
+
+
 def test_systemd_layout_starts_router_autoscaler_and_selfbuild(tmp_path):
     home = tmp_path / "home"
     fake_venv(home)

@@ -138,11 +138,31 @@ enabled = true
 [structured]
 strict = false
 
+# Priority admission: reserve part of each daily quota for interactive
+# requests so background work cannot exhaust every free lane. The reserve
+# fractions are 0 = off (today's admission) until you opt in. Callers send
+# X-Megacook-Priority: interactive|normal|background (default normal;
+# roles.<role>.priority below sets a per-role default; unknown values are
+# a 400). A background/normal request that would dip into the reserve
+# tries another eligible free lane, else gets 503 priority_reserve with
+# Retry-After to the next reset. Priority is a scheduling hint among
+# trusted local callers only: it never bypasses quota, privacy, the free
+# allowlist or approval checks, and any local caller can claim interactive.
+# low_quota_fraction is ON by default: when a provider's rate-limit
+# headers say a model is nearly out, auto ordering moves it later (never
+# refuses it) before a 429. Set it to 0 to disable header feedback.
+[priority]
+interactive_reserve_fraction = 0.0   # e.g. 0.20 reserves 20% for interactive
+normal_reserve_fraction = 0.0        # additional share background cannot use
+queue_ageing_seconds = 30            # queued waiters gain a priority level this often
+low_quota_fraction = 0.10            # header remaining share = nearly exhausted
+
 # Optional per-role caps (role = X-Megacook-Task header value).
 # [roles.research]
 # max_output_tokens = 4096
 # reasoning_effort = "low"
 # model = "provider/model-id"   # tried first when the caller sends model=auto
+# priority = "background"       # default priority when no X-Megacook-Priority
 
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]

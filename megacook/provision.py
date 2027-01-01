@@ -45,6 +45,10 @@ SYSTEM_CONFIG = "/etc/megacook/config.toml"
 SYSTEM_CONFIG_DIR = "/etc/megacook"
 USER_CONFIG_REF = "%h/.config/megacook/config.toml"
 USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
+# Launcher path baked into the shipped unit templates.  The no-venv fallback
+# installs megacook-runner instead, so rendering must substitute the launcher
+# that was actually installed or every unit execs a nonexistent file.
+VENV_LAUNCHER_REF = "%h/.local/share/megacook/venv/bin/megacook"
 
 UNITS = ("megacook-router.service", "megacook-autoscaler.service",
          "megacook-selfbuild.service",
@@ -88,12 +92,13 @@ DEV_DROPIN = "[Service]\nEnvironment=MEGACOOK_DEV_CONFIG=1\n"
 # Pure helpers (no filesystem side effects beyond the paths given)
 # --------------------------------------------------------------------------
 
-def render_unit(text: str, config_ref: str) -> str:
-    """Point a unit template at this layout's config file."""
-    return text.replace(SYSTEM_CONFIG, config_ref)
+def render_unit(text: str, config_ref: str, launcher_ref: str = VENV_LAUNCHER_REF) -> str:
+    """Point a unit template at this layout's config file and launcher."""
+    return text.replace(SYSTEM_CONFIG, config_ref).replace(VENV_LAUNCHER_REF, launcher_ref)
 
 
-def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
+def render_units(template_dir, config_ref: str, dev_override: bool,
+                 launcher_ref: str = VENV_LAUNCHER_REF) -> dict:
     """Unit files and drop-ins for ~/.config/systemd/user.
 
     Returns ``{"units": {name: text}, "dropins": {relative_path: text}}``.
@@ -102,7 +107,7 @@ def render_units(template_dir, config_ref: str, dev_override: bool) -> dict:
     units, dropins = {}, {}
     for name in UNITS:
         text = (template_dir / name).read_text(encoding="utf-8")
-        units[name] = render_unit(text, config_ref)
+        units[name] = render_unit(text, config_ref, launcher_ref)
         if dev_override and name in CONFIG_UNITS:
             dropins[f"{name}.d/override.conf"] = DEV_DROPIN
     return {"units": units, "dropins": dropins}
@@ -470,9 +475,21 @@ class Installer:
             self._print_manual_start()
         return init
 
+    def _launcher_ref(self) -> str:
+        """Installed launcher as a systemd reference (%h-relative under $HOME,
+        so a home path with spaces stays one Exec argument as before)."""
+        if self.launcher is None:
+            return VENV_LAUNCHER_REF
+        try:
+            return "%h/" + self.launcher.relative_to(self.home).as_posix()
+        except ValueError:
+            return str(self.launcher)
+
     def _install_systemd(self):
         conf_ref = SYSTEM_CONFIG if self.system_mode else USER_CONFIG_REF
-        rendered = render_units(self.src / "systemd", conf_ref, dev_override=not self.system_mode)
+        rendered = render_units(self.src / "systemd", conf_ref,
+                                dev_override=not self.system_mode,
+                                launcher_ref=self._launcher_ref())
         self.units_dir.mkdir(parents=True, exist_ok=True)
         for name, text in rendered["units"].items():
             path = self.units_dir / name

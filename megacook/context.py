@@ -250,14 +250,16 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
         return None
     last_user = max((i for i, m in enumerate(messages) if _role(m) == "user"),
                     default=None)
+    # Protected roles are lifted into `head` whether or not a user turn
+    # exists: with no user message (continuation / tool-result retry) the
+    # whole history is "before the latest turn", so system/developer
+    # messages must still never land in a droppable middle turn.
     if last_user is None:
-        head, middle, tail = [], list(messages), []
+        before, tail = list(messages), []
     else:
-        head = [m for m in messages[:last_user]
-                if _role(m) in ("system", "developer")]
-        middle = [m for m in messages[:last_user]
-                  if _role(m) not in ("system", "developer")]
-        tail = list(messages[last_user:])
+        before, tail = messages[:last_user], list(messages[last_user:])
+    head = [m for m in before if _role(m) in ("system", "developer")]
+    middle = [m for m in before if _role(m) not in ("system", "developer")]
     # Turns that contain a protected role cannot occur in `middle` (those
     # messages were lifted into `head`), so every middle turn is eligible.
     turns = _turns(middle)

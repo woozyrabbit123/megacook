@@ -33,9 +33,12 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
+import os
 import platform
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -67,10 +70,72 @@ CHECK_TYPES = (
 )
 EXTERNAL_ATTR_RE = re.compile(r"\b(?:src|href)\s*=\s*[\"'](https?://|//)[^\"']*[\"']", re.I)
 EXTERNAL_URL_RE = re.compile(r"url\(\s*[\"']?https?://[^)]*\)", re.I)
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+MAX_TOKENS = 1_000_000_000
+MAX_META_LEN = 200
+MAX_TASKS = 1000
+MAX_CHECKS = 100
+MAX_ARTIFACT_FILES = 1000
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class BenchmarkError(ValueError):
     """Invalid suite, runner or usage record — fail loud, never guess."""
+
+
+def _strict_json(raw: bytes, what: str):
+    def no_dupes(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise BenchmarkError(f"{what}: duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def no_const(name):
+        raise BenchmarkError(f"{what}: non-finite JSON constant {name}")
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes,
+                          parse_constant=no_const)
+    except BenchmarkError:
+        raise
+    except Exception as exc:
+        raise BenchmarkError(f"invalid JSON {what}: {exc}") from exc
+
+
+def _read_regular(path: Path, cap: int, what: str) -> bytes:
+    """Bounded read of a regular, non-symlink file; never blocks on a FIFO."""
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise BenchmarkError(f"{what} not found: {path}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise BenchmarkError(f"{what} is not a regular file: {path}")
+    if st.st_size > cap:
+        raise BenchmarkError(f"{what} too large ({st.st_size} > {cap} bytes): {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > cap:
+            raise BenchmarkError(f"{what} is not a regular bounded file: {path}")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(65536, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                raise BenchmarkError(f"{what} too large (> {cap} bytes): {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
 
 
 def utc_now() -> str:
@@ -80,15 +145,15 @@ def utc_now() -> str:
 # --------------------------------------------------------------------------- suite
 def load_suite(tasks_path: str | Path = DEFAULT_TASKS, repo_root: Path = REPO_ROOT):
     path = Path(tasks_path)
-    if not path.is_file():
-        raise BenchmarkError(f"tasks file not found: {path}")
-    raw = path.read_bytes()
-    try:
-        suite = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise BenchmarkError(f"invalid tasks JSON {path}: {exc}") from exc
+    raw = _read_regular(path, MAX_JSON_BYTES, "tasks file")
+    suite = _strict_json(raw, f"tasks file {path}")
     if not isinstance(suite, dict) or not isinstance(suite.get("tasks"), list) or not suite["tasks"]:
         raise BenchmarkError(f"{path}: expected an object with a non-empty 'tasks' list")
+    if len(suite["tasks"]) > MAX_TASKS:
+        raise BenchmarkError(f"{path}: too many tasks ({len(suite['tasks'])} > {MAX_TASKS})")
+    for key in ("name", "version"):
+        if key in suite and (not isinstance(suite[key], str) or len(suite[key]) > MAX_META_LEN):
+            raise BenchmarkError(f"{path}: {key!r} must be a short string")
     tasks = resolve_tasks(suite, path, repo_root)
     validate_tasks(tasks)
     suite_sha = hashlib.sha256(raw).hexdigest()
@@ -99,25 +164,39 @@ def resolve_tasks(suite: dict, tasks_path: Path, repo_root: Path):
     root = Path(repo_root).resolve()
     resolved = []
     for entry in suite["tasks"]:
-        if not isinstance(entry, dict) or not entry.get("id"):
-            raise BenchmarkError(f"{tasks_path}: every task needs an 'id'")
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) \
+                or not TASK_ID_RE.match(entry["id"]) or ".." in entry["id"]:
+            raise BenchmarkError(f"{tasks_path}: every task needs a safe 'id'")
         task = dict(entry)
         kind = task.get("kind")
         if kind == "demo":
             spec_ref = task.get("spec_ref")
-            if not spec_ref:
-                raise BenchmarkError(f"task {task['id']}: demo task needs 'spec_ref'")
+            if not isinstance(spec_ref, str) or not spec_ref or Path(spec_ref).is_absolute():
+                raise BenchmarkError(f"task {task['id']}: demo task needs a relative 'spec_ref'")
             spec_dir = (root / spec_ref).resolve()
+            if not _within(spec_dir, root):
+                raise BenchmarkError(f"task {task['id']}: spec_ref escapes the repo: {spec_ref!r}")
             spec_file = spec_dir / "task.json"
-            if not spec_file.is_file():
-                raise BenchmarkError(f"task {task['id']}: missing spec {spec_file}")
-            spec = json.loads(spec_file.read_text(encoding="utf-8"))
+            spec = _strict_json(
+                _read_regular(spec_file, MAX_JSON_BYTES, f"task {task['id']} spec"),
+                f"spec {spec_file}")
+            if not isinstance(spec, dict):
+                raise BenchmarkError(f"task {task['id']}: spec must be a JSON object")
+            for key in ("prompt", "title"):
+                if key in spec and not isinstance(spec[key], str):
+                    raise BenchmarkError(f"task {task['id']}: spec {key!r} must be a string")
             task.setdefault("prompt", spec.get("prompt", ""))
             task["title"] = task.get("title") or spec.get("title") or task["id"]
+            if not isinstance(task["title"], str) or len(task["title"]) > MAX_META_LEN:
+                raise BenchmarkError(f"task {task['id']}: title must be a short string")
             golden = spec.get("golden", "golden")
-            reference = spec_dir / golden / "index.html"
-            if not reference.is_file():
-                raise BenchmarkError(f"task {task['id']}: reference artifact missing: {reference}")
+            if not isinstance(golden, str) or not golden or Path(golden).is_absolute():
+                raise BenchmarkError(f"task {task['id']}: golden must be a relative path")
+            reference = (spec_dir / golden / "index.html").resolve()
+            if not _within(reference, spec_dir):
+                raise BenchmarkError(f"task {task['id']}: golden escapes the spec dir")
+            _read_regular(reference, MAX_ARTIFACT_BYTES,
+                          f"task {task['id']} reference artifact")
             task["reference"] = str(reference)
         elif kind == "standard":
             if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
@@ -138,13 +217,21 @@ def validate_tasks(tasks: list[dict]) -> None:
         if task.get("kind") not in ("demo", "standard"):
             raise BenchmarkError(f"task {tid}: kind must be 'demo' or 'standard'")
         checks = task.get("checks")
-        if not isinstance(checks, list) or not checks:
-            raise BenchmarkError(f"task {tid}: needs at least one check")
+        if not isinstance(checks, list) or not checks or len(checks) > MAX_CHECKS:
+            raise BenchmarkError(f"task {tid}: needs 1..{MAX_CHECKS} checks")
         seen_names = set()
         for index, check in enumerate(checks):
             if not isinstance(check, dict) or check.get("type") not in CHECK_TYPES:
                 raise BenchmarkError(f"task {tid}: check {index} has unknown type {check!r}")
+            if "path" in check and not isinstance(check["path"], str):
+                raise BenchmarkError(f"task {tid}: check {index} 'path' must be a string")
+            if "ids" in check and (not isinstance(check["ids"], list)
+                                    or len(check["ids"]) > MAX_CHECKS
+                                    or not all(isinstance(i, str) for i in check["ids"])):
+                raise BenchmarkError(f"task {tid}: check {index} 'ids' must be a list of strings")
             name = check.get("name") or check["type"]
+            if not isinstance(name, str) or len(name) > MAX_META_LEN:
+                raise BenchmarkError(f"task {tid}: check {index} name must be a short string")
             if name in seen_names:
                 name = f"{name}-{index}"
             seen_names.add(name)
@@ -152,12 +239,39 @@ def validate_tasks(tasks: list[dict]) -> None:
 
 
 # --------------------------------------------------------------------------- checks
+def _artifact(work: Path, rel):
+    """(path, error): a regular non-symlink artifact inside the workdir."""
+    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+        return None, f"unsafe artifact path {rel!r}"
+    root = work.resolve()
+    path = (root / rel).resolve()
+    if not _within(path, root) or path == root:
+        return None, f"artifact path escapes workdir: {rel}"
+    try:
+        st = (root / rel).lstat()
+    except OSError:
+        return None, f"{rel} is missing"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, f"{rel} is not a regular file"
+    return path, None
+
+
+def _artifact_text(work: Path, rel):
+    path, err = _artifact(work, rel)
+    if err:
+        return None, err
+    try:
+        raw = _read_regular(path, MAX_ARTIFACT_BYTES, f"artifact {rel}")
+    except BenchmarkError as exc:
+        return None, str(exc)
+    return raw.decode("utf-8", errors="replace"), None
+
+
 def _html_page(work: Path, spec: dict):
     rel = spec.get("path", "index.html")
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text, err = _artifact_text(work, rel)
+    if err:
+        return False, err
     ok = (
         len(text.strip()) >= 100
         and re.search(r"<html[\s>]", text, re.I) is not None
@@ -168,11 +282,12 @@ def _html_page(work: Path, spec: dict):
 
 def _testids_present(work: Path, spec: dict):
     rel = spec.get("path", "index.html")
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text, err = _artifact_text(work, rel)
+    if err:
+        return False, err
     ids = spec.get("ids") or []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return False, "ids must be a list of strings"
     missing = [
         tid
         for tid in ids
@@ -188,14 +303,26 @@ def _testids_present(work: Path, spec: dict):
 
 def _no_external_resources(work: Path, spec: dict):
     found = []
-    for path in sorted(work.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in (".html", ".htm", ".css"):
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        rel = path.relative_to(work)
-        for regex in (EXTERNAL_ATTR_RE, EXTERNAL_URL_RE):
-            for match in regex.finditer(text):
-                found.append(f"{rel}: {match.group(0)[:80]}")
+    root = work.resolve()
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames):
+            if (Path(dirpath) / name).is_symlink():
+                return False, f"symlinked directory in workdir: {name}"
+        for name in filenames:
+            count += 1
+            if count > MAX_ARTIFACT_FILES:
+                return False, f"too many artifact files (> {MAX_ARTIFACT_FILES})"
+            path = Path(dirpath) / name
+            if path.suffix.lower() not in (".html", ".htm", ".css"):
+                continue
+            rel = path.relative_to(root)
+            text, err = _artifact_text(root, str(rel))
+            if err:
+                return False, err
+            for regex in (EXTERNAL_ATTR_RE, EXTERNAL_URL_RE):
+                for match in regex.finditer(text):
+                    found.append(f"{rel}: {match.group(0)[:80]}")
     if found:
         return False, "; ".join(found)[:300]
     return True, "no external resources"
@@ -205,13 +332,14 @@ def _json_equals(work: Path, spec: dict):
     rel = spec.get("path")
     if not rel:
         return False, "json_equals check missing 'path'"
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
+    path, err = _artifact(work, rel)
+    if err:
+        return False, err
     try:
-        actual = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return False, f"{rel} is not valid JSON: {exc}"
+        actual = _strict_json(
+            _read_regular(path, MAX_ARTIFACT_BYTES, f"artifact {rel}"), f"artifact {rel}")
+    except BenchmarkError as exc:
+        return False, f"{rel} is not valid bounded JSON: {exc}"
     if actual == spec.get("expected"):
         return True, "matches expected JSON"
     return False, f"got {json.dumps(actual, ensure_ascii=False)[:240]}"
@@ -221,10 +349,10 @@ def _text_equals(work: Path, spec: dict):
     rel = spec.get("path")
     if not rel:
         return False, "text_equals check missing 'path'"
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
-    actual = path.read_text(encoding="utf-8", errors="replace").strip()
+    text, err = _artifact_text(work, rel)
+    if err:
+        return False, err
+    actual = text.strip()
     expected = str(spec.get("expected", "")).strip()
     if actual == expected:
         return True, "matches expected text"
@@ -235,10 +363,9 @@ def _file_equals(work: Path, spec: dict):
     rel = spec.get("path")
     if not rel:
         return False, "file_equals check missing 'path'"
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
-    actual = path.read_text(encoding="utf-8", errors="replace")
+    actual, err = _artifact_text(work, rel)
+    if err:
+        return False, err
     expected = str(spec.get("content", ""))
     if actual == expected:
         return True, "matches expected content"
@@ -249,10 +376,12 @@ def _file_exists(work: Path, spec: dict):
     rel = spec.get("path")
     if not rel:
         return False, "file_exists check missing 'path'"
-    path = work / rel
-    if not path.is_file():
-        return False, f"{rel} is missing"
+    path, err = _artifact(work, rel)
+    if err:
+        return False, err
     size = path.stat().st_size
+    if size > MAX_ARTIFACT_BYTES:
+        return False, f"{rel} too large ({size} > {MAX_ARTIFACT_BYTES} bytes)"
     if size == 0 and spec.get("nonempty", True):
         return False, f"{rel} is empty"
     return True, f"{size} bytes"
@@ -323,9 +452,10 @@ def normalize_usage(record, where: str) -> dict:
     free = meta.get("free_tokens")
     paid = meta.get("paid_tokens")
     for key, value in (("free_tokens", free), ("paid_tokens", paid)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0 \
+                or value > MAX_TOKENS:
             raise BenchmarkError(
-                f"{where}: {key} must be a non-negative integer, got {value!r}"
+                f"{where}: {key} must be an integer in 0..{MAX_TOKENS}, got {value!r}"
             )
     total = free + paid
     if "total_tokens" in meta:
@@ -336,19 +466,17 @@ def normalize_usage(record, where: str) -> dict:
             )
     out = {"free_tokens": free, "paid_tokens": paid, "total_tokens": total}
     for key in ("model", "provider", "source", "note"):
-        if isinstance(meta.get(key), str) and meta[key]:
-            out[key] = meta[key]
+        if key in meta and meta[key] is not None:
+            if not isinstance(meta[key], str) or len(meta[key]) > MAX_META_LEN:
+                raise BenchmarkError(f"{where}: {key} must be a short string")
+            if meta[key]:
+                out[key] = meta[key]
     return out
 
 
 def load_usage_file(path: str | Path, task_ids: set[str]) -> dict[str, dict]:
     p = Path(path)
-    if not p.is_file():
-        raise BenchmarkError(f"usage file not found: {p}")
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise BenchmarkError(f"invalid usage JSON {p}: {exc}") from exc
+    raw = _strict_json(_read_regular(p, MAX_JSON_BYTES, "usage file"), f"usage file {p}")
     if not isinstance(raw, dict):
         raise BenchmarkError(f"{p}: usage file must map task_id -> usage record")
     out = {}
@@ -369,6 +497,10 @@ def run_benchmark(
     repo_root: Path = REPO_ROOT,
     keep: bool = False,
 ) -> dict:
+    if isinstance(min_pass_rate, bool) or not isinstance(min_pass_rate, (int, float)) \
+            or not math.isfinite(min_pass_rate) or not 0.0 <= min_pass_rate <= 1.0:
+        raise BenchmarkError(
+            f"min_pass_rate must be a finite number in [0, 1], got {min_pass_rate!r}")
     suite, tasks, suite_sha = load_suite(tasks_path, repo_root)
     runner_fn, runner_label = load_runner(runner)
     task_ids = {t["id"] for t in tasks}

@@ -189,6 +189,29 @@ def _check_manifest(snap: Path) -> None:
             raise BackupError(f"backup member {name} failed integrity check")
 
 
+def _check_db_contents(db: sqlite3.Connection, path: Path) -> None:
+    """Fail closed unless db is intact and holds the core quota tables.
+
+    An empty-but-valid or foreign-schema database passes integrity_check,
+    yet restoring it would silently reset quota counters, and publishing
+    it as a snapshot lets prune delete the last real backup. Extra tables
+    are fine: later migrations add tables, they never drop the core ones.
+    """
+    try:
+        row = db.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            raise BackupError(f"backup database {path} failed integrity_check")
+        names = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.Error as e:
+        raise BackupError(f"backup database {path} is unreadable: {e}") from e
+    missing = [name for name in TABLES if name not in names]
+    if missing:
+        raise BackupError(
+            f"backup database {path} is missing core quota tables "
+            f"({', '.join(missing)}); refusing to treat it as a megacook backup")
+
+
 def _is_good_snapshot(path: Path) -> bool:
     # Hidden entries are in-progress partials (or crash leftovers of one),
     # never published snapshots, however complete they look.
@@ -201,11 +224,9 @@ def _is_good_snapshot(path: Path) -> bool:
     try:
         conn = sqlite3.connect(db, timeout=5)
         try:
-            row = conn.execute("PRAGMA integrity_check").fetchone()
+            _check_db_contents(conn, db)
         finally:
             conn.close()
-        if not row or row[0] != "ok":
-            return False
         if (path / "SHA256SUMS").exists():
             _check_manifest(path)
         return True
@@ -268,6 +289,11 @@ def _stage_sqlite_backup(src: Path, dest: Path) -> Path:
             source.close()
         _chmod_file(tmp)
         _fsync_file(tmp)
+    except sqlite3.Error as e:
+        # Garbage, corrupt or locked source: fail closed as BackupError
+        # (the caller's contract), never as a raw sqlite error.
+        _discard_temp(tmp)
+        raise BackupError(f"failed to back up database {src}: {e}") from e
     except BaseException:
         _discard_temp(tmp)
         raise
@@ -332,6 +358,11 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
     try:
         os.chmod(partial, 0o700)
         sqlite_backup(live, partial / "megacook.sqlite3")
+        # Validate the staged copy, never the live DB (no lock contention
+        # with writers): a corrupt, empty or wrong-schema live database
+        # must fail here, before publish, so prune can never delete the
+        # last good snapshot in favour of a useless one.
+        _open_checked(partial / "megacook.sqlite3").close()
         marker = state / MARKER
         if marker.exists() and not marker.is_symlink():
             _copy_file_atomic(marker, partial / MARKER)
@@ -394,13 +425,10 @@ def _open_checked(path: Path) -> sqlite3.Connection:
         raise BackupError(f"backup database {path} is missing, empty or a symlink")
     db = sqlite3.connect(path, timeout=30)
     try:
-        row = db.execute("PRAGMA integrity_check").fetchone()
-    except sqlite3.Error as e:
+        _check_db_contents(db, path)
+    except BaseException:
         db.close()
-        raise BackupError(f"backup database is unreadable: {e}") from e
-    if not row or row[0] != "ok":
-        db.close()
-        raise BackupError("backup database failed integrity_check")
+        raise
     return db
 
 

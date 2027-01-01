@@ -60,7 +60,7 @@ def test_fetch_source_parses_json_and_wraps_network_and_decode_errors(monkeypatc
         seen["timeout"] = timeout
         return FakeResponse(b'{"data": [1]}')
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(freewatch, "_open_catalogue", fake_urlopen)
     body = freewatch.fetch_source("openrouter", env={}, timeout=5.0)
     assert body == {"data": [1]}
     assert seen["url"] == freewatch.SOURCES["openrouter"]["url"]
@@ -70,11 +70,11 @@ def test_fetch_source_parses_json_and_wraps_network_and_decode_errors(monkeypatc
     def raise_url(*args, **kwargs):
         raise urllib.error.URLError("offline")
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen", raise_url)
+    monkeypatch.setattr(freewatch, "_open_catalogue", raise_url)
     with pytest.raises(freewatch.WatchError, match="catalogue fetch failed \\(URLError\\)"):
         freewatch.fetch_source("openrouter", env={})
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen",
+    monkeypatch.setattr(freewatch, "_open_catalogue",
                         lambda *a, **k: FakeResponse(b"not json"))
     with pytest.raises(freewatch.WatchError, match="catalogue is not JSON"):
         freewatch.fetch_source("openrouter", env={})
@@ -83,7 +83,7 @@ def test_fetch_source_parses_json_and_wraps_network_and_decode_errors(monkeypatc
     def fail_if_called(*args, **kwargs):
         raise AssertionError("network must not be called without a key")
 
-    monkeypatch.setattr(freewatch.urllib.request, "urlopen", fail_if_called)
+    monkeypatch.setattr(freewatch, "_open_catalogue", fail_if_called)
     with pytest.raises(freewatch.WatchError, match="nvidia: NVIDIA_API_KEY is not set"):
         freewatch.fetch_source("nvidia", env={})
 

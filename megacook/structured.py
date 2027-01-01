@@ -10,6 +10,12 @@ Documented JSON Schema subset: ``type``, ``properties``, ``required``,
 ``anyOf``, ``minimum``/``maximum`` and ``minLength``/``maxLength``.
 Keywords outside the subset are ignored, never treated as failures, so a
 schema using e.g. ``pattern`` still validates on the supported keywords.
+
+JSON text from the model (tool-call arguments, JSON content) is parsed
+strictly: duplicate object keys and the non-JSON constants ``NaN`` /
+``Infinity`` / ``-Infinity`` are validation errors, never silently
+last-wins or accepted, and over-deep nesting returns errors instead of
+raising. Schema validation recursion is likewise depth-capped.
 """
 
 from __future__ import annotations
@@ -22,6 +28,101 @@ import re
 CAPABILITIES = frozenset({"tools", "json_object", "json_schema"})
 
 _FENCE_RE = re.compile(r"```([A-Za-z0-9_-]*)\n(.*)\n```", re.S)
+
+# Generous for real schemas/answers (the shipped tests nest ~5 deep) while
+# keeping validation recursion far from the interpreter limit, so a deeply
+# nested schema+value fails closed with an error instead of RecursionError.
+MAX_SCHEMA_DEPTH = 100
+# Total validate_schema node visits: depth alone does not bound work
+# (a binary anyOf re-validates exponentially in its depth).
+MAX_SCHEMA_NODES = 100_000
+# Bracket nesting cap for model JSON text: far beyond real answers, far
+# below anything that stresses downstream recursive consumers.
+MAX_JSON_DEPTH = 200
+
+
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate object key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        # 1e999 overflows to inf without parse_constant ever firing.
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _check_json_depth(text):
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(
+                    f"JSON nesting exceeds {MAX_JSON_DEPTH} levels")
+        elif char in "]}":
+            depth -= 1
+
+
+def _strict_json_loads(text):
+    """json.loads, but duplicate keys / NaN / Infinity are errors.
+
+    Raises ValueError (never RecursionError) on any invalid input.
+    """
+    _check_json_depth(text)
+    try:
+        return json.loads(text, object_pairs_hook=_strict_object,
+                          parse_constant=_reject_constant,
+                          parse_float=_finite_float)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
+def _bounded_repr(value, limit=256) -> str:
+    """Short repr that fails closed on hostile nesting instead of raising RecursionError."""
+    try:
+        text = repr(value)
+    except RecursionError:
+        return f"<{type(value).__name__} repr depth exceeded>"
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _json_equal(value, option, _depth=0) -> bool:
+    """JSON equality: bool is not a number, containers compare strictly."""
+    if _depth > MAX_SCHEMA_DEPTH:
+        return False
+    if isinstance(value, bool) or isinstance(option, bool):
+        return isinstance(value, bool) and isinstance(option, bool) \
+            and value == option
+    if isinstance(value, (int, float)) and isinstance(option, (int, float)):
+        return value == option
+    if isinstance(value, list) and isinstance(option, list):
+        return len(value) == len(option) and all(
+            _json_equal(v, o, _depth + 1) for v, o in zip(value, option))
+    if isinstance(value, dict) and isinstance(option, dict):
+        return value.keys() == option.keys() and all(
+            _json_equal(value[k], option[k], _depth + 1) for k in value)
+    return type(value) is type(option) and value == option
 
 
 def required_capabilities(body) -> set:
@@ -109,30 +210,43 @@ def _type_ok(value, name) -> bool:
         return isinstance(value, int) or (
             isinstance(value, float) and math.isfinite(value) and value.is_integer())
     if name == "number":
-        return (not isinstance(value, bool) and isinstance(value, (int, float))
-                and math.isfinite(value))
+        return _is_number(value)
     return True  # unknown type name: outside the subset, do not fail on it
 
 
 def _is_number(value) -> bool:
-    return (not isinstance(value, bool) and isinstance(value, (int, float))
-            and math.isfinite(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # huge int: finite, but not float-convertible
+        return True
 
 
-def validate_schema(value, schema, path="$") -> list:
+def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
     """Validate ``value`` against the documented subset; return error strings."""
     errors = []
+    if _budget is None:
+        _budget = [MAX_SCHEMA_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return [f"{path}: schema validation work exceeds "
+                f"{MAX_SCHEMA_NODES} nodes"]
+    if _depth > MAX_SCHEMA_DEPTH:
+        return [f"{path}: schema/value nesting exceeds "
+                f"{MAX_SCHEMA_DEPTH} levels"]
     if not isinstance(schema, dict) or not schema:
         return errors
 
     if "enum" in schema and isinstance(schema["enum"], list):
-        if value not in schema["enum"]:
-            errors.append(f"{path}: {value!r} is not one of {schema['enum']!r}")
+        if not any(_json_equal(value, option) for option in schema["enum"]):
+            errors.append(f"{path}: {_bounded_repr(value)} is not one of {_bounded_repr(schema['enum'])}")
             return errors
 
     any_of = schema.get("anyOf")
     if isinstance(any_of, list) and any_of:
-        if not any(not validate_schema(value, sub, path) for sub in any_of
+        if not any(not validate_schema(value, sub, path, _depth + 1, _budget)
+                   for sub in any_of
                    if isinstance(sub, dict)):
             errors.append(f"{path}: does not match any of the anyOf schemas")
             return errors
@@ -166,17 +280,20 @@ def validate_schema(value, schema, path="$") -> list:
         additional = schema.get("additionalProperties", True)
         for name, item in value.items():
             if name in properties:
-                errors.extend(validate_schema(item, properties[name], f"{path}.{name}"))
+                errors.extend(validate_schema(
+                    item, properties[name], f"{path}.{name}", _depth + 1, _budget))
             elif additional is False:
                 errors.append(f"{path}.{name}: additional property is not allowed")
             elif isinstance(additional, dict):
-                errors.extend(validate_schema(item, additional, f"{path}.{name}"))
+                errors.extend(validate_schema(
+                    item, additional, f"{path}.{name}", _depth + 1, _budget))
 
     if isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
             for i, item in enumerate(value):
-                errors.extend(validate_schema(item, items, f"{path}[{i}]"))
+                errors.extend(validate_schema(
+                    item, items, f"{path}[{i}]", _depth + 1, _budget))
     return errors
 
 
@@ -201,9 +318,11 @@ def _validate_tool_call(name, arguments, schemas, errors):
         return
     if isinstance(arguments, str):
         try:
-            parsed = json.loads(arguments) if arguments.strip() else None
-        except ValueError:
-            errors.append(f"tool call {name}: arguments are not valid JSON")
+            parsed = _strict_json_loads(arguments) \
+                if arguments.strip() else None
+        except ValueError as exc:
+            errors.append(
+                f"tool call {name}: arguments are not valid JSON ({exc})")
             return
     else:
         parsed = arguments
@@ -274,14 +393,14 @@ def validate_completion(obj, body):
         candidate = content.strip()
         normalised = None
         try:
-            parsed = json.loads(candidate)
+            parsed = _strict_json_loads(candidate)
         except ValueError:
             inner = strip_single_fence(content)
             if inner is None:
                 errors.append("content: not valid JSON")
                 return errors, obj
             try:
-                parsed = json.loads(inner)
+                parsed = _strict_json_loads(inner)
             except ValueError:
                 errors.append("content: not valid JSON")
                 return errors, obj

@@ -32,7 +32,9 @@ from __future__ import annotations
 import argparse
 import os
 import plistlib
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -86,6 +88,49 @@ OPENCODE_GO_API_KEY=
 """
 
 DEV_DROPIN = "[Service]\nEnvironment=MEGACOOK_DEV_CONFIG=1\n"
+
+
+# --------------------------------------------------------------------------
+# Symlink guard: installer-owned paths are never followed through a link
+# --------------------------------------------------------------------------
+
+def _refuse_symlink(path, what: str) -> bool:
+    """Fail closed if an installer-owned path is a symlink.
+
+    Returns True when the path exists (as a non-symlink), False when it is
+    absent.  Writing/chmodding/executing through a pre-planted symlink would
+    overwrite or widen the permissions of whatever file it points at, so the
+    installer refuses and tells the operator to remove the link.  Generic
+    shared parents (``~/.config``, ``~/.local/share`` ...) are deliberately
+    not checked: dotfiles setups legitimately symlink those.  Only the
+    megacook-owned components below them, and every file the installer
+    writes, are guarded.  The two legitimate links are handled by their
+    callers: ``~/.local/bin/megacook`` -> launcher, and a real venv's
+    ``bin/python`` -> system python.
+    """
+    path = Path(path)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect {what} {path}: {exc}") from exc
+    if stat.S_ISLNK(mode):
+        raise RuntimeError(
+            f"refusing to follow symlinked {what}: {path} -> "
+            f"{os.readlink(path)}; remove the symlink and re-run the installer")
+    return True
+
+
+def _refuse_symlinks(*items) -> None:
+    for path, what in items:
+        _refuse_symlink(path, what)
+
+
+def _ensure_dir(path, what: str) -> None:
+    _refuse_symlink(path, what)
+    Path(path).mkdir(parents=True, exist_ok=True)
+    _refuse_symlink(path, what)
 
 
 # --------------------------------------------------------------------------
@@ -203,11 +248,18 @@ def shell_launcher_text(python: str, runner) -> str:
 def _relax_permissions(root: Path) -> None:
     """copy2 preserves source modes; a read-only source dir would make the next
     install unable to replace the copy, so normalise to 0755 dirs / 0644 files."""
+    if os.path.islink(root):
+        return
     for dirpath, _dirnames, filenames in os.walk(root):
+        if os.path.islink(dirpath):
+            continue
         os.chmod(dirpath, 0o755)
         for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue  # never chmod through a planted link
             try:
-                os.chmod(os.path.join(dirpath, name), 0o644)
+                os.chmod(path, 0o644)
             except OSError:
                 pass
 
@@ -215,15 +267,20 @@ def _relax_permissions(root: Path) -> None:
 def copy_package(src: Path, site: Path) -> None:
     """Copy the megacook package (no bytecode) over the installed copy."""
     new = site / "megacook.new"
+    old = site / "megacook"
+    _refuse_symlinks((site, "site directory"),
+                     (new, "staging package directory"),
+                     (old, "installed package directory"))
     if new.exists():
         _relax_permissions(new)
         shutil.rmtree(new)
     shutil.copytree(src, new, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     _relax_permissions(new)
-    old = site / "megacook"
     if old.exists():
+        _refuse_symlink(old, "installed package directory")
         _relax_permissions(old)
         shutil.rmtree(old)
+    _refuse_symlink(new, "staging package directory")
     new.rename(old)
 
 
@@ -317,14 +374,22 @@ class Installer:
         return self.pl
 
     def step_dirs(self):
-        for path in (self.share, self.bin_dir, self.state):
-            path.mkdir(parents=True, exist_ok=True)
-        self.conf.mkdir(parents=True, exist_ok=True)
+        _refuse_symlinks((self.share, "share directory"),
+                         (self.bin_dir, "bin directory"),
+                         (self.state, "state directory"),
+                         (self.conf, "config directory"))
+        for path, what in ((self.share, "share directory"),
+                           (self.bin_dir, "bin directory"),
+                           (self.state, "state directory"),
+                           (self.conf, "config directory")):
+            _ensure_dir(path, what)
         os.chmod(self.state, 0o700)
         os.chmod(self.conf, 0o700)
 
     def step_env_file(self):
         path = self.conf / "env"
+        _refuse_symlinks((self.conf, "config directory"),
+                         (path, "env file"))
         if path.exists():
             os.chmod(path, 0o600)
             return False
@@ -332,8 +397,54 @@ class Installer:
         os.chmod(path, 0o600)
         return True
 
+    def _existing_venv_python(self) -> bool:
+        """True when a pre-existing venv python may be trusted and run.
+
+        A real venv's ``bin/python`` is a symlink to the system python (or a
+        copy, with ``--copies``); that link is legitimate only alongside a
+        regular ``pyvenv.cfg`` and pointing at an executable actually named
+        ``python*``.  A planted link to an arbitrary executable, a dangling
+        link, or a non-regular file is refused before anything runs it.
+        """
+        path = self.venv / "bin/python"
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise RuntimeError(f"cannot inspect venv python {path}: {exc}") from exc
+        if stat.S_ISREG(mode):
+            return True
+        if not stat.S_ISLNK(mode):
+            raise RuntimeError(
+                f"refusing non-regular venv python: {path}; "
+                "remove it and re-run the installer")
+        cfg = self.venv / "pyvenv.cfg"
+        target = Path(os.path.realpath(path))
+        if (not _refuse_symlink(cfg, "venv config")
+                or not cfg.is_file()
+                or not target.is_file()
+                or not os.access(target, os.X_OK)
+                or not re.fullmatch(r"python(\d+(\.\d+)*)?", target.name)):
+            raise RuntimeError(
+                f"refusing to follow symlinked venv python: {path} -> "
+                f"{os.readlink(path)}; it does not look like a venv python "
+                "(no regular pyvenv.cfg, or target is not an executable "
+                "python); remove the venv and re-run the installer")
+        return True
+
     def step_runtime(self):
         """venv (preferred) or the plain-site fallback; then the launcher."""
+        _refuse_symlinks(
+            (self.share, "share directory"),
+            (self.share / "uninstall.sh", "uninstall script"),
+            (self.venv, "venv directory"),
+            (self.venv / "bin", "venv bin directory"),
+            (self.venv / "bin/megacook", "launcher"),
+            (self.share / "lib", "fallback site directory"),
+            (self.share / "lib/run_megacook.py", "fallback runner"),
+            (self.share / "megacook-runner", "fallback launcher"))
+        _ensure_dir(self.share, "share directory")
         uninstall = self.src / "uninstall.sh"
         if uninstall.exists():
             shutil.copy2(uninstall, self.share / "uninstall.sh")
@@ -350,18 +461,38 @@ class Installer:
         if not self.system_mode:
             env_defaults = {"MEGACOOK_CONFIG": str(self.user_config),
                             "MEGACOOK_DEV_CONFIG": "1"}
-        use_venv = (self.venv / "bin/python").exists()
+        use_venv = self._existing_venv_python()
         if not use_venv:
             res = self._run([python, "-m", "venv", "--without-pip", str(self.venv)])
-            use_venv = res.returncode == 0 and (self.venv / "bin/python").exists()
+            if res.returncode == 0:
+                try:
+                    use_venv = self._existing_venv_python()
+                except RuntimeError:
+                    use_venv = False  # half-created venv: plain-site fallback
         if use_venv:
             venv_python = str(self.venv / "bin/python")
             purelib = self.run([venv_python, "-c",
                                 "import sysconfig; print(sysconfig.get_paths()['purelib'])"])
             site = Path(purelib.stdout.strip())
-            site.mkdir(parents=True, exist_ok=True)
+            if not site.is_absolute():
+                raise RuntimeError(
+                    f"venv python reported a non-absolute purelib: {site!r}")
+            try:
+                below_venv = site.relative_to(self.venv)
+            except ValueError:
+                below_venv = None
+            if below_venv is not None:
+                # e.g. a planted venv/lib symlink must not redirect the
+                # package copy outside the venv.
+                component = self.venv
+                for part in below_venv.parts:
+                    component = component / part
+                    _refuse_symlink(component, "venv site-packages path")
+            _refuse_symlink(site, "site-packages directory")
+            _ensure_dir(site, "site-packages directory")
             copy_package(self.src / "megacook", site)
             launcher = self.venv / "bin/megacook"
+            _refuse_symlink(launcher, "launcher")
             launcher.write_text(launcher_text(venv_python, ("-I",), env_defaults=env_defaults), encoding="utf-8")
             os.chmod(launcher, 0o755)
             self.python = venv_python
@@ -369,11 +500,13 @@ class Installer:
             self.out(f"runtime: venv at {self.venv}")
         else:
             site = self.share / "lib"
-            site.mkdir(parents=True, exist_ok=True)
+            _ensure_dir(site, "fallback site directory")
             copy_package(self.src / "megacook", site)
             runner = site / "run_megacook.py"
+            _refuse_symlink(runner, "fallback runner")
             runner.write_text(runner_text(site, env_defaults=env_defaults), encoding="utf-8")
             launcher = self.share / "megacook-runner"
+            _refuse_symlink(launcher, "fallback launcher")
             launcher.write_text(shell_launcher_text(python, runner), encoding="utf-8")
             os.chmod(launcher, 0o755)
             self.python = python
@@ -382,12 +515,15 @@ class Installer:
         self._link_launcher(launcher)
 
     def _link_launcher(self, launcher: Path):
+        # ~/.local/bin/megacook -> launcher is the one legitimate link: an
+        # existing entry (ours or the operator's) is left exactly as found.
+        _refuse_symlink(self.bin_dir, "bin directory")
         if self.bin.exists() or self.bin.is_symlink():
             if self.bin.is_symlink() and os.readlink(self.bin) == str(launcher):
                 return
             self.out(f"note: {self.bin} exists and was left alone; use {launcher}")
             return
-        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_dir(self.bin_dir, "bin directory")
         self.bin.symlink_to(launcher)
 
     @staticmethod
@@ -405,6 +541,16 @@ class Installer:
             self._system_config(text)
             return
         target = self.user_config
+        # Preflight every path this step writes/chmods (config, its backup,
+        # the resources report) so a planted link refuses before any write.
+        _refuse_symlinks((self.conf, "config directory"),
+                         (target, "config file"),
+                         (self.state, "state directory"),
+                         (self.resources_report, "resources report"))
+        backup = None
+        if target.exists() and self.force_config:
+            backup = target.with_name(f"{target.name}.bak-{self._backup_stamp()}")
+            _refuse_symlink(backup, "config backup")
         if target.exists() and not self.force_config:
             self.config_path = target
             os.chmod(self.conf, 0o555)
@@ -412,14 +558,14 @@ class Installer:
             self._write_report()
             return
         text = user_config_text(template, self.pl)
-        self.conf.mkdir(parents=True, exist_ok=True)
+        _ensure_dir(self.conf, "config directory")
         os.chmod(self.conf, 0o700)
         if target.exists():
             os.chmod(target, 0o600)
-            backup = target.with_name(f"{target.name}.bak-{self._backup_stamp()}")
             shutil.copy2(target, backup)
             os.chmod(backup, 0o600)
             self.out(f"config: backed up the previous config to {backup}")
+        _refuse_symlink(target, "config file")
         target.write_text(text, encoding="utf-8")
         os.chmod(target, 0o444)
         os.chmod(self.conf, 0o555)
@@ -429,7 +575,9 @@ class Installer:
 
     def _write_report(self):
         import json
-        self.state.mkdir(parents=True, exist_ok=True)
+        _refuse_symlinks((self.state, "state directory"),
+                         (self.resources_report, "resources report"))
+        _ensure_dir(self.state, "state directory")
         if self.resources_report.exists():
             os.chmod(self.resources_report, 0o600)
         self.resources_report.write_text(
@@ -441,6 +589,10 @@ class Installer:
         sudo = self._which("sudo")
         if not sudo:
             raise RuntimeError("--system needs sudo; use the default user layout instead")
+        _refuse_symlinks((SYSTEM_CONFIG_DIR, "system config directory"),
+                         (SYSTEM_CONFIG, "system config file"),
+                         (self.state, "state directory"),
+                         (self.resources_report, "resources report"))
         self.config_path = Path(SYSTEM_CONFIG)
         if Path(SYSTEM_CONFIG).exists() and not self.force_config:
             self.out(f"config: kept existing {SYSTEM_CONFIG} (pass --force-config to rewrite it)")
@@ -448,8 +600,10 @@ class Installer:
             return
         if Path(SYSTEM_CONFIG).exists():
             backup = f"{SYSTEM_CONFIG}.bak-{self._backup_stamp()}"
+            _refuse_symlink(backup, "system config backup")
             self.run([sudo, "cp", "-a", SYSTEM_CONFIG, backup])
             self.out(f"config: backed up the previous config to {backup}")
+        _ensure_dir(self.state, "state directory")
         with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False,
                                          dir=str(self.state)) as fh:
             fh.write(text)
@@ -490,14 +644,25 @@ class Installer:
         rendered = render_units(self.src / "systemd", conf_ref,
                                 dev_override=not self.system_mode,
                                 launcher_ref=self._launcher_ref())
-        self.units_dir.mkdir(parents=True, exist_ok=True)
+        # Preflight all unit/drop-in paths so a planted link refuses before
+        # any unit is written, not halfway through the set.
+        _refuse_symlink(self.units_dir, "systemd user units directory")
+        for name in rendered["units"]:
+            _refuse_symlink(self.units_dir / name, "systemd unit file")
+        for rel in rendered["dropins"]:
+            path = self.units_dir / rel
+            _refuse_symlinks((path.parent, "systemd drop-in directory"),
+                             (path, "systemd drop-in file"))
+        _ensure_dir(self.units_dir, "systemd user units directory")
         for name, text in rendered["units"].items():
             path = self.units_dir / name
+            _refuse_symlink(path, "systemd unit file")
             path.write_text(text, encoding="utf-8")
             os.chmod(path, 0o644)
         for rel, text in rendered["dropins"].items():
             path = self.units_dir / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_dir(path.parent, "systemd drop-in directory")
+            _refuse_symlink(path, "systemd drop-in file")
             path.write_text(text, encoding="utf-8")
         self.out(f"systemd: wrote {len(rendered['units'])} units to {self.units_dir}")
         if self.no_start:
@@ -529,14 +694,20 @@ class Installer:
 
     def _install_launchd(self):
         logs = self.state / "logs"
-        logs.mkdir(parents=True, exist_ok=True)
-        self.agents_dir.mkdir(parents=True, exist_ok=True)
+        _refuse_symlinks((self.state, "state directory"),
+                         (logs, "log directory"),
+                         (self.agents_dir, "LaunchAgents directory"))
+        for label in LAUNCHD_LABELS.values():
+            _refuse_symlink(self.agents_dir / f"{label}.plist", "LaunchAgent plist")
+        _ensure_dir(logs, "log directory")
+        _ensure_dir(self.agents_dir, "LaunchAgents directory")
         plists = {}
         for name, sub in (("router", "router"), ("autoscaler", "autoscaler")):
             label = LAUNCHD_LABELS[name]
             text = launchd_plist(label, [str(self.launcher), "--config", str(self.config_path), sub],
                                  self._macos_env(), logs)
             path = self.agents_dir / f"{label}.plist"
+            _refuse_symlink(path, "LaunchAgent plist")
             path.write_text(text, encoding="utf-8")
             plists[name] = path
         self.out(f"launchd: wrote LaunchAgents to {self.agents_dir}")
@@ -560,6 +731,7 @@ class Installer:
                      "/etc/wsl.conf, run `wsl --shutdown` from Windows, then re-run bash install.sh")
 
     def step_verify(self):
+        _refuse_symlink(self.launcher, "launcher")
         cfg = str(self.config_path)
         env = dict(self.env)
         if not self.system_mode:

@@ -16,6 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from .privacy import kill_switch_on
 from .router import RequestError, Stream
 
 log = logging.getLogger("megacook")
@@ -246,7 +247,8 @@ def make_server(router, port=None):
                         configured = [p for p, c in router.cfg["providers"].items()
                                       if c.get("enabled", True) and router.credentials(p)[0]]
                         self.send_json(200, {"status": "ok", "free_only": True,
-                                             "configured_providers": configured})
+                                             "configured_providers": configured,
+                                             "kill_switch": kill_switch_on(router.cfg)})
                 elif path == "/v1/models":
                     if router.cfg_error:
                         raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")

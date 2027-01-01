@@ -75,6 +75,12 @@ and the operator's explicit approval.
 `--once` makes one claim attempt; `--drain` exits when the queue is empty;
 `--max-jobs N` stops after N finished jobs; no flag loops until killed.
 Jobs carry `model` and `max_tokens` hints that override the worker's defaults.
+Workers check the router's `/health` before claiming. If its kill switch is
+active, the shared queue pauses durably without charging attempts; clearing the
+switch lets a worker resume it. A kill-switch 503 racing an in-flight call
+releases that job and refunds at most one attempt for its lifetime. Other 429
+and 503 model errors use persisted exponential backoff, honoring `Retry-After`
+up to five minutes.
 
 ## HTTP API
 
@@ -84,13 +90,15 @@ of argv and shell history).
 
 | method | path | body / query | answer |
 |---|---|---|---|
-| GET | `/queue/status` | — | counts, active leases, caps, job list (no prompt/answer text) |
+| GET | `/queue/status` | — | counts, active leases, caps, pause state and job list (no prompt/answer text) |
 | GET | `/queue/job` | `?id=<job>` | full record incl. prompt, answer and history |
 | POST | `/queue/enqueue` | `{prompt, id?, kind?, model?, max_tokens?, max_attempts?, meta?}` | `{ok, job, duplicate}` (201) |
-| POST | `/queue/claim` | `{node, worker_id, cap?, accept_models?}` | `{job: {...lease_id, lease_seconds, ...}}` or `{job: null, reason: "empty"\|"no_matching_job"\|"at_cap", scope, retry_after}` |
+| POST | `/queue/claim` | `{node, worker_id, cap?, accept_models?}` | `{job: {...lease_id, lease_seconds, ...}}` or `{job: null, reason: "empty"\|"no_matching_job"\|"at_cap"\|"paused"\|"retry_backoff", scope, retry_after}` |
 | POST | `/queue/heartbeat` | `{lease_id}` | `{ok, lease_until, lease_seconds, heartbeats}` |
 | POST | `/queue/finish` | `{lease_id, outcome, answer?, model?, provider?, tokens_in?, tokens_out?, duration_s?, error?}` | `{ok, id, state}` |
-| POST | `/queue/abandon` | `{lease_id, reason?}` | `{ok, id, requeued, state}` |
+| POST | `/queue/abandon` | `{lease_id, reason?, retry_after?}` | `{ok, id, requeued, state}` |
+| POST | `/queue/pause` | `{reason?, lease_id?}` | Persistently pauses claims; an optional active lease is returned to pending |
+| POST | `/queue/resume` | `{}` | Clears the persistent pause |
 
 Errors are `{"ok": false, "error": "<code>", "message": "..."}` with the
 matching HTTP status. A lost lease is always HTTP 409 `lease_lost` (unknown
@@ -115,8 +123,12 @@ lease, already finished/abandoned, or expired).
 * `finish` after the lease expired is refused with 409 — the job is already
   back in the queue and will be (or was) given to someone else.
 * `abandon` gives an active lease back immediately (requeue, or `failed` once
-  attempts are spent). The worker calls it when the model call fails. An
+  attempts are spent). The worker calls it when the model call fails. A retry
+  delay is stored with the job and bounded to five minutes. An
   abandon after the lease expired is refused with 409 too.
+* 429 and 503 model errors use exponential backoff, with `Retry-After` as a
+  minimum delay. A `kill_switch` 503 pauses the queue and returns the in-flight
+  job to pending; its attempt can be refunded only once per job.
 * Expiry uses a monotonic timestamp: `now` is clamped to the last time the
   queue saw (`max(now, last_seen)`), so a wall-clock step backwards cannot make
   an expired lease look live again.

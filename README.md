@@ -414,6 +414,9 @@ global / per-node / per-worker caps. A worker on Sentinel's laptop or the
 Oracle standby box claims a job, heartbeats while the model runs, and
 finishes with the answer and token usage. Workers are plumbing, never a new
 agent.
+If the local router kill switch is active, workers pause the shared queue
+without spending attempts; retryable 429/503 model errors use bounded,
+`Retry-After`-aware backoff.
 
 The HTTP listener is off by default: `serve` needs `--enable-listener` and the
 operator's explicit approval before it may be exposed.

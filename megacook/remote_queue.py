@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import email.utils
 import fcntl
 import hmac
 import http.server
@@ -64,6 +65,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import timezone
 
 PREFIX = "/queue"
 DEFAULT_LEASE_SECONDS = 120.0
@@ -90,6 +92,34 @@ class QueueError(RuntimeError):
         self.code = code
         self.message = message
         self.http_status = http_status
+
+
+class LLMHTTPError(RuntimeError):
+    def __init__(self, status, message, code=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value, now=None):
+    if value is None:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            parsed = email.utils.parsedate_to_datetime(str(value))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, parsed.timestamp() - (time.time() if now is None else now))
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+
+def _retry_delay(attempt, retry_after=None):
+    exponential = min(300.0, 2.0 ** min(max(0, int(attempt) - 1), 8))
+    return min(300.0, max(exponential, _retry_after_seconds(retry_after)))
 
 
 def utcnow(ts=None):
@@ -181,9 +211,11 @@ class QueueStore:
                 state = json.load(handle)
             if not isinstance(state, dict) or not isinstance(state.get("jobs"), list):
                 raise ValueError("not a queue state file")
+            state.setdefault("paused", False)
+            state.setdefault("pause_reason", None)
             return state
         except FileNotFoundError:
-            return {"jobs": []}
+            return {"jobs": [], "paused": False, "pause_reason": None}
 
     def _save(self, state):
         # The state holds prompt and answer text: create the temp file 0600 so
@@ -312,6 +344,7 @@ class QueueStore:
                 "kind": kind, "prompt": prompt, "model": model,
                 "max_tokens": max_tokens, "meta": meta or {},
                 "state": "pending", "attempts": 0, "max_attempts": attempts,
+                "attempt_refunds": 0, "available_at_ts": now,
                 "created_at": utcnow(now), "created_ts": now,
                 "lease": None, "result": None, "history": [],
             }
@@ -338,6 +371,8 @@ class QueueStore:
         with self._transaction() as state:
             now = self._now(state)
             self._expire(state, now)
+            if state.get("paused"):
+                return {"job": None, "reason": "paused", "retry_after": self.lease_seconds}
             active = [job for job in state["jobs"] if job.get("state") == "leased"]
             max_active = int(self.caps.get("max_active", DEFAULT_MAX_ACTIVE))
             if len(active) >= max_active:
@@ -355,11 +390,18 @@ class QueueStore:
             if here >= worker_cap:
                 return {"job": None, "reason": "at_cap", "scope": "worker",
                         "retry_after": 2.0}
-            pending = next((job for job in state["jobs"]
+            pending_jobs = [job for job in state["jobs"]
                             if job.get("state") == "pending"
                             and (accept is None or not job.get("model")
-                                 or job.get("model") in accept)), None)
+                                 or job.get("model") in accept)]
+            pending = next((job for job in pending_jobs
+                            if float(job.get("available_at_ts") or 0) <= now), None)
             if pending is None:
+                if pending_jobs:
+                    retry_after = min(max(0.0, float(job.get("available_at_ts") or now) - now)
+                                      for job in pending_jobs)
+                    return {"job": None, "reason": "retry_backoff",
+                            "retry_after": retry_after}
                 any_pending = any(job.get("state") == "pending" for job in state["jobs"])
                 return {"job": None,
                         "reason": "no_matching_job" if any_pending else "empty",
@@ -445,9 +487,13 @@ class QueueStore:
                                 "lease_id": lease_id})
             return {"ok": True, "id": job["id"], "state": job["state"]}
 
-    def abandon(self, lease_id, reason="abandoned"):
+    def abandon(self, lease_id, reason="abandoned", retry_after=0):
         lease_id = _text(lease_id, "lease_id", limit=96)
         reason = _text(reason, "reason", limit=512, allow_empty=True)
+        try:
+            retry_after = min(300.0, max(0.0, float(retry_after or 0)))
+        except (TypeError, ValueError):
+            raise QueueError("bad_request", "retry_after must be a number")
         with self._transaction() as state:
             now = self._now(state)
             job = self._find_lease(state, lease_id)
@@ -465,6 +511,8 @@ class QueueStore:
             requeued = attempts < int(job.get("max_attempts") or self.max_attempts)
             if requeued:
                 job["state"] = "pending"
+                job["available_at_ts"] = now + retry_after
+                job["available_at"] = utcnow(now + retry_after)
             else:
                 job["state"] = "failed"
                 job["finished_at"] = utcnow(now)
@@ -477,6 +525,37 @@ class QueueStore:
                                 "requeued": requeued})
             return {"ok": True, "id": job["id"], "requeued": requeued,
                     "state": job["state"]}
+
+    def pause(self, reason="paused", lease_id=None):
+        reason = _text(reason, "reason", limit=128)
+        with self._transaction() as state:
+            now = self._now(state)
+            if lease_id:
+                job = self._find_lease(state, _text(lease_id, "lease_id", limit=96))
+                if job is not None and job.get("state") == "leased":
+                    lease = job.get("lease") or {}
+                    if float(lease.get("lease_until_ts") or 0) > now:
+                        job["lease"] = None
+                        job["state"] = "pending"
+                        attempts = int(job.get("attempts") or 0)
+                        refunds = int(job.get("attempt_refunds") or 0)
+                        if attempts > 0 and refunds < 1:
+                            job["attempts"] = attempts - 1
+                            job["attempt_refunds"] = refunds + 1
+                        job["available_at_ts"] = now
+                        job["last_error"] = reason
+                        self._history(job, {"at": utcnow(now), "event": "paused",
+                                            "reason": reason, "attempt_refunded": attempts > 0
+                                            and refunds < 1})
+            state["paused"] = True
+            state["pause_reason"] = reason
+            return {"ok": True, "paused": True, "reason": reason}
+
+    def resume(self):
+        with self._transaction() as state:
+            state["paused"] = False
+            state["pause_reason"] = None
+            return {"ok": True, "paused": False}
 
     def status(self):
         with self._transaction() as state:
@@ -502,6 +581,8 @@ class QueueStore:
                 })
             return {
                 "ok": True, "now": utcnow(now), "counts": _counts(state),
+                "paused": bool(state.get("paused")),
+                "pause_reason": state.get("pause_reason"),
                 "active": [{"job_id": job["id"],
                             "node": (job.get("lease") or {}).get("node"),
                             "worker_id": (job.get("lease") or {}).get("worker_id"),
@@ -582,7 +663,12 @@ def handle_store_request(store, method, path, body=None):
                 tokens_out=body.get("tokens_out", 0), duration_s=body.get("duration_s", 0),
                 error=body.get("error"), meta=body.get("meta"))
         if sub == "/abandon":
-            return 200, store.abandon(body.get("lease_id"), body.get("reason", "abandoned"))
+            return 200, store.abandon(body.get("lease_id"), body.get("reason", "abandoned"),
+                                      retry_after=body.get("retry_after", 0))
+        if sub == "/pause":
+            return 200, store.pause(body.get("reason", "paused"), body.get("lease_id"))
+        if sub == "/resume":
+            return 200, store.resume()
         raise QueueError("not_found", "POST %s not allowed" % sub, 404)
     except QueueError as exc:
         return exc.http_status, {"ok": False, "error": exc.code, "message": exc.message}
@@ -656,10 +742,11 @@ class QueueHTTPServer(http.server.ThreadingHTTPServer):
 
 # --------------------------------------------------------------------- client
 class QueueClientError(RuntimeError):
-    def __init__(self, status, message, payload=None):
+    def __init__(self, status, message, payload=None, headers=None):
         super().__init__(message)
         self.status = status
         self.payload = payload or {}
+        self.headers = headers or {}
 
 
 class QueueClient:
@@ -692,7 +779,7 @@ class QueueClient:
             except ValueError:
                 payload = {"message": raw[:200].decode("utf-8", "replace")}
             message = payload.get("message") or payload.get("error") or str(exc)
-            raise QueueClientError(exc.code, message, payload)
+            raise QueueClientError(exc.code, message, payload, exc.headers)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise QueueClientError(0, "queue unreachable: %s" % exc)
 
@@ -725,8 +812,18 @@ class QueueClient:
     def finish(self, lease_id, **fields):
         return self.request("POST", "/finish", {"lease_id": lease_id, **fields})
 
-    def abandon(self, lease_id, reason="abandoned"):
-        return self.request("POST", "/abandon", {"lease_id": lease_id, "reason": reason})
+    def abandon(self, lease_id, reason="abandoned", retry_after=0):
+        return self.request("POST", "/abandon", {"lease_id": lease_id, "reason": reason,
+                                                  "retry_after": retry_after})
+
+    def pause(self, reason="paused", lease_id=None):
+        body = {"reason": reason}
+        if lease_id:
+            body["lease_id"] = lease_id
+        return self.request("POST", "/pause", body)
+
+    def resume(self):
+        return self.request("POST", "/resume", {})
 
 
 # --------------------------------------------------------------------- worker
@@ -788,7 +885,15 @@ class RemoteQueueWorker:
                 data = json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as exc:
             raw = exc.read()[:300].decode("utf-8", "replace")
-            raise RuntimeError("llm HTTP %d: %s" % (exc.code, raw))
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = {}
+            error = payload.get("error") if isinstance(payload, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            raise LLMHTTPError(exc.code, "llm HTTP %d: %s" % (exc.code, raw),
+                               code=code, retry_after=retry_after)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise RuntimeError("llm call failed: %s" % exc)
         try:
@@ -805,6 +910,21 @@ class RemoteQueueWorker:
         return {"answer": answer, "model": reported_model, "provider": provider,
                 "tokens_in": int(usage.get("prompt_tokens") or 0),
                 "tokens_out": int(usage.get("completion_tokens") or 0)}
+
+    def _kill_switch_active(self):
+        parsed = urllib.parse.urlsplit(self.llm_url)
+        url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/health", "", ""))
+        headers = {"Accept": "application/json"}
+        if self.llm_token:
+            headers["Authorization"] = "Bearer " + self.llm_token
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with self._opener.open(req, timeout=min(self.llm_timeout, 5.0)) as resp:
+                health = json.loads(resp.read() or b"{}")
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        active = health.get("kill_switch") if isinstance(health, dict) else None
+        return active if isinstance(active, bool) else None
 
     def _heartbeat_loop(self, lease_id, interval, stop, state):
         while not stop.wait(interval):
@@ -869,12 +989,21 @@ class RemoteQueueWorker:
 
     def run_once(self):
         """Claim and run at most one job. Returns a record (claimed=False if none)."""
+        kill_switch = self._kill_switch_active()
+        if kill_switch is True:
+            self.client.pause("kill_switch")
+            return {"claimed": False, "reason": "kill_switch", "scope": None}
+        if kill_switch is False:
+            self.client.resume()
         claim = self.client.claim(self.node, self.worker_id, cap=self.cap,
                                   accept_models=self.accept_models)
         job = claim.get("job")
         if not job:
-            return {"claimed": False, "reason": claim.get("reason", "empty"),
-                    "scope": claim.get("scope")}
+            record = {"claimed": False, "reason": claim.get("reason", "empty"),
+                      "scope": claim.get("scope")}
+            if record["reason"] in ("retry_backoff", "paused"):
+                record["retry_after"] = claim.get("retry_after")
+            return record
         lease_id = job["lease_id"]
         lease_seconds = float(job.get("lease_seconds") or DEFAULT_LEASE_SECONDS)
         started = time.time()
@@ -920,6 +1049,32 @@ class RemoteQueueWorker:
                       tokens_in=result["tokens_in"], tokens_out=result["tokens_out"])
             self._record_write(record)
             return record
+        except LLMHTTPError as exc:
+            stop.set()
+            hb_thread.join(timeout=2.0)
+            record["duration_s"] = max(1, int(round(time.time() - started)))
+            record["error"] = str(exc)[:300]
+            if exc.status == 503 and exc.code == "kill_switch":
+                try:
+                    self.client.pause("kill_switch", lease_id=lease_id)
+                    record["outcome"] = "paused"
+                except QueueClientError as qexc:
+                    record["error"] += " | pause: %s" % qexc
+                self._say("paused", job_id=job["id"], error=record["error"])
+                self._record_write(record)
+                return record
+            self._say("failed", job_id=job["id"], error=record["error"])
+            try:
+                delay = _retry_delay(job.get("attempts") or 1, exc.retry_after) \
+                    if exc.status in (429, 503) else 0
+                self.client.abandon(lease_id, reason="worker: " + record["error"][:300],
+                                    retry_after=delay)
+                if delay:
+                    record["retry_after"] = delay
+            except QueueClientError as qexc:
+                record["error"] += " | abandon: %s" % qexc
+            self._record_write(record)
+            return record
         except Exception as exc:  # noqa: BLE001 - the worker must not die on one bad job
             stop.set()
             hb_thread.join(timeout=2.0)
@@ -946,8 +1101,16 @@ class RemoteQueueWorker:
                 if once or (max_jobs and finished >= max_jobs):
                     break
                 continue
+            if record.get("reason") == "retry_backoff":
+                if once:
+                    break
+                time.sleep(min(300.0, max(0.0, float(record.get("retry_after") or self.poll_seconds))))
+                continue
             if once or drain or (max_jobs and finished >= max_jobs):
                 break
+            if record.get("reason") == "paused":
+                time.sleep(self.poll_seconds)
+                continue
             time.sleep(self.poll_seconds)
         return records
 

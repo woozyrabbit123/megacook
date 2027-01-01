@@ -98,6 +98,15 @@ def _strict_json_loads(text):
         raise ValueError("JSON nesting too deep") from None
 
 
+def _bounded_repr(value, limit=256) -> str:
+    """Short repr that fails closed on hostile nesting instead of raising RecursionError."""
+    try:
+        text = repr(value)
+    except RecursionError:
+        return f"<{type(value).__name__} repr depth exceeded>"
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def _json_equal(value, option, _depth=0) -> bool:
     """JSON equality: bool is not a number, containers compare strictly."""
     if _depth > MAX_SCHEMA_DEPTH:
@@ -231,7 +240,7 @@ def validate_schema(value, schema, path="$", _depth=0, _budget=None) -> list:
 
     if "enum" in schema and isinstance(schema["enum"], list):
         if not any(_json_equal(value, option) for option in schema["enum"]):
-            errors.append(f"{path}: {value!r} is not one of {schema['enum']!r}")
+            errors.append(f"{path}: {_bounded_repr(value)} is not one of {_bounded_repr(schema['enum'])}")
             return errors
 
     any_of = schema.get("anyOf")

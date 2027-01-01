@@ -365,6 +365,138 @@ def clean_node_capabilities(caps):
     return clean
 
 
+# -- worker-node capacity accounting -----------------------------------------
+# A connected node's advertised cpu/ram is counted as cluster worker
+# capacity (autoscaler decision + doctor unlocks).  There is still no
+# remote dispatch, so this never raises the *local* worker target; it is
+# the counted headroom a future dispatcher may use.  Malformed advertised
+# capacity fails closed: that node contributes zero workers.
+NODE_MAX_WORKERS = 32          # same ceiling as config autoscaler.max_workers
+_NODE_MAX_CPU = 4096           # beyond this the probe is lying, not sizing
+_NODE_MAX_RAM_MB = 16 * 1024 * 1024  # 16 TiB
+_NODE_CLOCK_SKEW_SECONDS = 5.0
+
+
+def _node_figure(value, maximum):
+    """An advertised capacity figure as int, or None if untrustworthy.
+
+    Bool, strings, non-finite, fractional, negative and absurd figures are
+    not measurements.  Integral floats (JSON numbers) keep working.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return None
+    value = int(value)
+    return value if 0 <= value <= maximum else None
+
+
+def node_worker_capacity(capabilities, worker_mb=512, reserve_mb=2048):
+    """Workers one node advertises it can host: ``(workers, reason)``.
+
+    ``reason`` is None for a trustworthy advertisement, else why the node
+    counts as zero (fail closed).  Sizing mirrors resources.plan: one
+    worker per two logical CPUs and one ``worker_mb`` of RAM each after
+    ``reserve_mb``, capped at NODE_MAX_WORKERS.  An explicit
+    ``workers``/``max_workers`` advertisement is honoured but never above
+    what the advertised cpu/ram support when those are also present.
+    """
+    if not isinstance(capabilities, dict):
+        return 0, "capabilities is not an object"
+    # Same bounded cleaner as registration/planted-row reads: an oversized
+    # or unsafe advertisement cannot reappear here in a stronger form.
+    capabilities = clean_node_capabilities(capabilities)
+    worker = _node_figure(worker_mb, _NODE_MAX_RAM_MB)
+    reserve = _node_figure(reserve_mb, _NODE_MAX_RAM_MB)
+    if not worker or reserve is None:
+        return 0, "invalid worker sizing"
+    caps = []
+    for key in ("workers", "max_workers"):
+        if key in capabilities:
+            explicit = _node_figure(capabilities[key], 1 << 20)
+            if explicit is None:
+                return 0, f"malformed {key}"
+            caps.append(explicit)
+            break
+    cpu_raw = next((capabilities[k] for k in ("cpu_logical", "cpu", "cpu_physical")
+                    if k in capabilities), None)
+    if cpu_raw is not None or "ram_mb" in capabilities:
+        cpu = _node_figure(cpu_raw, _NODE_MAX_CPU)
+        ram = _node_figure(capabilities.get("ram_mb"), _NODE_MAX_RAM_MB)
+        if not cpu:
+            return 0, "malformed cpu capacity"
+        if not ram:
+            return 0, "malformed ram_mb capacity"
+        caps.append(max(1, cpu // 2))
+        caps.append(max(0, (ram - reserve) // worker))
+    if not caps:
+        return 0, "no advertised capacity"
+    return min(*caps, NODE_MAX_WORKERS), None
+
+
+def summarize_node_capacity(nodes, now, stale_after=90, worker_mb=512,
+                            reserve_mb=2048):
+    """Count connected nodes' advertised worker capacity, fail closed.
+
+    ``nodes`` are list_nodes-shaped dicts.  Staleness is recomputed from
+    ``last_seen`` against ``now`` (never trusted from the row): stale,
+    future-dated and garbage timestamps are excluded, as is any node with
+    malformed advertised capacity.  An invalid stale window counts
+    nothing rather than everything.
+    """
+    window = stale_after
+    if (isinstance(window, bool) or not isinstance(window, (int, float))
+            or not math.isfinite(window) or window < 0
+            or isinstance(now, bool) or not isinstance(now, (int, float))
+            or not math.isfinite(now)):
+        window = None
+    elif window > MAX_STALE_AFTER_SECONDS:
+        # Same clamp as list_nodes: a huge configured window must not make
+        # ancient nodes read as connected forever.
+        window = MAX_STALE_AFTER_SECONDS
+    out = {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0,
+           "node_workers": 0, "stale_after_seconds": stale_after, "nodes": []}
+    if not isinstance(nodes, (list, tuple)):
+        if nodes is not None:
+            out["malformed_nodes"] += 1
+        nodes = []
+    for node in nodes[:MAX_LISTED_NODES]:
+        if not isinstance(node, dict):
+            out["malformed_nodes"] += 1
+            continue
+        last_seen = node.get("last_seen")
+        age = None
+        if (isinstance(last_seen, (int, float)) and not isinstance(last_seen, bool)
+                and math.isfinite(last_seen)):
+            age = float(now) - float(last_seen)
+        stale = (window is None or age is None or age > window
+                 or age < -_NODE_CLOCK_SKEW_SECONDS)
+        entry = {"node_id": _clean_node_text(node.get("node_id"), 128) or "",
+                 "name": _clean_node_text(node.get("name"), 64) or "",
+                 "workers": 0, "stale": stale,
+                 "age_seconds": round(max(0.0, age), 3) if age is not None else None,
+                 "malformed": False, "reason": None}
+        if stale:
+            out["stale_nodes"] += 1
+            if (age is None or last_seen < 0
+                    or age < -_NODE_CLOCK_SKEW_SECONDS):
+                entry["malformed"] = True
+                entry["reason"] = "malformed last_seen"
+                out["malformed_nodes"] += 1
+        else:
+            out["connected_nodes"] += 1
+            workers, reason = node_worker_capacity(
+                node.get("capabilities"), worker_mb=worker_mb, reserve_mb=reserve_mb)
+            entry["workers"] = workers
+            if reason is not None:
+                entry["malformed"] = True
+                entry["reason"] = reason
+                out["malformed_nodes"] += 1
+            out["node_workers"] += workers
+        out["nodes"].append(entry)
+    return out
+
+
 class Store:
     def __init__(self, cfg, clock=time.time):
         self.cfg = cfg
@@ -1595,6 +1727,18 @@ class Store:
                 item["stale"] = age > window
             out.append(item)
         return out
+
+    def node_capacity(self, stale_after=None, worker_mb=512, reserve_mb=2048):
+        """Counted worker capacity of connected nodes (see summarize_*)."""
+        if stale_after is None:
+            cfg = self.cfg if isinstance(self.cfg, dict) else {}
+            nodes_cfg = cfg.get("nodes")
+            if not isinstance(nodes_cfg, dict):
+                nodes_cfg = {}
+            stale_after = nodes_cfg.get("stale_after_seconds", 90)
+        return summarize_node_capacity(
+            self.list_nodes(stale_after=stale_after), now=self.clock(),
+            stale_after=stale_after, worker_mb=worker_mb, reserve_mb=reserve_mb)
 
     def delete_node(self, node_id, token):
         with self.tx() as db:

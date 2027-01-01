@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -205,6 +207,80 @@ def plan_request(request: str, client, *, cfg: dict, out_root=None, run_id=None,
     }
 
 
+# Plan artifacts are model/agent-written and gate ``vibe build``; cap each at
+# the same 8 MiB the build stage already allows its resume state.
+MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+
+
+def read_artifact_text(path: Path) -> str:
+    """Read one plan artifact bounded and no-follow, or raise ``VibeError``.
+
+    A planted symlink/FIFO/device/hardlink, an oversized file, or non-UTF-8
+    bytes are refused instead of being followed, blocking on, buffered
+    unbounded, or crashing the check with a raw ``UnicodeDecodeError``.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise VibeError(f"{path.name}: unreadable artifact: {e}") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise VibeError(
+                f"{path.name}: unreadable artifact: not a plain private file")
+        chunks, remaining = [], MAX_ARTIFACT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except VibeError:
+        raise
+    except OSError as e:
+        raise VibeError(f"{path.name}: unreadable artifact: {e}") from e
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_ARTIFACT_BYTES:
+        raise VibeError(
+            f"{path.name}: unreadable artifact: exceeds the "
+            f"{MAX_ARTIFACT_BYTES}-byte cap")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise VibeError(f"{path.name}: unreadable artifact: not UTF-8 text: {e}") from e
+
+
+def parse_artifact_json(text: str):
+    """Strict JSON for plan artifacts: no duplicate keys, no non-finite numbers.
+
+    Plain ``json.loads`` silently keeps the last duplicate key and accepts
+    ``NaN``/``Infinity``/``1e999``, so the artifact checked could differ from
+    the one a human (or another parser) reads.  Raises ``ValueError`` (or
+    ``RecursionError`` on pathological nesting) for the caller to report.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r:.80}")
+            obj[key] = value
+        return obj
+
+    def finite_float(raw):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number {raw!r:.80}")
+        return value
+
+    def no_constant(raw):
+        raise ValueError(f"non-finite constant {raw!r:.80}")
+
+    return json.loads(text, object_pairs_hook=no_duplicates,
+                      parse_float=finite_float, parse_constant=no_constant)
+
+
 def _norm_ws(text) -> str:
     return " ".join(str(text or "").split())
 
@@ -221,18 +297,24 @@ def check_run_dir(path) -> list[str]:
     p = Path(path)
     errs: list[str] = []
     md_path = p / "spec.md"
-    if not md_path.is_file():
+    if not os.path.lexists(md_path):
         return [f"{p}: missing spec.md"]
-    text = md_path.read_text(encoding="utf-8")
+    try:
+        text = read_artifact_text(md_path)
+    except VibeError as e:
+        return [str(e)]
     errs += [f"spec.md: {e}" for e in check_spec_md(text)]
     parsed_md = parse_spec_md(text)
 
     spec = None
     spec_path = p / "02-spec.json"
-    if spec_path.is_file():
+    if os.path.lexists(spec_path):
         try:
-            spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        except ValueError as e:
+            spec = parse_artifact_json(read_artifact_text(spec_path))
+        except VibeError as e:
+            errs.append(str(e))
+            spec = None
+        except (ValueError, RecursionError) as e:
             errs.append(f"02-spec.json: unreadable JSON: {e}")
             spec = None
         if isinstance(spec, dict):
@@ -256,12 +338,15 @@ def check_run_dir(path) -> list[str]:
         errs.append(f"{p}: missing 02-spec.json")
 
     dag_path = p / "dag.json"
-    if not dag_path.is_file():
+    if not os.path.lexists(dag_path):
         errs.append(f"{p}: missing dag.json")
         return errs
     try:
-        dag = json.loads(dag_path.read_text(encoding="utf-8"))
-    except ValueError as e:
+        dag = parse_artifact_json(read_artifact_text(dag_path))
+    except VibeError as e:
+        errs.append(str(e))
+        return errs
+    except (ValueError, RecursionError) as e:
         errs.append(f"dag.json: unreadable JSON: {e}")
         return errs
     if not isinstance(dag, dict):

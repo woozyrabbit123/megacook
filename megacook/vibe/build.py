@@ -50,7 +50,7 @@ from pathlib import Path
 
 from .client import VibeError
 from .dag import normalise_tasks
-from .plan import check_run_dir
+from .plan import check_run_dir, parse_artifact_json, read_artifact_text
 
 STATE_NAME = "build-state.json"
 REPORT_NAME = "build-report.json"
@@ -270,8 +270,18 @@ def load_plan(plan_dir) -> tuple[dict, list[dict], list[list[str]]]:
     errors = check_run_dir(plan)
     if errors:
         raise VibeBuildError("invalid vibe plan: " + "; ".join(errors[:8]))
-    spec = json.loads((plan / "02-spec.json").read_text(encoding="utf-8"))
-    dag = json.loads((plan / "dag.json").read_text(encoding="utf-8"))
+    # Re-read through the same bounded, no-follow, strict-JSON path the
+    # check used, so a swap between check and load cannot smuggle in a
+    # planted link or a duplicate-key artifact the check never saw.
+    try:
+        spec = parse_artifact_json(read_artifact_text(plan / "02-spec.json"))
+        dag = parse_artifact_json(read_artifact_text(plan / "dag.json"))
+    except (VibeError, ValueError, RecursionError) as e:
+        raise VibeBuildError(f"invalid vibe plan: {e}") from e
+    if not isinstance(spec, dict) or not isinstance(dag, dict) \
+            or not isinstance(dag.get("tasks"), list) \
+            or not isinstance(dag.get("waves"), list):
+        raise VibeBuildError("invalid vibe plan: artifacts changed after check")
     return spec, normalise_tasks({"tasks": dag["tasks"]}), [list(w) for w in dag["waves"]]
 
 

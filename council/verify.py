@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +38,42 @@ from . import common
 
 class VerifyError(RuntimeError):
     """The grader could not run (never silently scored as a failed answer)."""
+
+
+# Every datetime-representable epoch (0001-01-01..9999-12-31 UTC). Candidate
+# window bounds outside it cannot be formatted or compared safely.
+_EPOCH_MIN = -62135596800
+_EPOCH_MAX = 253402300799
+
+
+def _finite_float(value):
+    """float(value) for a finite, non-bool numeric answer, else None.
+
+    Answers are untrusted JSON: float(10**400) raises OverflowError and
+    float("1e999") is inf. Both must fail the claim, never crash the
+    grader (ok=False refuses the whole scoreboard row). Numeric strings
+    keep working, as they did via the bare float() call.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _valid_epoch(value):
+    """True for a non-bool int/float epoch inside the datetime range.
+
+    Bounds are compared before any float conversion, so a huge int
+    (10**400, or 10**5000 computed by candidate code) is rejected by
+    exact integer comparison; the value is never repr'd. NaN fails the
+    chained comparison, inf falls outside the range.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return _EPOCH_MIN <= value <= _EPOCH_MAX
 
 
 # Artifacts an untrusted answer must never be able to change while it is graded.
@@ -236,7 +273,10 @@ def _tap_summary(stdout):
     for raw in stdout.splitlines():
         line = raw.strip()
         m = re.match(r"^#\s*tests\s+(\d+)$", line)
-        if m:
+        if m and len(m.group(1)) <= 18:
+            # Candidate code can print a fake TAP count with more digits
+            # than int() accepts (4300-digit limit -> ValueError). An
+            # oversized count is ignored; claims never depend on it.
             tests = int(m.group(1))
         m = re.match(r"^(ok|not ok)\s+\d+\s+-\s+(.*)$", line)
         if m:
@@ -346,6 +386,9 @@ def _day_window_checks(fn, checks):
         if err:
             ok = False
             detail.append(err)
+        elif not (_valid_epoch(start) and _valid_epoch(end)):
+            ok = False
+            detail.append("returned invalid window bounds")
         else:
             if "start_iso" in ch:
                 want = datetime.fromisoformat(ch["start_iso"]).timestamp()
@@ -401,6 +444,15 @@ def main():
         if err:
             ok = False
             detail.append(err)
+        elif not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                     and -62135596800 <= v <= 253402300799
+                     for v in (start, end)):
+            # Untrusted return values: huge ints overflow float arithmetic,
+            # inf/1e308 crash fromtimestamp, NaN comparisons are vacuously
+            # False, strings raise TypeError. Fail the check; never repr
+            # the values (a 5000-digit int crashes repr too).
+            ok = False
+            detail.append("returned invalid window bounds")
         else:
             if "start_iso" in ch:
                 want = datetime.fromisoformat(ch["start_iso"]).timestamp()
@@ -585,11 +637,8 @@ def verify_ranking_scores(task, answer):
     claims = []
     for mid in p["events"]:
         got = answer.get(mid) if isinstance(answer, dict) else None
-        try:
-            got_f = float(got)
-            ok = abs(got_f - truth[mid]) <= tol
-        except (TypeError, ValueError):
-            got_f, ok = None, False
+        got_f = _finite_float(got)
+        ok = got_f is not None and abs(got_f - truth[mid]) <= tol
         claims.append({
             "claim": f"{mid} score = {got!r}",
             "survived": bool(ok),
@@ -776,8 +825,13 @@ def answer_key(task, answer):
                 for c in sorted(cases))
         if kind == "ranking_scores":
             models = sorted(task["verify"]["params"]["events"])
+            values = [_finite_float(answer.get(m)) for m in models]
+            if any(v is None for v in values):
+                # Huge/non-finite scores are invalid answers, not an
+                # agreement key: inf == inf would report false agreement.
+                return None
             return ("rank",) + tuple(
-                round(float(answer.get(m)), 3) for m in models) + (str(answer.get("winner")),)
+                round(v, 3) for v in values) + (str(answer.get("winner")),)
         if kind == "doc_facts":
             facts = task["verify"]["params"]["facts"]
             roots = {f["key"].split(".")[0] for f in facts}

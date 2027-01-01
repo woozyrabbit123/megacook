@@ -143,6 +143,7 @@ def test_consult_check_kill_switch_honours_configured_path(tmp_path, monkeypatch
 
     monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
     kill = tmp_path / "switch-dir" / "kill-switch"
     kill.parent.mkdir(parents=True)
     monkeypatch.setattr(mconfig, "load", lambda *a, **k: {
@@ -417,3 +418,347 @@ def test_worker_explicit_path_unions_with_own_path(tmp_path, monkeypatch):
     res = cmd.run_with_failover("do it", workdir=work,
                                 kill_switch_path=str(kill))
     assert res.ok is False and "kill switch" in (res.error or "")
+
+
+def test_consult_check_kill_switch_config_load_failure_fails_closed(
+        tmp_path, monkeypatch):
+    """Unparseable/missing explicit config must refuse, not drop the switch."""
+    from megacook import config as mconfig
+    from megacook.consult import guard
+    _no_env_or_user(monkeypatch, tmp_path)
+    bad = tmp_path / "config.toml"
+    bad.write_text("this is [not toml\n")
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(bad))
+    with pytest.raises(PolicyRefusal, match="kill switch"):
+        guard.check_kill_switch()
+    # Explicitly configured but missing config also fails closed.
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "absent.toml"))
+    with pytest.raises(PolicyRefusal, match="kill switch"):
+        guard.check_kill_switch()
+    # No config installed at the default path is benign (defaults only):
+    # env/user/system paths are still checked by kill_switch_any(None).
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: tmp_path / "absent.toml")
+    guard.check_kill_switch()
+
+
+def test_load_optional_dangling_symlink_fails_closed(tmp_path, monkeypatch):
+    """A dangling config symlink is a broken install, not 'no config'."""
+    from megacook import config as mconfig
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    link = tmp_path / "config.toml"
+    link.symlink_to(tmp_path / "gone.toml")
+    monkeypatch.setattr(mconfig, "config_path", lambda path=None: link)
+    with pytest.raises(Exception, match="missing|No such|config"):
+        mconfig.load_optional()
+    # Genuinely absent default config stays benign.
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: tmp_path / "absent.toml")
+    assert mconfig.load_optional() is None
+
+
+def test_load_optional_unsearchable_parent_fails_closed(tmp_path, monkeypatch):
+    """exists() swallows OSError: an unsearchable parent must not read as
+    'no config installed' and drop the configured kill-switch path.
+    Simulated at lstat (chmod 000 does not stop root in CI containers)."""
+    from pathlib import Path
+
+    from megacook import config as mconfig
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    target = tmp_path / "locked" / "config.toml"
+    monkeypatch.setattr(mconfig, "config_path", lambda path=None: target)
+    real_lstat = Path.lstat
+
+    def denied(self, *a, **k):
+        if self == target:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_lstat(self, *a, **k)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(PermissionError):
+        mconfig.load_optional()
+    # ENOTDIR (parent component is a file) still proves nothing installed.
+    monkeypatch.undo()
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir\n")
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: blocker / "config.toml")
+    assert mconfig.load_optional() is None
+
+
+def _consult_flip_setup(tmp_path, monkeypatch):
+    """Configured-path-only switch (absent), fake driver/reader, real limiter.
+
+    MEGACOOK_CONFIG is set so the mocked config.load is reached both at
+    305cb4b (guard calls load()) and after the F1 fix (guard calls
+    load_optional(), which calls load() when MEGACOOK_CONFIG is set).
+    """
+    from megacook import config as mconfig
+    from megacook.consult import seats as consult_seats
+    from megacook.consult.ratelimit import RateLimiter
+    _no_env_or_user(monkeypatch, tmp_path)
+    kill = tmp_path / "switch-dir" / "kill-switch"
+    kill.parent.mkdir(parents=True)
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(mconfig, "load", lambda *a, **k: {
+        "security": {"kill_switch_path": str(kill)}})
+    delivered = []
+
+    def fake_deliver(tab, prompt, marker, end_marker=None, **kw):
+        delivered.append(marker)
+        return {"status": "answered", "text": "ok", "delivered": True}
+    monkeypatch.setattr(consult_seats.reader, "deliver_and_read", fake_deliver)
+    return consult_seats, RateLimiter, kill, delivered
+
+
+def test_consult_rechecks_configured_kill_switch_before_each_seat_send(
+        tmp_path, monkeypatch):
+    """F2: switch flipped after entry (during tab open) stops every send."""
+    _seats, RateLimiter, kill, delivered = _consult_flip_setup(
+        tmp_path, monkeypatch)
+
+    class FlipDriver:
+        def health(self):
+            return {"Browser": "FakeChrome/1.0"}
+
+        def ensure_tab(self, surface):
+            kill.write_text("stop\n")  # flipped after the entry check
+            return object()
+
+    with pytest.raises(PolicyRefusal, match="kill switch"):
+        run_consult(question="q", seats="propose:perplexity,attack:grok",
+                    consult_id="f2flip1", home=tmp_path / "consult-home",
+                    driver=FlipDriver(),
+                    limiter=RateLimiter(home=tmp_path / "consult-home"),
+                    ledger_path=tmp_path / "ledger.jsonl",
+                    answer_timeout=1, poll=0.1)
+    assert delivered == []
+    assert not (tmp_path / "ledger.jsonl").exists()
+
+
+def test_consult_kill_switch_recheck_runs_once_per_seat_when_off(
+        tmp_path, monkeypatch):
+    """F2 pin: 1 entry check + 1 recheck per seat; off switch still sends."""
+    from megacook.consult import guard
+    _seats, RateLimiter, _kill, delivered = _consult_flip_setup(
+        tmp_path, monkeypatch)
+    real_check = guard.check_kill_switch
+    calls = []
+
+    def counting_check(cfg=None):
+        calls.append(1)
+        return real_check(cfg)
+    monkeypatch.setattr(guard, "check_kill_switch", counting_check)
+
+    class Tab:
+        def screenshot_png(self):
+            return b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+
+    class Driver:
+        def health(self):
+            return {"Browser": "FakeChrome/1.0"}
+
+        def ensure_tab(self, surface):
+            return Tab()
+
+    out = run_consult(question="q", seats="propose:perplexity,attack:grok",
+                      consult_id="f2count1", home=tmp_path / "consult-home",
+                      driver=Driver(),
+                      limiter=RateLimiter(home=tmp_path / "consult-home"),
+                      ledger_path=tmp_path / "ledger.jsonl",
+                      answer_timeout=1, poll=0.1)
+    assert out["sent"] is True and len(delivered) == 2
+    assert len(calls) == 3  # entry + one recheck per seat (2 seats)
+
+
+
+def test_selfbuild_kill_switch_help_text_complete():
+    from megacook.selfbuild import cli
+    import argparse
+    run_help = ""
+    for action in cli.build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            run_help = action.choices["run"].format_help()
+    assert ("also honour this kill-switch file in addition to the "
+            "configured security.kill_switch_path") in " ".join(run_help.split())
+
+
+def test_worker_pool_without_configured_path_lazy_loads_config(
+        tmp_path, monkeypatch):
+    """Directly constructed pool (no security section) honours on-disk config,
+    and a broken config blocks run_once instead of running ungated."""
+    from megacook import config as mconfig
+    _no_env_or_user(monkeypatch, tmp_path)
+    kill = tmp_path / "configured-switch"
+    kill.write_text("stop\n")
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(mconfig, "load", lambda *a, **k: {
+        "security": {"kill_switch_path": str(kill)}})
+    called = []
+    pool = WorkerPool({"server": {"state_dir": str(tmp_path / "state")}},
+                      runner=lambda *a, **k: called.append(1),
+                      discover=lambda _: ["big-pickle"])
+    pool.enqueue({"id": "blocked-by-configured-switch", "prompt": "p"})
+    summary = pool.run_once(desired=1)
+    assert summary["ran"] == 0 and "kill switch" in summary["blocked"]
+    assert called == [] and pool.queue_depth() == 1
+
+    def broken(*a, **k):
+        raise ValueError("invalid configuration")
+    monkeypatch.setattr(mconfig, "load", broken)
+    summary = pool.run_once(desired=1)
+    assert summary["ran"] == 0 and "kill switch" in summary["blocked"]
+    assert called == [] and pool.queue_depth() == 1
+
+
+def test_worker_pool_none_or_empty_cfg_lazy_loads_or_refuses(
+        tmp_path, monkeypatch):
+    """cfg=None/{} must not silently run ungated: load config or refuse."""
+    from megacook import config as mconfig
+    from megacook.opencode_workers import OpenCodeWorkerError
+    _no_env_or_user(monkeypatch, tmp_path)
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: tmp_path / "absent.toml")
+    for bad_cfg in (None, {}):
+        with pytest.raises(OpenCodeWorkerError, match="config"):
+            WorkerPool(bad_cfg, discover=lambda _: ["big-pickle"])
+    # With a loadable config, cfg=None adopts it (incl. its state_dir).
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(mconfig, "load", lambda *a, **k: {
+        "server": {"state_dir": str(tmp_path / "state")},
+        "security": {"kill_switch_path": str(tmp_path / "switch")}})
+    pool = WorkerPool(None, discover=lambda _: ["big-pickle"])
+    assert pool.cfg["security"]["kill_switch_path"] == str(tmp_path / "switch")
+
+
+# --- F3/F5: stale/explicit cfg, XDG user switch, relative configured path ---
+
+def _isolate_kill_env(monkeypatch, tmp_path):
+    """No env/system/user/XDG switch and no installed config, unless a test
+    opts back in.  config_path is pinned absent so load_optional() is benign
+    (None) until MEGACOOK_CONFIG is set, when the patched load() runs."""
+    from megacook import config as mconfig, privacy
+    monkeypatch.delenv("MEGACOOK_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("MEGACOOK_CONFIG", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(privacy, "SYSTEM_KILL_SWITCH",
+                        str(tmp_path / "absent-system-switch"))
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: tmp_path / "absent-config.toml")
+    return mconfig, privacy
+
+
+def test_kill_switch_any_reloads_configured_path_for_explicit_and_stale_cfg(
+        cfg, store, tmp_path, monkeypatch):
+    """F3: {} / stale cfg / long-lived pool / BuildConfig(None) must not drop
+    the currently configured kill_switch_path; paths only ever accumulate."""
+    from megacook.consult import guard
+    from megacook.selfbuild.runner import _kill_switch_active
+    mconfig, privacy = _isolate_kill_env(monkeypatch, tmp_path)
+    configured = tmp_path / "configured-switch"
+    configured.write_text("stop\n")
+    # The config on disk now points at the flipped switch; every caller below
+    # holds either no path or a stale absent one.
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(mconfig, "load", lambda *a, **k: {
+        "security": {"kill_switch_path": str(configured)}})
+    stale = {"security": {"kill_switch_path": str(tmp_path / "absent-old")}}
+    assert privacy.kill_switch_any({}) is True
+    assert privacy.kill_switch_any(stale) is True
+    assert privacy.kill_switch_any_paths(None) is True
+    assert _kill_switch_active(BuildConfig(
+        repo=tmp_path, kill_switch_path=None)) is True
+    with pytest.raises(PolicyRefusal, match="kill switch"):
+        guard.check_kill_switch({})
+    work = tmp_path / "work"
+    result = run_worker("opencode/big-pickle", "hello", work, cfg={},
+                        opencode_bin=str(tmp_path / "opencode"), sandbox=False)
+    assert result.success is False and "kill switch" in (result.error or "")
+    assert not work.exists()
+    # Pool built once with the stale cfg fixture: a later config move of the
+    # switch path is picked up on the next drain, queue left intact.
+    called = []
+    pool = WorkerPool(cfg, store,
+                      runner=lambda *a, **k: called.append(1),
+                      discover=lambda _: ["big-pickle"])
+    pool.enqueue({"id": "blocked-by-moved-switch", "prompt": "p"})
+    summary = pool.run_once(desired=1)
+    assert summary["ran"] == 0 and "kill switch" in summary["blocked"]
+    assert called == [] and pool.queue_depth() == 1
+
+
+def test_kill_switch_any_config_reload_failure_fails_closed(tmp_path, monkeypatch):
+    """F3: if the current config cannot be loaded, an explicit/stale cfg
+    cannot prove the configured switch is off, so the check reads ON.
+    No config installed at all stays benign (defaults only)."""
+    mconfig, privacy = _isolate_kill_env(monkeypatch, tmp_path)
+    assert privacy.kill_switch_any({}) is False
+    assert privacy.kill_switch_any_paths(None) is False
+
+    def broken(*a, **k):
+        raise ValueError("invalid configuration")
+    monkeypatch.setenv("MEGACOOK_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(mconfig, "load", broken)
+    assert privacy.kill_switch_any({}) is True
+    assert privacy.kill_switch_any(
+        {"security": {"kill_switch_path": str(tmp_path / "absent")}}) is True
+    assert privacy.kill_switch_any_paths(None) is True
+
+
+def test_xdg_config_home_user_kill_switch_honoured(tmp_path, monkeypatch):
+    """F5: a switch beside the XDG config counts; a relative
+    XDG_CONFIG_HOME is ignored (XDG spec), never resolved against CWD."""
+    _mconfig, privacy = _isolate_kill_env(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    relative = tmp_path / "relxdg" / "megacook" / "kill-switch"
+    relative.parent.mkdir(parents=True)
+    relative.write_text("stop\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relxdg")
+    assert privacy.kill_switch_any({}) is False
+    xdg_switch = tmp_path / "xdg" / "megacook" / "kill-switch"
+    xdg_switch.parent.mkdir(parents=True)
+    xdg_switch.write_text("stop\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    assert privacy.kill_switch_any({}) is True
+    assert privacy.kill_switch_any_paths(None) is True
+
+
+@pytest.mark.parametrize("bad", [
+    "kill-switch", "./kill-switch", "../kill-switch", " ~/kill-switch",
+    "/tmp/bad\x00kill-switch", "~other/kill-switch",
+])
+def test_relative_configured_kill_switch_path_rejected(bad):
+    """F5: security.kill_switch_path must be absolute or ~/...; a relative
+    path would resolve against each process's CWD, so processes launched
+    from different directories would check different files."""
+    import copy
+    import tomllib
+    from megacook.config import DEFAULT_TEMPLATE, ConfigError, validate
+    with DEFAULT_TEMPLATE.open("rb") as fh:
+        base = tomllib.load(fh)
+    cfg = copy.deepcopy(base)
+    cfg["security"]["kill_switch_path"] = bad
+    with pytest.raises(ConfigError, match="kill_switch_path"):
+        validate(cfg)
+    for good in ("/etc/megacook/kill-switch", "~/.config/megacook/kill-switch"):
+        cfg = copy.deepcopy(base)
+        cfg["security"]["kill_switch_path"] = good
+        assert validate(cfg)["security"]["kill_switch_path"] == good
+
+
+def test_load_optional_template_only_is_no_config_installed(tmp_path, monkeypatch):
+    """F6: config_path() falls back to the bundled template when nothing is
+    installed; load_optional() must read that as None (benign defaults), not
+    load the template and fail closed on its production permissions in a
+    dev checkout.  Its kill_switch_path is the system path, already checked
+    unconditionally, so no configured path is dropped."""
+    mconfig, privacy = _isolate_kill_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(mconfig, "config_path",
+                        lambda path=None: mconfig.DEFAULT_TEMPLATE)
+    assert mconfig.load_optional() is None
+    assert privacy.kill_switch_any({}) is False
+    assert privacy.kill_switch_any_paths(None) is False

@@ -356,10 +356,19 @@ def run_consult(*, question: str, context_files: list[str] | None = None,
             surface = seat.surface
             out = {"surface": surface, "role": seat.role, "status": "error", "text": ""}
             try:
+                # Recheck immediately before sending, per seat: the entry
+                # check may be minutes old by now (seat parsing, context
+                # read, tab opening, rate-limit reservation), and a switch
+                # flipped in that window must stop this send.  No cfg is
+                # passed or cached, so guard re-reads the configured
+                # security.kill_switch_path (plus env/user/system) each
+                # time; PolicyRefusal propagates out of work() below.
+                guard.check_kill_switch()
                 out["sent_at"] = ledger.utc_now(sent_at)
-                answer = reader.deliver_and_read(tab, entry["prompt"], entry["marker"],
-                                                 entry["end_marker"],
-                                                 answer_timeout=answer_timeout, poll=poll)
+                answer = reader.deliver_and_read(
+                    tab, entry["prompt"], entry["marker"], entry["end_marker"],
+                    answer_timeout=answer_timeout, poll=poll,
+                    sendguard_store=home_path / "sendguard.sqlite3")
                 out.update(answer)
                 if answer.get("text"):
                     _write_text(run_dir / f"answer-{surface}.md", answer["text"] + "\n")

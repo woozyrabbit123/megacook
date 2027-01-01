@@ -34,10 +34,10 @@ PHONE_NUMBER_PATTERN = (
 # only count with personal or clinical context: "my diagnosis", "the GP's
 # prescription", "diagnosis for her".
 MEDICAL_CONTEXT_PATTERN = (
-    r"\b(?:medical record|universal credit|personal independence payment|housing benefit)\b"
+    r"\b(?:medical\s*record|universal\s*credit|personal\s*independence\s*payment|housing\s*benefit)\b"
     r"|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)"
-    r"\s+(?:[a-z'-]+\s+){0,2}(?:diagnosis|prescription)\b"
-    r"|\b(?:diagnosis|prescription)\s+(?:of|for)\s+(?:me|him|her|them|my|his|their|your|the patient)\b"
+    r"(?:\s+(?:[a-z'-]{1,20}\s+){0,2}|\s*)(?:diagnosis|prescription)\b"
+    r"|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the\s*patient)\b"
 )
 DEFAULT_PRIVATE_PATTERNS = (
     r"\b[A-CEGHJ-PR-TW-Z]{2}\d{6}[A-D]\b",
@@ -74,7 +74,7 @@ TECHNICAL_FOLLOWER = (
     # status got worse", "my health test results", "my medical tests" are
     # personal disclosures and must stay local-only; a service phrase is already
     # covered by endpoint/check/probe/monitor/metric.
-    r"(?!\s*(?:[a-z'-]+\s+){0,1}(?:check|checks|endpoint|endpoints|probe|"
+    r"(?!\s*(?:[a-z'-]{1,20}\s+)?(?:check|checks|endpoint|endpoints|probe|"
     r"monitor|metric|metrics|api|field|fields|column|columns|schema|"
     r"object|objects|model|models|class|dataset|datasets|example|"
     r"examples|fixture|mock|parser|validator|variable|statement|flag|lookup|"
@@ -86,33 +86,44 @@ TECHNICAL_FOLLOWER = (
 # Signals that keep a request on security.private_providers even after masking.
 # Health and benefits documents must never reach a public provider, masked or
 # not: masking is lossy, and [REDACTED] does not make a medical record public.
-LOCAL_ONLY_PATTERNS = (
-    MEDICAL_CONTEXT_PATTERN,
-    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
-    r"disability living allowance|attendance allowance|personal independence payment|"
-    r"universal credit|housing benefit|patient record|nhs letter|"
+# Health and benefits documents, by name.  Shared by the local-only gate and the
+# training filter so the two lists cannot drift apart.
+HEALTH_BENEFITS_DOCUMENT_PATTERN = (
+    r"(?i)\b(?:fit\s*note|sick\s*note|benefit\s*letter|benefits\s*award|benefit\s*award|"
+    r"disability\s*living\s*allowance|attendance\s*allowance|personal\s*independence\s*payment|"
+    r"universal\s*credit|housing\s*benefit|patient\s*record|nhs\s*letter|"
     # Category, not just named schemes: other benefits/health paperwork.
-    r"work capability assessment|benefit claim|benefits claim|benefits decision|"
-    r"dwp letter|jobseeker'?s? allowance|medical report|medical evidence|"
-    r"sick pay|statutory sick pay)\b",
-    # Possessive personal health statements ("my health", "her medication",
-    # "his condition") stay local-only. Only a short list of modifiers may sit
-    # between the possessive and the health word, so software text such as
-    # "my server health check" or "my condition variable is None" stays public.
-    r"(?i)\b(?:my|his|her|their|our|your)\s+"
+    r"work\s*capability\s*assessment|benefit\s*claim|benefits\s*claim|benefits\s*decision|"
+    r"dwp\s*letter|jobseeker'?s?\s*allowance|medical\s*report|medical\s*evidence|"
+    r"sick\s*pay|statutory\s*sick\s*pay)\b"
+)
+# Possessive personal health statements ("my health", "her medication", "his
+# condition") stay local-only. Only a short list of modifiers may sit between the
+# possessive and the health word, so software text such as "my server health
+# check" or "my condition variable is None" stays public.
+LOCAL_ONLY_PERSONAL_PATTERN = (
+    r"(?i)\b(?:my|his|her|their|our|your)\s*"
     r"(?:(?:own|mental|physical|general|current|overall|recent|daily|new|"
-    r"old|bad|chronic|ongoing)\s+)?"
+    r"old|bad|chronic|ongoing)\s*)?"
     r"(?:health|medical|illness|disability|condition|medication|meds|symptoms?|"
     r"treatment|diagnosis|prescription|hospital|gp|doctor|surgery)\b"
-    + TECHNICAL_FOLLOWER,
-    # Legal matters: representation, proceedings and records, with the same
-    # technical-follower guard so "court date field" and "criminal record
-    # lookup API" stay public.
-    r"(?i)\b(?:solicitor|barrister|tribunal|court\s+(?:date|hearing|order|"
-    r"summons|judg(?:e)?\s?ment|bail)|legal aid|legal advice|small claims|"
-    r"criminal record|dbs check|police caution|restraining order|"
-    r"custody dispute|child arrangement)\b"
-    + TECHNICAL_FOLLOWER,
+    + TECHNICAL_FOLLOWER
+)
+# Legal matters: representation, proceedings and records, with the same
+# technical-follower guard so "court date field" and "criminal record lookup API"
+# stay public.
+LOCAL_ONLY_LEGAL_PATTERN = (
+    r"(?i)\b(?:solicitor|barrister|tribunal|court\s*(?:date|hearing|order|"
+    r"summons|judg(?:e)?\s?ment|bail)|legal\s*aid|legal\s*advice|small\s*claims|"
+    r"criminal\s*record|dbs\s*check|police\s*caution|restraining\s*order|"
+    r"custody\s*dispute|child\s*arrangement)\b"
+    + TECHNICAL_FOLLOWER
+)
+LOCAL_ONLY_PATTERNS = (
+    MEDICAL_CONTEXT_PATTERN,
+    HEALTH_BENEFITS_DOCUMENT_PATTERN,
+    LOCAL_ONLY_PERSONAL_PATTERN,
+    LOCAL_ONLY_LEGAL_PATTERN,
 )
 # Pattern strings shipped in older defaults/config.toml that are now superseded.
 # A deployed config still lists them under security.private_patterns, so they are
@@ -153,6 +164,12 @@ MATCH_SEPARATOR_RE = re.compile(r"[\s\u2010-\u2015\u2212-]+")
 # "sk-<U+2800>ABC...") while treating it as a space keeps a gap between words
 # ("my<U+2800>health").  Callers that match phrases scan both variants.
 BRAILLE_BLANK = "\u2800"
+# A camelCase boundary is a word boundary in source code, not a hidden word
+# gap: "myHealth" is an identifier, not "my health".  Matching runs on folded
+# text, where case is gone, so the boundary is marked with a character no
+# pattern can cross before casefolding.
+CAMEL_BOUNDARY = "\x00"
+CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
 TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
@@ -227,14 +244,94 @@ def _space_hiding(text: str) -> str:
     return "".join(out) if changed else text
 
 
-def fold_for_match(text, *, as_space: bool = False):
-    """NFKC + invisible-character strip + casefold, without altering word gaps."""
+def _letter_gapped(source: str) -> str:
+    r"""Copy of a regex source where literal words allow spaces between letters.
+
+    On the spaced reading every hiding character has become a space, so a phrase
+    with one hiding character inside a word and another between words
+    ("my h<U+0300>ealth<U+200B>record") reads as "my h ealth record".  A phrase
+    pattern matches that reading only if a space may sit between the letters of
+    a word.  Regex syntax (escapes, character classes, group prefixes,
+    quantifiers) is copied through untouched, so \b anchors, (?i) flags and the
+    technical-follower lookahead keep their meaning.
+    """
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            out.append(source[i:i + 2])
+            i += 2
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and source[j] == "^":
+                j += 1
+            if j < n and source[j] == "]":
+                j += 1
+            while j < n and source[j] != "]":
+                if source[j] == "\\":
+                    j += 1
+                j += 1
+            out.append(source[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "(" and source.startswith("(?", i):
+            j = i + 2
+            while j < n and source[j] not in ":)=!<":
+                j += 1
+            while j < n and source[j] in ":=!<":
+                j += 1
+            out.append(source[i:j])
+            i = j
+            continue
+        if ch == "{":
+            j = source.find("}", i)
+            if j != -1:
+                out.append(source[i:j + 1])
+                i = j + 1
+                continue
+        if ch.isascii() and ch.isalpha() and ch.islower():
+            j = i
+            while (j < n and source[j].isascii() and source[j].isalpha()
+                   and source[j].islower()):
+                j += 1
+            out.append("\\s*".join(source[i:j]))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# Phrase patterns (words, not tokens) and their letter-gapped copies.  The gapped
+# copy is only ever matched against the spaced reading, where hiding characters
+# have become spaces; \b anchors still hold there because the gaps stay as spaces.
+GAPPED_PHRASE_PATTERNS = {
+    MEDICAL_CONTEXT_PATTERN: _letter_gapped(MEDICAL_CONTEXT_PATTERN),
+    HEALTH_BENEFITS_DOCUMENT_PATTERN: _letter_gapped(HEALTH_BENEFITS_DOCUMENT_PATTERN),
+    LOCAL_ONLY_PERSONAL_PATTERN: _letter_gapped(LOCAL_ONLY_PERSONAL_PATTERN),
+    LOCAL_ONLY_LEGAL_PATTERN: _letter_gapped(LOCAL_ONLY_LEGAL_PATTERN),
+}
+
+
+def fold_for_match(text, *, as_space: bool = False, mark_camel: bool = False):
+    r"""NFKC + invisible-character strip + casefold, without altering word gaps.
+
+    ``mark_camel`` marks a lower->upper boundary with a sentinel no \s* can
+    cross, so a phrase pattern does not match across a camelCase identifier
+    ("universalCredit" is code, not "universal credit").  It is opt-in: token
+    patterns (keys, bearer tokens) must see the unbroken text.
+    """
     if not isinstance(text, str):
         text = _outbound_value_text(text)
     if as_space:
         text = _space_hiding(text)
     text = unicodedata.normalize("NFKC", text)
     text = _strip_invisible(text, as_space=as_space)
+    if mark_camel:
+        text = CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, text)
     return text.casefold()
 
 
@@ -248,7 +345,7 @@ def strip_invisible_nfkc(text, *, as_space: bool = False):
     return _strip_invisible(text, as_space=as_space)
 
 
-def normalise_for_match(text, *, as_space: bool = False):
+def normalise_for_match(text, *, as_space: bool = False, mark_camel: bool = False):
     """Canonical text for local-only matching.
 
     NFKC folds fullwidth forms, invisible characters are removed, casefold
@@ -256,26 +353,50 @@ def normalise_for_match(text, *, as_space: bool = False):
     space so "my  health", "my - health" and "my health" match alike.
     Both spellings of judgment/judgement are treated as the same word.
     """
-    text = fold_for_match(text, as_space=as_space)
+    text = fold_for_match(text, as_space=as_space, mark_camel=mark_camel)
     text = text.replace("judgement", "judgment")
     return MATCH_SEPARATOR_RE.sub(" ", text).strip()
 
 
-def _normalised_variants(text: str) -> tuple[str, ...]:
+def _term_in_variants(folded: str, variants) -> bool:
+    """True when a folded term is in any reading, compacting multi-word terms.
+
+    A multi-word phrase split with two hiding characters ("fit<U+2800>no<U+0300>te")
+    only appears in the compact reading, so its own folded form is compacted too.
+    A single-word term is never matched against the compact reading: with every
+    space gone it would match across word joins ("Sam" inside "It's a mess").
+    """
+    if not folded:
+        return False
+    joined, separated, compact = variants
+    if folded in joined or (separated and folded in separated):
+        return True
+    if " " in folded:
+        flat = folded.replace(" ", "")
+        if flat and compact and flat in compact:
+            return True
+    return False
+
+
+def _normalised_variants(text: str, *, mark_camel: bool = True) -> tuple[str, str, str]:
     """normalise_for_match with hiding characters read as joiners AND separators.
 
     Removing them joins a token split inside a word ("medi<U+2800>cation",
     "sk-<U+0300>ABC"); spacing them keeps the gap between words ("my<U+2800>health",
-    "fit<U+0300>note").  One reading alone hides the other's match, so both
-    are scanned.  ASCII text has no hiding characters and needs only one.
+    "fit<U+0300>note").  A phrase that uses hiding characters in BOTH roles
+    ("fit<U+2800>no<U+0300>te") matches neither reading, so the compact reading
+    (hiding characters and whitespace both removed: "fitnote") is scanned too;
+    the phrase patterns allow their inter-word gaps to be absent.  ASCII text
+    has no hiding characters and needs only the joined reading.
     """
-    joined = normalise_for_match(text)
+    joined = normalise_for_match(text, mark_camel=mark_camel)
     if isinstance(text, str) and text.isascii():
-        return (joined,)
-    separated = normalise_for_match(text, as_space=True)
-    if separated == joined:
-        return (joined,)
-    return (joined, separated)
+        return (joined, "", "")
+    separated = normalise_for_match(text, as_space=True, mark_camel=mark_camel)
+    compact = re.sub(r"\s+", "", joined)
+    return (joined,
+            separated if separated != joined else "",
+            compact if compact != joined else "")
 
 
 def _is_text_content_part(part) -> bool:
@@ -498,16 +619,12 @@ def content_private(body, cfg) -> bool:
         return True
     for term in terms:
         folded = normalise_for_match(term)
-        if term.lower() in lowered or (
-            folded and any(folded in variant for variant in normalised_variants)
-        ):
+        if term.lower() in lowered or _term_in_variants(folded, normalised_variants):
             return True
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded = normalise_for_match(marker)
-            if marker.lower() in lowered or (
-                folded and any(folded in variant for variant in normalised_variants)
-            ):
+            if marker.lower() in lowered or _term_in_variants(folded, normalised_variants):
                 return True
     patterns = effective_private_patterns(sec.get("private_patterns"))
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
@@ -515,8 +632,27 @@ def content_private(body, cfg) -> bool:
     spaced = normalise_for_match(scan, as_space=True)
     if spaced not in scans:
         scans.append(spaced)
+    if not scan.isascii():
+        compact = re.sub(r"\s+", "", fold_for_match(scan))
+        if compact not in scans:
+            scans.append(compact)
+    # A phrase pattern with \s* must not match across a camelCase identifier
+    # ("universalCredit"); token patterns (email, NI, postcode) must see the
+    # unbroken text, so each pattern gets the readings it can trust.
+    camel_scans = [fold_for_match(scan, mark_camel=True),
+                   normalise_for_match(scan, as_space=True, mark_camel=True)]
+    if not scan.isascii():
+        camel_scans.append(re.sub(r"\s+", "", camel_scans[0]))
     for pattern in patterns:
-        if any(re.search(pattern, s, re.I) for s in scans):
+        readings = camel_scans if "\\s*" in pattern else scans
+        if any(re.search(pattern, reading, re.I) for reading in readings):
+            return True
+        # Mixed-role splitters leave a phrase glued to the next word in every
+        # reading above ("my healthrecord is bad"); on the spaced reading it
+        # reads "my h ealth record is bad", which the letter-gapped copy of the
+        # phrase pattern matches with its word boundaries intact.
+        gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+        if gapped and not scan.isascii() and re.search(gapped, camel_scans[1], re.I):
             return True
     return False
 
@@ -538,14 +674,24 @@ def local_only_private(body, cfg) -> bool:
     for marker in sec.get("private_markers") or []:
         if isinstance(marker, str) and marker:
             folded_marker = normalise_for_match(marker)
-            if folded_marker and any(
-                folded_marker in variant for variant in normalised_variants
-            ):
+            if _term_in_variants(folded_marker, normalised_variants):
                 return True
     scan = NON_PERSONAL_EMAIL_RE.sub(" ", ISO_TIMESTAMP_RE.sub(" ", blob))
-    for normalised in _normalised_variants(scan):
+    variants = _normalised_variants(scan)
+    for normalised in variants:
+        if not normalised:
+            continue
         for pattern in LOCAL_ONLY_PATTERNS:
             if re.search(pattern, normalised, re.I):
+                return True
+    if not scan.isascii() and variants[1]:
+        # Mixed-role splitters ("my h<U+0300>ealth<U+200B>record is bad") glue the
+        # phrase to the next word in every reading; on the spaced reading the
+        # phrase is "my h ealth record is bad", so the letter-gapped copy of the
+        # phrase patterns matches it with its word boundaries intact.
+        for pattern in LOCAL_ONLY_PATTERNS:
+            gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+            if gapped and re.search(gapped, variants[1], re.I):
                 return True
     return False
 
@@ -577,9 +723,7 @@ TRAINING_BLOCK_PATTERNS = CREDENTIAL_PATTERNS + (
     r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Cl|Way|Court|Ct|"
     r"Place|Pl|Terrace|Crescent|Cres|Gardens|Grove|Hill)\b",
     # Health / benefits documents.
-    r"(?i)\b(?:fit note|sick note|benefit letter|benefits award|benefit award|"
-    r"disability living allowance|attendance allowance|personal independence payment|"
-    r"universal credit|housing benefit|patient record|nhs letter)\b",
+    HEALTH_BENEFITS_DOCUMENT_PATTERN,
 )
 
 
@@ -722,12 +866,27 @@ def training_data_ok(body, headers, cfg, trust) -> bool:
     # keeps its gap ("fit<U+0300>note").
     visible = strip_invisible_nfkc(scan)
     spaced = re.sub(r"\s+", " ", strip_invisible_nfkc(scan, as_space=True))
+    readings = [scan, visible, spaced]
+    if not scan.isascii():
+        # Mixed-role splitters ("fit<U+2800>no<U+0300>te") only match when the
+        # hiding characters and the whitespace are both gone; the phrase
+        # patterns have optional inter-word gaps so they match here too.
+        compact = re.sub(r"\s+", "", visible)
+        if compact not in readings:
+            readings.append(compact)
+    # A phrase pattern with \s* must not match across a camelCase identifier
+    # ("universalCredit"); token patterns (keys, bearer) must see the unbroken
+    # text, so each pattern gets the readings it can trust.
+    camel_readings = [CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, visible),
+                      CAMEL_BOUNDARY_RE.sub(CAMEL_BOUNDARY, spaced).casefold()]
+    if not scan.isascii():
+        camel_readings.append(re.sub(r"\s+", "", camel_readings[0].casefold()))
     for pattern in TRAINING_BLOCK_PATTERNS:
-        if (
-            re.search(pattern, scan)
-            or re.search(pattern, visible)
-            or re.search(pattern, spaced)
-        ):
+        cand = camel_readings if "\\s*" in pattern else readings
+        if any(re.search(pattern, reading) for reading in cand):
+            return False
+        gapped = GAPPED_PHRASE_PATTERNS.get(pattern)
+        if gapped and not scan.isascii() and re.search(gapped, camel_readings[1]):
             return False
     return True
 
@@ -964,23 +1123,79 @@ def redact_value(value, terms, patterns=None):
 USER_KILL_SWITCH = "~/.config/megacook/kill-switch"
 
 
+def _xdg_user_kill_switch_on() -> bool:
+    """True when a switch sits beside an XDG-layout config.
+
+    ``USER_KILL_SWITCH`` only names ``~/.config/...``; an operator whose
+    config lives under ``$XDG_CONFIG_HOME/megacook/`` will drop the switch
+    there.  Per the XDG base-directory spec a relative (or empty)
+    ``XDG_CONFIG_HOME`` is ignored, never resolved against the process CWD.
+    """
+    raw = os.environ.get("XDG_CONFIG_HOME", "")
+    if not raw:
+        return False
+    base = Path(raw)
+    if not base.is_absolute():
+        return False
+    return kill_switch_active(base / "megacook" / "kill-switch")
+
+
+def _configured_kill_switch_on() -> bool:
+    """True when the *currently configured* kill-switch path is flipped.
+
+    The config is reloaded on every check, so an explicit, empty or stale
+    ``cfg`` held by a long-lived caller (a worker pool built once, a
+    programmatic ``BuildConfig(kill_switch_path=None)``) can never drop a
+    configured path that has since moved: paths only ever accumulate.
+    ``config.load_optional()`` returning None means no config is installed,
+    so no configured path can exist and the env/user/system checks already
+    done are complete; any other load failure means the configured path
+    cannot be verified, which fails closed (reads ON).
+    """
+    try:
+        # Lazy import: config imports this module, so a top-level import
+        # would be circular.  By call time both modules are fully loaded.
+        from . import config as _config
+        loaded = _config.load_optional()
+    except Exception:
+        return True
+    if loaded is None:
+        return False
+    try:
+        return kill_switch_on(loaded)
+    except Exception:
+        return True
+
+
 def kill_switch_any(cfg=None) -> bool:
     """True when the kill switch is on: env, configured, user or system path.
 
     Use at outbound/worker entry points that do not already run behind the
     router or SendGuard.  Fails closed like :func:`kill_switch_on`.
+
+    ``cfg`` is unioned with, never substituted for, the config currently on
+    disk: the configured ``security.kill_switch_path`` is reloaded on every
+    call, so passing ``{}`` or a stale cfg cannot silently drop it, and a
+    config that cannot be loaded reads as ON.  The user switch is honoured
+    at both ``~/.config/megacook/kill-switch`` and, when
+    ``XDG_CONFIG_HOME`` is absolute, ``$XDG_CONFIG_HOME/megacook/kill-switch``.
     """
     if kill_switch_on(cfg or {}):
         return True
-    return kill_switch_active(USER_KILL_SWITCH)
+    if kill_switch_active(USER_KILL_SWITCH):
+        return True
+    if _xdg_user_kill_switch_on():
+        return True
+    return _configured_kill_switch_on()
 
 
 def kill_switch_any_paths(paths=None) -> bool:
     """True when any of ``paths`` (str/tuple/list/None) or a default switch is on.
 
-    The base case is unconditional: ``kill_switch_any(None)`` (env, system
-    and user paths) is always checked first, so an empty/None path set can
-    never skip those checks.  Extra paths only ever add to the OR.
+    The base case is unconditional: ``kill_switch_any(None)`` (env, system,
+    user/XDG paths and the currently configured path, reloaded) is always
+    checked first, so an empty/None path set can never skip those checks.
+    Extra paths only ever add to the OR.
     """
     if kill_switch_any(None):
         return True

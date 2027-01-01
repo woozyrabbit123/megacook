@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .local_models import normalise_section as _normalise_local_models
 from .privacy import DEFAULT_PRIVATE_PATTERNS
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
@@ -49,20 +50,20 @@ FREE_IDS = {
     "kilo": frozenset({"kilo-auto/free"}),
     # OpenCode Go Plus is a flat subscription (no per-token billing on this endpoint).
     # Only ids verified against the Go catalogue are allowed; a paid Zen-only id is refused.
-    "opencode-go": frozenset({
-        "muse-ember-1.1", "hy4-flash", "deepseek-v4.1-flash",
-        "beam-contributor", "iceman-contributor-free",
-    }),
+    "opencode-go": frozenset({"hy4-flash", "deepseek-v4.1-flash"}),
 }
 
-# Models verified to train on request data (OpenCode Go "contributor" models
-# and Kilo's kilo-auto/free, which advertises mayTrainOnYourPrompts = true).
+# Models verified to train on request data (OpenCode Go "contributor" models,
+# Kilo's kilo-auto/free, which advertises mayTrainOnYourPrompts = true, and
+# OpenRouter's auto free router "openrouter/free", which picks any free model
+# on the fly and some of those train on prompts).
 # A model in this set MUST be declared training = true; no other model may claim it.
 # The router refuses any request to a training = true model unless it passes the
 # public, credential-free hard filter in privacy.training_data_ok.
 TRAINING_MODELS = {
-    "opencode-go": frozenset({"beam-contributor", "iceman-contributor-free"}),
+    "opencode-go": frozenset(),
     "kilo": frozenset({"kilo-auto/free"}),
+    "openrouter": frozenset({"openrouter/free"}),
 }
 
 EXTRA_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -135,6 +136,10 @@ OPTIONAL_DEFAULTS = {
         "max_retries": 3,
         "retry_backoff_seconds": 30,
         "dead_letter_file": "",
+    },
+    "nodes": {
+        "join_token": "",
+        "stale_after_seconds": 90,
     },
 }
 
@@ -335,6 +340,20 @@ def validate(cfg: dict) -> dict:
         _num(r, "latency_penalty", 0)
         if r["latency_penalty"] >= 1:
             raise ConfigError("latency_penalty must be < 1")
+        # Quality-aware routing is opt-in; existing configs keep the old order.
+        r.setdefault("quality_aware", False)
+        r.setdefault("quality_min_samples", 3)
+        r.setdefault("quality_half_life_seconds", 604800.0)
+        r.setdefault("quality_weight", 0.5)
+        r.setdefault("quality_live_outcomes", False)
+        for key in ("quality_aware", "quality_live_outcomes"):
+            if not isinstance(r[key], bool):
+                raise ConfigError(f"ranking.{key} must be boolean")
+        _num(r, "quality_min_samples", 0, True)
+        _num(r, "quality_half_life_seconds", 0, True)
+        _num(r, "quality_weight", 0)
+        if r["quality_weight"] > 1:
+            raise ConfigError("ranking.quality_weight must be <= 1")
 
         ad = cfg.get("adaptive")
         if ad is None:
@@ -375,12 +394,19 @@ def validate(cfg: dict) -> dict:
         rt.setdefault("enabled", True)
         rt.setdefault("max_retries", 2)
         rt.setdefault("max_wait_seconds", 8.0)
+        rt.setdefault("queue_when_exhausted", False)
+        rt.setdefault("queue_max_wait_seconds", 0)
         if not isinstance(rt["enabled"], bool):
             raise ConfigError("retry.enabled must be boolean")
         _int(rt, "max_retries", 0, 10)
         _num(rt, "max_wait_seconds", 0)
         if rt["max_wait_seconds"] > 60:
             raise ConfigError("retry.max_wait_seconds must be <= 60")
+        _num(rt, "queue_max_wait_seconds", 0)
+        if rt["queue_max_wait_seconds"] > 300:
+            raise ConfigError("retry.queue_max_wait_seconds must be <= 300")
+        if rt["queue_when_exhausted"] not in (True, False):
+            raise ConfigError("retry.queue_when_exhausted must be true or false")
         cfg["retry"] = rt
 
         tr = cfg.get("tool_results")
@@ -409,6 +435,44 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("prefix_guard.enabled must be boolean")
         cfg["prefix_guard"] = pg
 
+        st = cfg.get("structured")
+        if st is None:
+            st = {}
+        if not isinstance(st, dict):
+            raise ConfigError("structured must be a table")
+        st.setdefault("strict", False)
+        if not isinstance(st["strict"], bool):
+            raise ConfigError("structured.strict must be boolean")
+        cfg["structured"] = st
+
+        # Priority admission (issue #246). Reserve fractions default to 0:
+        # with no [priority] section, admission is exactly as before.
+        # low_quota_fraction defaults to 0.10, so provider rate-limit
+        # header feedback (demote-only ordering) is ON by default; set it
+        # to 0 to disable. _num rejects bool/non-finite (TOML inf/nan).
+        pr = cfg.get("priority")
+        if pr is None:
+            pr = {}
+        if not isinstance(pr, dict):
+            raise ConfigError("priority must be a table")
+        pr.setdefault("interactive_reserve_fraction", 0.0)
+        pr.setdefault("normal_reserve_fraction", 0.0)
+        pr.setdefault("queue_ageing_seconds", 30.0)
+        pr.setdefault("low_quota_fraction", 0.10)
+        for key in ("interactive_reserve_fraction", "normal_reserve_fraction"):
+            _num(pr, key, 0)
+            if pr[key] >= 1:
+                raise ConfigError(f"priority.{key} must be < 1")
+        if pr["interactive_reserve_fraction"] + pr["normal_reserve_fraction"] >= 1:
+            raise ConfigError("priority reserve fractions must sum to < 1")
+        _num(pr, "low_quota_fraction", 0)
+        if pr["low_quota_fraction"] > 1:
+            raise ConfigError("priority.low_quota_fraction must be <= 1 (0 disables)")
+        _num(pr, "queue_ageing_seconds", 0, True)
+        if pr["queue_ageing_seconds"] > 300:
+            raise ConfigError("priority.queue_ageing_seconds must be <= 300")
+        cfg["priority"] = pr
+
         roles = cfg.get("roles")
         if roles is None:
             roles = {}
@@ -426,7 +490,62 @@ def validate(cfg: dict) -> dict:
             if "reasoning_effort" in rc and rc["reasoning_effort"] not in (
                     "low", "medium", "high", "minimal", "none"):
                 raise ConfigError(f"roles.{name}.reasoning_effort must be low/medium/high/none")
+            if "priority" in rc and rc["priority"] not in (
+                    "interactive", "normal", "background"):
+                raise ConfigError(
+                    f"roles.{name}.priority must be interactive/normal/background")
         cfg["roles"] = roles
+
+        # [local_models]: literal-loopback llama.cpp/Ollama lane. Each enabled
+        # endpoint is synthesised as an anonymous provider (local, local-2, ...)
+        # plus a matching [extra_providers] entry, so every existing gate --
+        # free allowlist, privacy/private_providers, kill switch, sendguard,
+        # streaming -- applies to it unchanged. Synthesis is idempotent:
+        # providers marked local_models from a previous validate() are dropped
+        # and rebuilt, never treated as operator-defined conflicts.
+        try:
+            local = _normalise_local_models(cfg.get("local_models"))
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        cfg["local_models"] = local
+        if isinstance(cfg.get("providers"), dict):
+            for name in list(cfg["providers"]):
+                spec = cfg["providers"][name]
+                if isinstance(spec, dict) and spec.get("local_models") is True:
+                    del cfg["providers"][name]
+        if local["enabled"]:
+            if not isinstance(cfg.get("providers"), dict):
+                raise ConfigError("providers must be a table")
+            extra_raw = cfg.setdefault("extra_providers", {})
+            if not isinstance(extra_raw, dict):
+                raise ConfigError("extra_providers must be a table of provider name = base_url")
+            for ep in local["endpoints"]:
+                name = ep["provider"]
+                if name in cfg["providers"] or name in OFFICIAL or name in PAID_PROVIDERS:
+                    raise ConfigError(
+                        f"local_models: provider name {name} is already defined; "
+                        "remove the manual [providers.local] stanza")
+                if name in extra_raw and str(extra_raw[name]).rstrip("/") != ep["url"]:
+                    raise ConfigError(
+                        f"local_models: [extra_providers] {name} conflicts with "
+                        f"the local endpoint {ep['url']}")
+                extra_raw[name] = ep["url"]
+                cfg["providers"][name] = {
+                    "enabled": True,
+                    "anonymous": True,
+                    "local_models": True,
+                    "base_url": ep["url"],
+                    "max_concurrency": local["max_concurrency"],
+                    "queue_timeout_seconds": local["queue_timeout_seconds"],
+                    "recheck_seconds": local["recheck_seconds"],
+                    "timeout_seconds": local["timeout_seconds"],
+                    # A local server has no quota; the buckets exist only so
+                    # the shared consume/cooldown machinery works. They are
+                    # excluded from autoscaler capacity (remaining_capacity).
+                    "models": [{"id": mid, "free": True, "rpm": 100000,
+                                "daily": 10000000, "max_output_tokens": 8192}
+                               for mid in ep["models"]],
+                }
 
         allowed = {**OFFICIAL, **_extra_providers(cfg)}
         providers = cfg["providers"]
@@ -491,6 +610,24 @@ def validate(cfg: dict) -> dict:
                 _int(m, "daily")
                 if "training" in m and not isinstance(m["training"], bool):
                     raise ConfigError(f"{name}/{m['id']}: training must be boolean")
+                if "capabilities" in m:
+                    caps = m["capabilities"]
+                    known = ("tools", "json_object", "json_schema")
+                    if isinstance(caps, list):
+                        if (any(c not in known for c in caps)
+                                or len(set(caps)) != len(caps)):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities must be a list drawn "
+                                f"from {', '.join(known)} with no duplicates")
+                    elif isinstance(caps, dict):
+                        if (any(k not in known for k in caps)
+                                or any(not isinstance(v, bool) for v in caps.values())):
+                            raise ConfigError(
+                                f"{name}/{m['id']}: capabilities table keys must be "
+                                f"drawn from {', '.join(known)} with boolean values")
+                    else:
+                        raise ConfigError(
+                            f"{name}/{m['id']}: capabilities must be a list or a table")
                 trains = TRAINING_MODELS.get(name, frozenset())
                 if m["id"] in trains and m.get("training") is not True:
                     raise ConfigError(
@@ -508,6 +645,10 @@ def validate(cfg: dict) -> dict:
                         raise ConfigError(f"{name}/{m['id']}: min_output_tokens must be <= max_output_tokens")
                 if "max_request_bytes" in m:
                     _int(m, "max_request_bytes", 1)
+                if "context_tokens" in m:
+                    # Declared context window; auto routing skips models whose
+                    # window cannot hold the estimated request + reserved output.
+                    _int(m, "context_tokens", 1)
             if "allowed_classes" in p:
                 _string_list(p["allowed_classes"], f"{name}.allowed_classes")
             if name in ("cohere", "zai"):
@@ -622,12 +763,36 @@ def validate(cfg: dict) -> dict:
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
 
+        nodes = cfg.setdefault("nodes", {})
+        if not isinstance(nodes, dict):
+            raise ConfigError("nodes must be a table")
+        nodes.setdefault("join_token", "")
+        nodes.setdefault("stale_after_seconds", 90)
+        if not isinstance(nodes.get("join_token"), str):
+            raise ConfigError("nodes.join_token must be a string")
+        if nodes["join_token"] and not nodes["join_token"].strip():
+            raise ConfigError("nodes.join_token must not be whitespace-only")
+        _num(nodes, "stale_after_seconds", 0, True)
+
+
         sec = cfg.setdefault("security", {})
         if not isinstance(sec, dict):
             raise ConfigError("security must be a table")
         sec.setdefault("kill_switch_path", "/etc/megacook/kill-switch")
         if not isinstance(sec["kill_switch_path"], str) or not sec["kill_switch_path"].strip():
             raise ConfigError("security.kill_switch_path must be a non-empty path")
+        # A relative path would resolve against each process's CWD, so the
+        # router, worker and consult launched from different directories
+        # would check different files and a flipped switch could be missed.
+        # Require an absolute path or ~/... (the user layout provision.py
+        # writes); padded/NUL-bearing values can never name that file.
+        _ks = sec["kill_switch_path"]
+        if (_ks != _ks.strip() or "\x00" in _ks
+                or not (_ks.startswith("/") or _ks.startswith("~/"))):
+            raise ConfigError(
+                "security.kill_switch_path must be an absolute path or "
+                "start with ~/ (a relative path would resolve against each "
+                "process's working directory)")
         sec.setdefault("send_tool_policy", "enforce")
         if sec["send_tool_policy"] not in ("off", "flag", "block", "enforce"):
             raise ConfigError("security.send_tool_policy must be off, flag, block or enforce")
@@ -681,6 +846,11 @@ def validate(cfg: dict) -> dict:
             raise ConfigError("routing.enabled must be boolean")
         routing.setdefault("long_context_chars", 12000)
         _int(routing, "long_context_chars", 1)
+        routing.setdefault("compact_context", False)
+        if not isinstance(routing["compact_context"], bool):
+            raise ConfigError("routing.compact_context must be boolean")
+        routing.setdefault("context_learned_ttl_seconds", 3600)
+        _int(routing, "context_learned_ttl_seconds", 1)
         prefer = routing.setdefault("prefer", {})
         if not isinstance(prefer, dict):
             raise ConfigError("routing.prefer must be a table")
@@ -699,6 +869,15 @@ def validate(cfg: dict) -> dict:
         _int(cache, "max_entries", 1)
         cache.setdefault("max_bytes", 8 * 1024 * 1024)
         _int(cache, "max_bytes", 1)
+        cache.setdefault("persistent", False)
+        if not isinstance(cache["persistent"], bool):
+            raise ConfigError("cache.persistent must be boolean")
+        cache.setdefault("dir", "")
+        if not isinstance(cache["dir"], str):
+            raise ConfigError("cache.dir must be a path string")
+        cache.setdefault("recover_streams", False)
+        if not isinstance(cache["recover_streams"], bool):
+            raise ConfigError("cache.recover_streams must be boolean")
 
         ow = cfg.get("opencode_workers")
         if not isinstance(ow, dict):
@@ -750,8 +929,69 @@ def validate(cfg: dict) -> dict:
     return cfg
 
 
-def config_path(path=None) -> Path:
-    return Path(path or os.environ.get("MEGACOOK_CONFIG") or "/etc/megacook/config.toml").expanduser()
+def _discovered_config_exists(candidate: Path) -> bool:
+    """Fail closed while probing a discovered config path.
+
+    A missing path is a normal miss; anything unreadable, dangling, looping or
+    non-regular raises ConfigError instead of silently dropping a user config
+    (and with it a custom kill_switch_path). Intermediate components are
+    checked root-down so a dangling parent symlink cannot masquerade as ENOENT.
+    """
+    chain = [p for p in candidate.parents if str(p) != candidate.anchor]
+    chain.reverse()
+    chain.append(candidate)
+    for part in chain:
+        try:
+            st = part.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:
+            raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                st = part.stat()
+            except OSError as e:
+                raise ConfigError(f"cannot resolve config symlink {part}: {e}") from e
+        if part == candidate:
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError(f"config candidate {candidate} is not a regular file")
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
+
+
+def config_path(path=None, env=None) -> Path:
+    if path is not None:
+        return Path(path).expanduser()
+    if env is None:
+        environ = os.environ
+        raw_home = environ.get("HOME")
+        try:
+            home = Path(raw_home) if raw_home else Path.home()
+        except RuntimeError:
+            home = None
+    else:
+        environ = env
+        raw_home = environ.get("HOME")
+        home = Path(raw_home) if raw_home else None
+    override = environ.get("MEGACOOK_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    xdg_home = environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg_home:
+        # XDG base-directory spec: the value must be absolute; tilde and
+        # relative values are ignored, never expanded against process HOME.
+        expanded = Path(xdg_home)
+        if expanded.is_absolute():
+            candidates.append(expanded / "megacook" / "config.toml")
+    if home is not None and home.is_absolute():
+        candidates.append(home / ".config" / "megacook" / "config.toml")
+    for candidate in candidates:
+        if _discovered_config_exists(candidate):
+            return candidate
+    return DEFAULT_TEMPLATE
 
 
 def env_file_path(path=None) -> Path:
@@ -819,9 +1059,30 @@ def load_optional() -> dict | None:
     other load failure (unparseable, unsafe permissions, invalid), still
     raise: callers gating on security.kill_switch_path must fail closed
     rather than silently drop the operator's custom path.
+    Probe with lstat, not exists(): exists() follows symlinks and
+    swallows OSError, so a dangling symlink or an unsearchable parent
+    directory would read as "no config" and drop the configured path.
+    Only ENOENT/ENOTDIR prove nothing is installed; any other OSError
+    propagates so callers fail closed.  A dangling symlink lstats fine,
+    so load() runs and raises on it.
+
+    ``config_path()`` falls back to the bundled ``DEFAULT_TEMPLATE`` when
+    no config is discovered; that is "nothing installed", not an operator
+    config, so it also returns None.  Loading the template here would
+    fail closed on its production permissions (e.g. a missing
+    /etc/megacook kill-switch directory) in a dev checkout, and its
+    kill_switch_path is the system path callers already check
+    unconditionally, so no configured path is dropped.  An explicit
+    MEGACOOK_CONFIG pointing at the template still loads (and raises).
     """
-    if not os.environ.get("MEGACOOK_CONFIG") and not config_path().exists():
-        return None
+    if not os.environ.get("MEGACOOK_CONFIG"):
+        discovered = config_path()
+        if discovered == DEFAULT_TEMPLATE:
+            return None
+        try:
+            discovered.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
     return load()
 
 

@@ -50,6 +50,21 @@ backoff_max_seconds = 300.0
 half_life_seconds = 21600
 latency_scale_seconds = 10.0
 latency_penalty = 0.30
+# Quality-aware routing (opt-in): `megacook eval run` measures which free
+# models are actually good at each task class with deterministic checks, and
+# `auto` then combines those scores with health/latency for the current task
+# class. Scores only reorder models that already passed every policy gate;
+# explicit-model requests are unchanged. Models with fewer than
+# quality_min_samples (decayed) samples keep their existing order. Older
+# scores decay with quality_half_life_seconds. quality_live_outcomes also
+# lets POST /v1/megacook/task outcomes update scores (model + task_class
+# fields; no prompt/response text is stored). Explain with
+# `megacook rank --task <class>`.
+quality_aware = false
+quality_min_samples = 3
+quality_half_life_seconds = 604800.0
+quality_weight = 0.5
+quality_live_outcomes = false
 
 # Adaptive provider ordering (auto model only; free allowlist unchanged).
 # The per-provider ledger decays recent outcomes with half_life_seconds and moves
@@ -84,6 +99,10 @@ max_identical_requests_per_task = 3
 enabled = true
 max_retries = 2
 max_wait_seconds = 8.0
+# £0 mode: when every free lane is cooling, wait for the soonest one to free up
+# instead of failing the call. 0 = off (fail fast, as before); max 300.
+queue_when_exhausted = false
+queue_max_wait_seconds = 0
 
 # One-time tool-result normalisation (deterministic, idempotent; default off).
 # NOTE: the rewritten content is compacted JSON plus a trailing marker line, so it is
@@ -99,11 +118,51 @@ keep_fields = []
 [prefix_guard]
 enabled = true
 
+# Strict structured-output validation (opt-in, default off; per-request
+# override with the x-megacook-strict-output: true|false header). When strict,
+# answers to json_object / json_schema / tool requests are validated (schema
+# subset: type, properties, required, additionalProperties, items, enum,
+# anyOf, minimum/maximum, min/maxLength; tool-call names and arguments too).
+# A single surrounding Markdown fence is stripped deterministically; otherwise
+# the router makes at most one repair attempt on the same model, then fails
+# over to another eligible free model (never cohere), within
+# limits.max_attempts_per_task, every attempt reserving quota. Still invalid
+# answers return 502 invalid_model_output and are never cached. Strict
+# streams are buffered and validated before anything is emitted; non-strict
+# streams stay unbuffered. A refused send tool is never repaired or retried.
+# Models may declare capabilities (tools, json_object, json_schema) so auto
+# requests skip models explicitly marked as lacking one; undeclared models
+# keep current behaviour. Example, inside a [[providers.<name>.models]] entry:
+#   capabilities = ["tools", "json_object"]            # json_schema lacking
+#   capabilities = { tools = true, json_schema = false }
+[structured]
+strict = false
+
+# Priority admission: reserve part of each daily quota for interactive
+# requests so background work cannot exhaust every free lane. The reserve
+# fractions are 0 = off (today's admission) until you opt in. Callers send
+# X-Megacook-Priority: interactive|normal|background (default normal;
+# roles.<role>.priority below sets a per-role default; unknown values are
+# a 400). A background/normal request that would dip into the reserve
+# tries another eligible free lane, else gets 503 priority_reserve with
+# Retry-After to the next reset. Priority is a scheduling hint among
+# trusted local callers only: it never bypasses quota, privacy, the free
+# allowlist or approval checks, and any local caller can claim interactive.
+# low_quota_fraction is ON by default: when a provider's rate-limit
+# headers say a model is nearly out, auto ordering moves it later (never
+# refuses it) before a 429. Set it to 0 to disable header feedback.
+[priority]
+interactive_reserve_fraction = 0.0   # e.g. 0.20 reserves 20% for interactive
+normal_reserve_fraction = 0.0        # additional share background cannot use
+queue_ageing_seconds = 30            # queued waiters gain a priority level this often
+low_quota_fraction = 0.10            # header remaining share = nearly exhausted
+
 # Optional per-role caps (role = X-Megacook-Task header value).
 # [roles.research]
 # max_output_tokens = 4096
 # reasoning_effort = "low"
 # model = "provider/model-id"   # tried first when the caller sends model=auto
+# priority = "background"       # default priority when no X-Megacook-Priority
 
 # OpenRouter limits are shared by ALL its free models.
 [providers.openrouter]
@@ -293,16 +352,9 @@ daily = 200
 # OpenCode Go Plus (flat subscription; OPENCODE_GO_API_KEY in ~/.config/megacook/env).
 # Verified base endpoint https://opencode.ai/zen/go/v1. The router sends its own
 # User-Agent: megacook/<ver> (+opencode-go) and a stable x-opencode-session header
-# per conversation (a missing header is HTTP 400). Only the five verified Go Plus
-# model ids are accepted; a paid Zen-only id is refused by the allowlist in config.py.
-# beam-contributor and iceman-contributor-free TRAIN on request data (training = true):
-# they only ever receive a labelled public request (x-megacook-content-source:
-# code|technical|public_doc) that passes the credential / ID / address / bank /
-# health hard filter in privacy.TRAINING_BLOCK_PATTERNS. They are limited-time: a
-# 400/404 model-not-found answer marks only that model unavailable for an hour
-# (MODEL_UNAVAILABLE_TTL_SECONDS), never the provider.
-# The provider is no_personal_context because it carries training-enabled models;
-# it can never be listed in security.private_providers. Keep max_concurrency <= 3 to
+# Only the two verified non-training Go Plus model ids are accepted; a paid
+# Zen-only id and training-enabled contributor ids are refused by the allowlist.
+# The provider stays no_personal_context = true. Keep max_concurrency <= 3 to
 # stay inside the Go allowance; back off at 80% usage and ring at 90%.
 # Ships disabled: set enabled = true (and add OPENCODE_GO_API_KEY to ~/.config/megacook/env) to use it.
 [providers.opencode-go]
@@ -317,14 +369,6 @@ reset_timezone = "UTC"
 reset_time = "00:00"
 
 [[providers.opencode-go.models]]
-id = "muse-ember-1.1"
-free = true
-rpm = 4
-daily = 100
-min_output_tokens = 512     # reasoning model: tiny caps return null content
-max_output_tokens = 2048
-
-[[providers.opencode-go.models]]
 id = "hy4-flash"
 free = true
 rpm = 4
@@ -336,23 +380,16 @@ free = true
 rpm = 4
 daily = 100
 
-[[providers.opencode-go.models]]
-id = "beam-contributor"
-free = true
-rpm = 4
-daily = 100
-training = true
-
-[[providers.opencode-go.models]]
-id = "iceman-contributor-free"
-free = true
-rpm = 4
-daily = 100
-training = true
-
 [routing]
 enabled = true
 long_context_chars = 12000
+# Context-aware routing: declare a model's window with context_tokens in its
+# [[providers.<name>.models]] table and `auto` skips models that cannot hold
+# the estimated request plus reserved output. compact_context (opt-in) drops
+# the oldest conversation turns when no eligible model can hold the request.
+compact_context = false
+# How long an upstream context-length rejection is remembered for that model.
+context_learned_ttl_seconds = 3600
 
 [routing.prefer]
 code = ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]
@@ -365,6 +402,25 @@ extraction = ["zai/glm-4.7-flash", "zai/glm-4.6v-flash"]
 second_opinion = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
 review = ["cohere/command-a-03-2025", "cohere/command-r7b-12-2024"]
 
+# Built-in local model lane (opt-in, off by default): a literal-loopback
+# llama.cpp/Ollama OpenAI-compatible server, no key needed. Hostnames (even
+# localhost), non-loopback addresses and cloud-backed model ids (Ollama
+# "-cloud" models) are refused. policy = "fallback" uses local after the
+# cloud free lanes; "prefer" uses it first. A request may ask for local-only
+# routing with model "local" or header x-megacook-local-only: 1; it then
+# fails without contacting a cloud provider. Private requests use this lane
+# only if "local" is also listed in security.private_providers below.
+# `megacook local discover` probes configured/standard loopback ports and
+# prints a proposed snippet; it never rewrites this file or downloads models.
+# [local_models]
+# enabled = true
+# policy = "fallback"
+# endpoints = ["http://127.0.0.1:11434/v1"]
+# models = ["llama3.1:8b"]
+# max_concurrency = 1
+# queue_timeout_seconds = 5
+# recheck_seconds = 30
+
 # Adapter commands in this file run via /bin/sh -c. The config file and its
 # directory must be owned by the operator and not group- or world-writable.
 # Keep this file out of agent-writable paths.
@@ -373,12 +429,23 @@ enabled = true
 ttl_seconds = 300
 max_entries = 256
 max_bytes = 8388608
+# Opt-in: persist completed responses (streaming and non-streaming share
+# entries) under dir (default: <state_dir>/response-cache, separate from quota
+# data; 0700 directory, 0600 files). Manage with `megacook cache stats|clear`.
+persistent = false
+dir = ""
+# Opt-in: if a text stream ends prematurely, continue it once on another
+# eligible free model and emit only the new suffix.
+recover_streams = false
 
 [security]
 # Create this file to refuse all external model calls (and, when integrated, sends).
 # Place it where agents cannot remove it. Existence of the file activates the switch.
 # /etc/megacook/kill-switch is always honoured too (system-wide override for the
-# user layout, where kill_switch_path points at ~/.config/megacook/kill-switch).
+# user layout, where kill_switch_path points at ~/.config/megacook/kill-switch;
+# $XDG_CONFIG_HOME/megacook/kill-switch is honoured too). Must be an absolute
+# path or start with ~/ -- a relative path is refused at load, since it would
+# resolve against each process's working directory.
 kill_switch_path = "/etc/megacook/kill-switch"
 # off disables inspection. enforce (default) checks model-proposed send tools
 # against the owner allowlist and replaces a refused call with an assistant message.
@@ -411,7 +478,7 @@ private_patterns = [
   '\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b',
   '(?<![\w+])(?:\+\d{1,3}[\s.-]?(?:\(0\)[\s.-]?)?\d(?:[\s.-]?\d){6,13}|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|\(0[1-9]\d{0,2}\)[\s.-]?(?:\d[\s.-]?){6,7}\d|0[1-9](?:[\s.-]?\d){9}|\(?0[2-478]\)?[\s.-]?(?:\d[\s.-]?){7}\d)(?!\w)',
   '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
-  '''\b(?:medical record|universal credit|personal independence payment|housing benefit)\b|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)\s+(?:[a-z'-]+\s+){0,2}(?:diagnosis|prescription)\b|\b(?:diagnosis|prescription)\s+(?:of|for)\s+(?:me|him|her|them|my|his|their|your|the patient)\b''',
+  '''\b(?:medical\s*record|universal\s*credit|personal\s*independence\s*payment|housing\s*benefit)\b|\b(?:my|his|her|their|your|our|patient'?s?|gp'?s?|doctor'?s?|nhs|clinical|psychiatric|repeat)(?:\s+(?:[a-z'-]{1,20}\s+){0,2}|\s*)(?:diagnosis|prescription)\b|\b(?:diagnosis|prescription)\s*(?:of|for)\s*(?:me|him|her|them|my|his|their|your|the\s*patient)\b''',
 ]
 
 [security.send_recipient_paths]
@@ -530,6 +597,13 @@ watchdog_interval_seconds = 10
 [alert]
 hook = ""
 timeout_seconds = 15
+
+# Worker-node join (additive scaling). A joining node must present join_token.
+# Leave join_token empty to disable remote node registration (local router only).
+# A node is stale when its last heartbeat is older than stale_after_seconds.
+[nodes]
+join_token = ""
+stale_after_seconds = 90
 
 [opencode_workers]
 # Zen free models (`opencode/*`) run as `opencode run` CLI worker processes —

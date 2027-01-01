@@ -70,7 +70,7 @@ def add_build_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-draft", action="store_true", help="open the PR ready-for-review instead of draft")
     p.add_argument("--gh-bin", default="gh")
     p.add_argument("--kill-switch-path", default=None,
-                   help="also honour this kill-switch file (the configured security.kill_switch_path)")
+                   help="also honour this kill-switch file in addition to the configured security.kill_switch_path")
     p.add_argument("--json", action="store_true", help="print one JSON object to stdout")
 
 

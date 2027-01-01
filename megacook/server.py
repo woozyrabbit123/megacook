@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -32,6 +34,69 @@ NODE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 # growing threads and memory without limit on a swap-full rig.
 MAX_CONNECTIONS = 32
 
+# Total budget for reading one request (request line + headers + body).
+# Handler.timeout is a per-recv socket timeout, so without this a drip
+# client (1 byte per <180s) holds one of the MAX_CONNECTIONS slots
+# indefinitely and guard/auth never run. The deadline disarms once the
+# body is read, so long chat/streaming responses are unaffected.
+REQUEST_READ_DEADLINE_SECONDS = 30.0
+
+# Total header-block budget. Stdlib alone allows ~100 headers x 64KiB
+# (~6.4MiB) per connection before guard/auth run; loopback API headers
+# (Host, Authorization, Content-Type, ...) are nowhere near 64KiB total.
+MAX_HEADER_BYTES = 64 * 1024
+
+# Headers that must appear at most once: duplicates are framing ambiguity
+# (email.message get() silently returns the first), so refuse them instead
+# of first-winning. Host/Origin duplicates are guard failures (403), the
+# rest are bad requests (400).
+_SINGLETON_HEADERS = ("Host", "Content-Length", "Content-Type",
+                      "Authorization", "Transfer-Encoding", "Origin",
+                      "Expect")
+
+# HTTP Content-Length grammar: ASCII digits only. Python int() would also
+# accept "+5", "1_0" and non-ASCII decimal digits, none of which are HTTP.
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,18}")
+
+
+class _HeaderBudgetReader:
+    """Wrap rfile, refusing a header block over MAX_HEADER_BYTES total.
+
+    The first readline is the request line (stdlib already caps it at
+    64KiB); subsequent readlines are header lines until the blank line.
+    Raising http.client.HTTPException makes parse_request answer 431.
+    Body reads delegate untouched.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._seen_request_line = False
+        self._header_bytes = 0
+        self._headers_done = False
+
+    def readline(self, limit=-1):
+        line = self._raw.readline(limit)
+        if not self._seen_request_line:
+            self._seen_request_line = True
+            return line
+        if not self._headers_done:
+            self._header_bytes += len(line)
+            if self._header_bytes > MAX_HEADER_BYTES:
+                raise http.client.HTTPException("headers too large")
+            if line in (b"\r\n", b"\n", b""):
+                self._headers_done = True
+        return line
+
+    def read(self, size=-1):
+        return self._raw.read(size)
+
+    def close(self):
+        self._raw.close()
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 # Config files are small; the reload watcher refuses to read anything larger
 # (or any non-regular file such as a FIFO, which would block the poll loop).
 MAX_WATCH_BYTES = 1024 * 1024
@@ -52,6 +117,7 @@ _BUSY += b"Content-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\n\r\n" + _BU
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_deadline_seconds = REQUEST_READ_DEADLINE_SECONDS
     # Absorb bursts in the accept queue so excess connections receive the 503
     # response instead of a TCP reset.
     request_queue_size = 128
@@ -163,7 +229,14 @@ class ConfigWatcher(threading.Thread):
                 log.error("config watcher failed (%s)", type(e).__name__)
 
 
-def make_server(router, port=None):
+def make_server(router, port=None,
+                request_deadline_seconds=REQUEST_READ_DEADLINE_SECONDS):
+    if (isinstance(request_deadline_seconds, bool)
+            or not isinstance(request_deadline_seconds, (int, float))
+            or not math.isfinite(request_deadline_seconds)
+            or request_deadline_seconds <= 0):
+        raise ValueError("request_deadline_seconds must be a positive number")
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "megacook"
         sys_version = ""
@@ -172,6 +245,97 @@ def make_server(router, port=None):
         def log_message(self, fmt, *args):
             # Avoid logging request URLs, headers, prompts or credentials.
             pass
+
+        def setup(self):
+            super().setup()
+            self.rfile = _HeaderBudgetReader(self.rfile)
+            self._continue_sent = False
+            # Slowloris watchdog: shut the socket down if the whole
+            # request (line + headers + body) is not read within the
+            # deadline, however slowly the client drips. The lock pairs
+            # expiry with disarm/close so a late timer can never shut
+            # down a reused fd.
+            self._read_deadline_lock = threading.Lock()
+            self._read_deadline_armed = True
+            deadline = getattr(self.server, "request_deadline_seconds",
+                               REQUEST_READ_DEADLINE_SECONDS)
+            self._read_deadline_timer = threading.Timer(
+                deadline, self._expire_read_deadline)
+            self._read_deadline_timer.daemon = True
+            self._read_deadline_timer.start()
+
+        def finish(self):
+            try:
+                self._disarm_read_deadline()
+            finally:
+                super().finish()
+
+        def _expire_read_deadline(self):
+            with self._read_deadline_lock:
+                if not self._read_deadline_armed:
+                    return
+                self._read_deadline_armed = False
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def _disarm_read_deadline(self):
+            timer = getattr(self, "_read_deadline_timer", None)
+            if timer is None:
+                return
+            with self._read_deadline_lock:
+                self._read_deadline_armed = False
+            timer.cancel()
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+
+        def handle_expect_100(self):
+            # Only reached if protocol_version ever becomes HTTP/1.1
+            # (stdlib skips this for HTTP/1.0); never invite a body
+            # before the guard has passed.
+            try:
+                self.guard()
+            except RequestError as e:
+                self.error(e)
+                return False
+            self._send_100_continue()
+            return True
+
+        def _send_100_continue(self):
+            if not self._continue_sent:
+                self._continue_sent = True
+                self.send_response_only(100)
+                self.end_headers()
+
+        def _maybe_send_100_continue(self):
+            expect = (self.headers.get("Expect") or "").strip().lower()
+            if expect == "100-continue":
+                self._send_100_continue()
+
+        def _strict_content_length(self, status, message):
+            """Content-Length as int, None if absent, else refuse.
+
+            ASCII digits only (optional surrounding OWS): int() would
+            accept "+5" / "1_0" / unicode digits, and a negative DELETE
+            length used to be silently treated as "no body".
+            """
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                return None
+            value = raw.strip(" \t")
+            if not _CONTENT_LENGTH_RE.fullmatch(value):
+                raise RequestError(status, message)
+            return int(value)
+
+        def _read_body(self, length):
+            data = self.rfile.read(length)
+            if len(data) < length:
+                # Client vanished or the read deadline shut the socket.
+                raise ConnectionResetError("incomplete request body")
+            return data
 
         def send_json(self, status, obj, selected=None, extra_headers=None):
             data = json.dumps(obj, ensure_ascii=False).encode()
@@ -200,6 +364,12 @@ def make_server(router, port=None):
             self.wfile.write(data)
 
         def guard(self):
+            for name in _SINGLETON_HEADERS:
+                if len(self.headers.get_all(name, [])) > 1:
+                    if name in ("Host", "Origin"):
+                        raise RequestError(403, f"duplicate {name} header",
+                                           "forbidden")
+                    raise RequestError(400, f"duplicate {name} header")
             host = (self.headers.get("Host") or "").lower().strip()
             # Accept loopback on any local port (SSH tunnels forward a remote
             # port such as 8787 to a different local port), but keep rejecting
@@ -238,7 +408,10 @@ def make_server(router, port=None):
                 # priority_reserve alike) emits the header + body field.
                 payload["retry_after"] = retry_after
                 extra = {"Retry-After": retry_after}
-            self.send_json(e.status, payload, extra_headers=extra)
+            try:
+                self.send_json(e.status, payload, extra_headers=extra)
+            except OSError:
+                pass  # client already gone (e.g. read deadline); nothing to tell
 
         def client_gone(self):
             """Best-effort disconnect probe for a queued request (issue #246).
@@ -257,6 +430,9 @@ def make_server(router, port=None):
                 return False
 
         def do_GET(self):
+            # Headers are fully parsed and GET reads no body: the read
+            # deadline has done its job.
+            self._disarm_read_deadline()
             try:
                 self.guard()
                 path = urlsplit(self.path).path
@@ -355,9 +531,15 @@ def make_server(router, port=None):
             want = self._node_join_token()
             if not want:
                 raise RequestError(403, "node registration is disabled (nodes.join_token not set)", "nodes_disabled")
-            auth = (self.headers.get("Authorization") or "").strip()
+            auth = self.headers.get("Authorization")
             supplied = None
-            if auth.lower().startswith("bearer "):
+            if auth is not None:
+                # A present Authorization header must be a Bearer token;
+                # a malformed one fails closed instead of silently
+                # falling back to the body token.
+                auth = auth.strip()
+                if not auth.lower().startswith("bearer "):
+                    raise RequestError(403, "invalid node join token", "forbidden")
                 supplied = auth[7:].strip()
             if supplied is None and isinstance(body, dict):
                 t = body.get("token")
@@ -462,22 +644,22 @@ def make_server(router, port=None):
                 if not node_id or "/" in node_id:
                     raise RequestError(404, "not found", "not_found")
                 body = {}
-                length = self.headers.get("Content-Length")
-                if length:
-                    try:
-                        n = int(length)
-                    except ValueError:
-                        raise RequestError(400, "bad Content-Length") from None
+                if self.headers.get("Transfer-Encoding") is not None:
+                    raise RequestError(400, "transfer encoding is not supported")
+                n = self._strict_content_length(400, "bad Content-Length")
+                if n is not None:
                     if n > router.cfg["server"]["max_body_bytes"]:
                         raise RequestError(413, "request body too large")
                     if n > 0:
                         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                         if ctype and ctype != "application/json":
                             raise RequestError(415, "Content-Type must be application/json")
+                        self._maybe_send_100_continue()
                         try:
-                            body = json.loads(self.rfile.read(n))
+                            body = json.loads(self._read_body(n))
                         except (ValueError, UnicodeDecodeError):
                             raise RequestError(400, "invalid JSON") from None
+                self._disarm_read_deadline()
                 if not isinstance(body, dict):
                     body = {}
                 self._delete_node(node_id, body)
@@ -506,21 +688,25 @@ def make_server(router, port=None):
                     raise RequestError(404, "not found", "not_found")
                 if router.cfg_error and path == "/v1/chat/completions":
                     raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
-                if self.headers.get("Transfer-Encoding"):
+                if self.headers.get("Transfer-Encoding") is not None:
                     raise RequestError(400, "transfer encoding is not supported")
                 ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if ctype != "application/json":
                     raise RequestError(415, "Content-Type must be application/json")
-                try:
-                    length = int(self.headers.get("Content-Length", ""))
-                except ValueError:
-                    raise RequestError(411, "Content-Length required") from None
+                length = self._strict_content_length(
+                    411, "Content-Length required")
+                if length is None:
+                    raise RequestError(411, "Content-Length required")
                 if length <= 0:
                     raise RequestError(400, "empty request body")
                 if length > router.cfg["server"]["max_body_bytes"]:
                     raise RequestError(413, "request body too large")
+                # Guard and framing checks passed: only now invite the body.
+                self._maybe_send_100_continue()
+                raw_body = self._read_body(length)
+                self._disarm_read_deadline()
                 try:
-                    body = json.loads(self.rfile.read(length))
+                    body = json.loads(raw_body)
                 except (ValueError, UnicodeDecodeError):
                     raise RequestError(400, "invalid JSON") from None
 
@@ -607,7 +793,9 @@ def make_server(router, port=None):
                 if stream is not None:
                     stream.close()
 
-    return Server(("127.0.0.1", router.cfg["server"]["port"] if port is None else port), Handler)
+    server = Server(("127.0.0.1", router.cfg["server"]["port"] if port is None else port), Handler)
+    server.request_deadline_seconds = float(request_deadline_seconds)
+    return server
 
 
 def serve(router):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import shutil
@@ -51,9 +52,11 @@ def parse_meminfo(text: str) -> dict:
         if not sep or not parts:
             continue
         try:
-            values[key.strip()] = float(parts[0])
+            value = float(parts[0])
         except ValueError:
             continue
+        if math.isfinite(value):
+            values[key.strip()] = value
     if "MemTotal" not in values:
         raise ValueError("MemTotal missing from meminfo")
     names = (("total_mb", "MemTotal"), ("available_mb", "MemAvailable"),

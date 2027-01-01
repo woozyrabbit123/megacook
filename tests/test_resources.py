@@ -75,6 +75,17 @@ def test_parse_meminfo_requires_memtotal():
         resources.parse_meminfo("MemFree: 100 kB\n")
 
 
+def test_parse_meminfo_ignores_non_finite_values():
+    mem = resources.parse_meminfo(
+        "MemTotal: 1024 kB\nMemAvailable: inf kB\nSwapFree: NaN kB\n"
+    )
+    assert mem == {"total_mb": 1.0, "available_mb": 0.0,
+                   "swap_total_mb": 0.0, "swap_free_mb": 0.0}
+    for value in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ValueError, match="MemTotal missing"):
+            resources.parse_meminfo(f"MemTotal: {value} kB\n")
+
+
 def test_parse_cpuinfo_x86_does_not_take_processor_id_as_model():
     cpu = resources.parse_cpuinfo(CPUINFO_X86)
     assert cpu == {"physical": 6, "model": "Intel(R) Core(TM) i5-11600KF @ 3.90GHz"}

@@ -11,7 +11,8 @@ State lives in a coordination directory (default ``~/zenith-coord``, override
   reviews.jsonl   {"ts","bot","date","did","failed","improvement"[,"key","sig"]}
 
 Every write is signed with the bot's Ed25519 key once the bot has a registered key
-(private key in ``~/.config/zc/keys/<bot>.ed25519``, 0600; public keys registered in
+(private key in ``~/.config/zc/keys/<bot>.ed25519``, 0600 in a 0700 dir, refused
+on load if linked or group/world-accessible; public keys registered in
 ``board.json``).  ``zc verify`` exits non-zero (1) when any entry is BAD-SIG
 (``--advisory`` restores report-only rc 0); unsigned entries are accepted only for a bot
 with no registered key yet and are flagged by ``zc verify`` / ``zc brief``.  Retired
@@ -507,27 +508,112 @@ def _fingerprint(pub):
     return hashlib.sha256(pub).hexdigest()[:16]
 
 
-def _load_private(bot):
+def _ensure_private_key_dir(directory):
+    """Create/tighten the private-key directory to 0700, failing closed.
+
+    A pre-existing loose directory is tightened (``makedirs(mode=0o700)``
+    alone leaves it 0755); a symlinked, non-directory or wrong-owner path is
+    refused before any key material is written through it.  The check and
+    the chmod go through an ``O_NOFOLLOW`` directory fd so neither follows a
+    planted link.
+    """
     try:
-        with open(_priv_path(bot), "r", encoding="ascii") as f:
-            raw = f.read().strip()
-        seed = bytes.fromhex(raw)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(directory,
+                     os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise Usage(f"refused: private key directory {directory} is not a "
+                    "private directory", 12)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise Usage(f"refused: private key directory {directory} is not a "
+                        "private directory", 12)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _load_private(bot):
+    """Load the bot's seed, or None if absent/unusable/unsafe.
+
+    Fail closed like SSH: a symlinked, hardlinked, non-regular, wrong-owner
+    or group/world-accessible key file is refused rather than silently used
+    for signing.  ``O_NONBLOCK`` keeps a planted FIFO from hanging the load;
+    the read is bounded (a seed is 64 hex chars).
+    """
+    try:
+        fd = os.open(_priv_path(bot),
+                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            return None
+        chunks, total = [], 0
+        while total <= 4096:
+            chunk = os.read(fd, 4097 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > 4096:
+            return None
+        seed = bytes.fromhex(b"".join(chunks).decode("ascii").strip())
         return seed if len(seed) == 32 else None
     except (OSError, ValueError):
         return None
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_key_file(path, data, mode):
+    """Replace ``path`` with ``data`` via an unpredictable temp file.
+
+    ``mkstemp`` creates the temp ``O_CREAT|O_EXCL`` at 0600, so a planted
+    symlink/hardlink/loose file at a guessable temp name is never followed,
+    truncated or chmodded, and the seed is never world-readable waiting for
+    a post-write chmod.  ``fchmod`` to the final mode happens before any
+    bytes are written.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write on key file")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:  # make the rename itself durable where the platform allows it
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def _write_private_path(path, seed):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, (seed.hex() + "\n").encode("ascii"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _ensure_private_key_dir(os.path.dirname(path) or ".")
+    _atomic_write_key_file(path, (seed.hex() + "\n").encode("ascii"), 0o600)
 
 
 def _keys_dir(d):
@@ -535,13 +621,12 @@ def _keys_dir(d):
 
 
 def _write_pub(path, pub):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="ascii") as f:
-        f.write(base64.b64encode(pub).decode("ascii") + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    # Public keys stay 0644 so the other bots can read them, but the write
+    # still goes through mkstemp: a planted symlink at a predictable temp
+    # name must not turn keygen/register/rotate into an arbitrary-file
+    # truncation.
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    _atomic_write_key_file(path, base64.b64encode(pub) + b"\n", 0o644)
 
 
 def _read_pub_file(path):
@@ -852,7 +937,7 @@ def _flag_verify(d, results, counts):
 def cmd_keygen(d, bot_arg=None):
     bot = _bot_from(bot_arg)
     keydir = default_key_dir()
-    os.makedirs(keydir, mode=0o700, exist_ok=True)
+    _ensure_private_key_dir(keydir)
     with _lock(d):
         if os.path.exists(_priv_path(bot)):
             raise Usage(f"private key already exists for {bot}; use rotate-key", 2)
@@ -955,7 +1040,12 @@ def cmd_rotate_key(d, bot_arg=None, new_pub_arg=None, sig=None):
         if _key_registered_other_bot(d, bot, fp):
             raise Usage(f"refused: key {fp} is already registered to another bot", 12)
         old_priv = _priv_path(bot)
-        if os.path.exists(old_priv):
+        _ensure_private_key_dir(default_key_dir())
+        if os.path.lexists(old_priv):
+            info = os.lstat(old_priv)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise Usage(f"refused: private key path for {bot} is not a "
+                            "regular file; not retiring it", 12)
             retired_key = os.path.join(default_key_dir(), f"{bot}.{old_fp}.ed25519")
             os.replace(old_priv, retired_key)
             os.chmod(retired_key, 0o600)

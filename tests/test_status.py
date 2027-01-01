@@ -92,7 +92,9 @@ def test_v1_status_has_providers_models_workers_cooldowns_and_errors(cfg, router
     assert d["last_errors"][0]["model"] == "openrouter/" + OR
     assert d["last_errors"][0]["error"]
     assert len(d["last_errors"]) >= 1
-    assert d["paid"] is None
+    assert d["paid"]["model"] is None
+    assert d["paid"]["spent_today_usd"] == 0
+    assert d["paid"]["spent_lifetime_usd"] == 0
 
     # No credentials anywhere in the payload.
     assert b"test-openrouter" not in data and b"test-gemini" not in data
@@ -163,7 +165,9 @@ def test_v1_status_tokens_free_only_router_has_zero_paid(cfg, router, store, loc
     t = d["tokens"]
     assert t["total"] == 15 and t["free"]["tokens"] == 15
     assert t["paid"] == {"tokens": 0, "requests": 0, "successful": 0, "models": []}
-    assert d["paid"] is None
+    assert d["paid"]["model"] is None
+    assert d["paid"]["spent_today_usd"] == 0
+    assert d["paid"]["spent_lifetime_usd"] == 0
 
 
 def test_dashboard_page_is_served_and_self_contained(cfg, router, local_server):

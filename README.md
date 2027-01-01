@@ -198,14 +198,22 @@ makes zero upstream calls. Nothing is sent anywhere and no paid provider is ever
 
 `megacook doctor` reports the verdict for this machine:
 
-- `£0 mode: READY` - a routable free provider key is configured (no paid key involved).
-- `£0 mode: WARN` - no free key yet (a detected GPU can size a local model tier, but
-  no local model lane is wired into the router yet); megacook starts, but requests are
-  refused until a free key is configured.
-- `£0 mode: FAIL` - a paid or non-allowlisted provider is enabled (refused by design).
+- `£0 mode: READY` - proven, not assumed: a routable free provider key is configured,
+  every configured model on an enabled provider is on the free allowlist, no paid or
+  unaccounted API key names are present in the worker environment (names only, values
+  are never printed), every inference route goes through the gateway's pinned verified
+  endpoints, and the paid-spend field is populated (0 in £0 mode).
+- `£0 mode: WARN` - the proof passes but no free key is configured yet (a detected GPU
+  can size a local model tier, but no local model lane is wired into the router yet);
+  megacook starts, but requests are refused until a free key is configured.
+- `£0 mode: NOT READY` - a proof check failed, with the reason: a paid or
+  non-allowlisted provider/model is enabled, a paid API key name is present in the
+  worker environment, or an inference route bypasses the gateway (refused by design).
 
 It also checks that the default template loads with zero provider keys required and no
-paid provider enabled.
+paid provider enabled. The status/stats paid-spend field (`paid.spent_today_usd`,
+`paid.spent_lifetime_usd`) is always populated, as an explicit 0 when no paid spend
+is tracked.
 
 Free providers and their key variable names (names only, never values):
 

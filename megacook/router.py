@@ -1458,6 +1458,40 @@ class Router:
             "prefix": self.store.prefix_summary(),
             "cache": self.cache.snapshot(),
             "jarvis": jarvis_zc.snapshot(),
+            "paid": self._paid_report(self.store.clock()),
+        }
+
+    def _paid_report(self, now):
+        """Paid-spend field, always populated (0 when no paid spend is tracked).
+
+        Real values are reported when a paid model and the store's spend
+        methods exist; otherwise the field is an explicit zero, never null,
+        so dashboards/CLI consumers can distinguish "£0 proven" from
+        "not reported".
+        """
+        pm = self.paid_model() if hasattr(self, "paid_model") else None
+        # paid_spent_since/paid_spent_total were dropped from Store as dead code;
+        # only report tracked paid spend when both the paid model and store
+        # methods exist.
+        if (pm and hasattr(self.store, "paid_spent_since")
+                and hasattr(self.store, "paid_spent_total")):
+            pcfg = self.cfg.get("paid") or {}
+            day_start, _ = day_window(now, "UTC", "00:00")
+            return {
+                "model": model_key(pm[0], pm[1]["id"]),
+                "daily_usd": pcfg.get("daily_usd"),
+                "lifetime_usd": pcfg.get("lifetime_usd"),
+                "spent_today_usd": round(self.store.paid_spent_since(day_start), 6),
+                "spent_lifetime_usd": round(self.store.paid_spent_total(), 6),
+                "roles": pcfg.get("roles"),
+            }
+        return {
+            "model": None,
+            "daily_usd": 0,
+            "lifetime_usd": 0,
+            "spent_today_usd": 0,
+            "spent_lifetime_usd": 0,
+            "roles": [],
         }
 
     def status_report(self):
@@ -1513,22 +1547,7 @@ class Router:
             "status": auto.get("status") if auto else "autoscaler_not_ticked",
             "last_tick": auto.get("timestamp") if auto else None,
         }
-        pm = self.paid_model() if hasattr(self, "paid_model") else None
-        paid = None
-        # paid_spent_since/paid_spent_total were dropped from Store as dead code;
-        # only report paid spend when both the paid model and store methods exist.
-        if (pm and hasattr(self.store, "paid_spent_since")
-                and hasattr(self.store, "paid_spent_total")):
-            pcfg = self.cfg.get("paid") or {}
-            day_start, _ = day_window(now, "UTC", "00:00")
-            paid = {
-                "model": model_key(pm[0], pm[1]["id"]),
-                "daily_usd": pcfg.get("daily_usd"),
-                "lifetime_usd": pcfg.get("lifetime_usd"),
-                "spent_today_usd": round(self.store.paid_spent_since(day_start), 6),
-                "spent_lifetime_usd": round(self.store.paid_spent_total(), 6),
-                "roles": pcfg.get("roles"),
-            }
+        paid = self._paid_report(now)
         stale_after = (self.cfg.get("nodes") or {}).get("stale_after_seconds", 90)
         nodes = self.store.list_nodes(stale_after=stale_after)
         active_nodes = [n for n in nodes if not n["stale"]]

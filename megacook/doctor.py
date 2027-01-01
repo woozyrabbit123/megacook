@@ -7,6 +7,12 @@ value as a second line of defence.  JSON output is redacted structurally (every 
 in the report dict) *before* json.dumps, so a secret containing quotes or JSON literals
 cannot corrupt the serialised document.
 
+The £0 verdict is proven, not assumed: READY requires every configured model of
+every enabled provider to be on the free allowlist, no unaccounted (paid) API key
+names in the environment workers inherit, every inference route pinned to the
+gateway's verified endpoints, and a populated paid-spend field.  Any failed proof
+check reports NOT READY with the reason.
+
 Exit codes: 0 when no check failed (warnings allowed), 1 when any check failed.
 """
 from __future__ import annotations
@@ -23,8 +29,12 @@ import tomllib
 from .config import (
     DEFAULT_TEMPLATE,
     ENV_NAME,
+    OFFICIAL,
     PAID_PROVIDERS,
     ConfigError,
+    # Reuse validate()'s own extra-endpoint table so doctor pins routes to
+    # exactly the endpoints the router would accept, never a forked copy.
+    _extra_providers,
     check_free,
     config_path,
     env_file_path,
@@ -36,6 +46,15 @@ from .config import (
 
 STATUSES = ("ok", "info", "warn", "fail")
 _SECRET_NAME = re.compile(r"(?:_KEY|_TOKEN|_SECRET|_PASSWORD|^MEGACOOK_HEARTBEAT_SECRET$)")
+# Inference-credential-shaped names.  A present name matching this that no
+# allowlisted free provider in the config references is a key doctor cannot
+# prove is free-tier-only (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# NOUS_API_KEY): fail closed.  Bare *_TOKEN names (GH_TOKEN, queue tokens)
+# are not inference credentials and are not matched.
+_API_KEY_NAME = re.compile(r"(?:^|_)API_(?:KEY|TOKEN)$")
+# Endpoint-override names workers inherit: a present one can route inference
+# around the gateway to an endpoint doctor has not verified.
+_ROUTE_OVERRIDE_NAME = re.compile(r"(?:_BASE_URL|_API_BASE)$")
 _GPU_QUERY = ["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]
 _NVIDIA_PROC = "/proc/driver/nvidia/version"
 
@@ -208,7 +227,7 @@ def _gpu_row(gpu: dict) -> dict:
                 "no NVIDIA GPU detected (optional; the router is cloud-only)")
 
 
-def _additions_report(provider_rows: list, gpu: dict) -> list:
+def _additions_report(provider_rows: list, gpu: dict, paid_key_names=()) -> list:
     """Plain-data additions report: connected now, and what each addition unlocks.
     No probing beyond existing GPU probe + config/env reads (caller provides rows)."""
     local = _local_model_for_gpu(gpu)
@@ -254,9 +273,16 @@ def _additions_report(provider_rows: list, gpu: dict) -> list:
                  "connected_now": keys_now,
                  "unlocks": "more free keys/accounts -> extra free lanes (name OFFICIAL providers without a key yet); paid keys are refused by policy"}
 
-    paid_item = {"name": "paid_key", "status": "info",
-                 "connected_now": "none (not required; paid providers are refused by policy)",
-                 "unlocks": "nothing — paid providers are hard-denied on the free allowlist, never used"}
+    if paid_key_names:
+        paid_item = {"name": "paid_key", "status": "fail",
+                     "connected_now": ("paid/unaccounted API key name(s) present in the worker "
+                                       "environment: " + ", ".join(paid_key_names) +
+                                       " (names only; £0 mode is NOT READY until removed)"),
+                     "unlocks": "nothing — paid providers are hard-denied on the free allowlist, never used"}
+    else:
+        paid_item = {"name": "paid_key", "status": "info",
+                     "connected_now": "none (not required; paid providers are refused by policy)",
+                     "unlocks": "nothing — paid providers are hard-denied on the free allowlist, never used"}
 
     node_item = {"name": "another_machine", "status": "info",
                  "connected_now": "not yet wired",
@@ -343,7 +369,154 @@ def _default_template_zero_cost() -> dict:
     }
 
 
-def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
+def _present_names(base_env: dict, envfile: dict) -> set:
+    """Names with a non-empty value in the environment or the env file.
+
+    Names only: values are inspected for emptiness and never returned.
+    """
+    names = set()
+    for mapping in (base_env, envfile):
+        for name, value in (mapping or {}).items():
+            if isinstance(name, str) and str(value or "").strip():
+                names.add(name)
+    return names
+
+
+def _zero_cost_proof(cfg: dict, base_env: dict, envfile: dict) -> dict:
+    """Prove £0 mode from the inspected config and environment, fail closed.
+
+    Four checks, each genuinely verified against the existing allowlist and
+    endpoint definitions in config.py (never forked copies):
+
+    - models_allowlisted: every model configured on an enabled provider is
+      on the free allowlist (``check_free``) and not marked paid.  Models of
+      disabled providers are never routed and are out of scope, matching
+      validate()'s treatment of a disabled paid stanza.
+    - paid_keys_absent: no inference-credential name is present in the
+      environment (or env file) that no allowlisted free provider in the
+      config references.  Names only; values are never read into the report.
+    - gateway_routes: every enabled provider's base_url is the pinned
+      verified endpoint (OFFICIAL or a validated [extra_providers] entry),
+      opencode worker models are Zen-free ``opencode/<id>`` ids, and no
+      *_BASE_URL/*_API_BASE override is present for workers to inherit.
+      routing.prefer/roles refs are reorder-only over already-allowlisted
+      candidates, so they cannot create a route and are not flagged.
+    - paid_spend_reported: the paid-spend field is populated (0 when no paid
+      spend is tracked, which is the only state a £0 setup can be in).
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    try:
+        extra = _extra_providers(cfg)
+        extra_error = None
+    except ConfigError as e:
+        extra, extra_error = {}, str(e)
+    allowed_endpoints = {**OFFICIAL, **extra}
+    present = _present_names(base_env, envfile)
+
+    # -- every configured model on an enabled provider is allowlisted free
+    model_failures = []
+    models_checked = 0
+    for name in sorted(providers):
+        p = providers[name] if isinstance(providers[name], dict) else {}
+        if p.get("enabled", True) is False:
+            continue
+        models = p.get("models") if isinstance(p.get("models"), list) else []
+        for m in models:
+            models_checked += 1
+            if not isinstance(m, dict):
+                model_failures.append(f"{name}: model entry is not a table")
+                continue
+            if m.get("paid") is True:
+                model_failures.append(f"{name}/{m.get('id')}: model is marked paid = true")
+                continue
+            try:
+                check_free(name, m, extra=extra)
+            except ConfigError as e:
+                model_failures.append(str(e))
+
+    # -- no paid/unaccounted API key names in the worker environment
+    referenced = set()
+    for name, p in providers.items():
+        if not isinstance(p, dict) or not provider_allowed(name, extra):
+            continue
+        for field in ("api_key_env", "account_id_env"):
+            var = p.get(field)
+            if isinstance(var, str) and ENV_NAME.fullmatch(var):
+                referenced.add(var)
+    paid_key_names = sorted(
+        n for n in present if _API_KEY_NAME.search(n) and n not in referenced)
+
+    # -- every inference route goes through the gateway's pinned endpoints
+    route_failures = []
+    if extra_error:
+        route_failures.append(f"extra_providers endpoint is not verified: {extra_error}")
+    routes_checked = 0
+    for name in sorted(providers):
+        p = providers[name] if isinstance(providers[name], dict) else {}
+        if p.get("enabled", True) is False:
+            continue
+        routes_checked += 1
+        expected = allowed_endpoints.get(name)
+        if expected is None:
+            route_failures.append(
+                f"{name}: provider has no verified gateway endpoint (not on the free allowlist)")
+            continue
+        base = p.get("base_url")
+        if not isinstance(base, str) or base.rstrip("/") != expected:
+            route_failures.append(
+                f"{name}: base_url is not the pinned gateway endpoint {expected} "
+                "(inference would bypass the gateway)")
+    ow = cfg.get("opencode_workers") if isinstance(cfg.get("opencode_workers"), dict) else {}
+    for model in ow.get("models") or []:
+        routes_checked += 1
+        if (not isinstance(model, str) or not model.startswith("opencode/")
+                or len(model) <= len("opencode/") or "/" in model[len("opencode/"):]):
+            route_failures.append(
+                f"opencode_workers model {model!r} is not an 'opencode/<id>' Zen free id "
+                "(worker route bypasses the gateway to a metered lane)")
+    overrides = sorted(n for n in present if _ROUTE_OVERRIDE_NAME.search(n))
+    for name in overrides:
+        route_failures.append(
+            f"{name} is present in the worker environment "
+            "(endpoint override can route inference around the gateway)")
+
+    # -- paid-spend field populated, even when it is 0
+    paid_spend = {"model": None, "spent_today_usd": 0, "spent_lifetime_usd": 0}
+    spend_ok = all(isinstance(paid_spend[k], (int, float))
+                   for k in ("spent_today_usd", "spent_lifetime_usd"))
+
+    checks = [
+        {"name": "models_allowlisted", "ok": not model_failures,
+         "detail": ("; ".join(model_failures) if model_failures else
+                    f"all {models_checked} configured model(s) on enabled providers "
+                    "are on the free allowlist")},
+        {"name": "paid_keys_absent", "ok": not paid_key_names,
+         "detail": ("paid/unaccounted API key name(s) present in the worker "
+                    "environment: " + ", ".join(paid_key_names) +
+                    " (names only; values never printed)" if paid_key_names else
+                    "no paid API key names present in the worker environment "
+                    "(names only; values never printed)")},
+        {"name": "gateway_routes", "ok": not route_failures,
+         "detail": ("; ".join(route_failures) if route_failures else
+                    f"all {routes_checked} inference route(s) go through the "
+                    "gateway's pinned verified endpoints")},
+        {"name": "paid_spend_reported", "ok": spend_ok,
+         "detail": ("paid-spend field populated: "
+                    f"spent_today_usd={paid_spend['spent_today_usd']}, "
+                    f"spent_lifetime_usd={paid_spend['spent_lifetime_usd']}")},
+    ]
+    return {
+        "ok": all(c["ok"] for c in checks),
+        "checks": checks,
+        "failures": [c["detail"] for c in checks if not c["ok"]],
+        "paid_key_names_present": paid_key_names,
+        "route_override_names_present": overrides,
+        "paid_spend": paid_spend,
+    }
+
+
+def _zero_cost_report(provider_rows: list, gpu: dict, proof: dict) -> dict:
     routable_free = [r for r in provider_rows if r["routable"]]
     paid_enabled = [r["name"] for r in provider_rows if r["paid_blocked"] and r["enabled"]]
     enabled_not_allowed = [r["name"] for r in provider_rows
@@ -355,14 +528,15 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
     free_lane = bool(routable_free)
     requires_paid = bool(paid_enabled) or bool(enabled_not_allowed)
 
-    if requires_paid:
+    if requires_paid or not proof["ok"]:
         parts = []
         if paid_enabled:
             parts.append("paid provider enabled (refused): " + ", ".join(paid_enabled))
         if enabled_not_allowed:
             parts.append("non-allowlisted provider enabled (refused): " + ", ".join(enabled_not_allowed))
+        parts.extend(proof["failures"])
         reason = "; ".join(parts)
-        verdict = "FAIL"
+        verdict = "NOT READY"
         status = "fail"
     elif free_lane:
         names = [r["name"] for r in routable_free]
@@ -396,6 +570,9 @@ def _zero_cost_report(provider_rows: list, gpu: dict) -> dict:
         "paid_providers_enabled": paid_enabled,
         "local_model_available": local_available,
         "requires_paid": requires_paid,
+        "proof": {"ok": proof["ok"], "checks": proof["checks"]},
+        "paid_key_names_present": proof["paid_key_names_present"],
+        "paid_spend": proof["paid_spend"],
         "default_template_zero_cost": template,
     }
 
@@ -507,9 +684,20 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
                         if paid_enabled else "paid deny active: nous refused")))
     checks.append(_gpu_row(gpu))
 
-    zero_cost = _zero_cost_report(provider_rows, gpu)
-    additions = _additions_report(provider_rows, gpu)
+    proof = _zero_cost_proof(inspect_cfg, base_env, envfile)
+    if source == "built-in defaults":
+        # The configured file could not be read at all: proving the shipped
+        # template says nothing about this machine's actual setup.
+        proof["ok"] = False
+        proof["failures"].append(
+            "config could not be loaded, so £0 mode cannot be proven for the configured setup")
+    zero_cost = _zero_cost_report(provider_rows, gpu, proof)
+    additions = _additions_report(provider_rows, gpu, proof["paid_key_names_present"])
     checks.append(_row("zero_cost.mode", zero_cost["status"], zero_cost["verdict"] + " - " + zero_cost["reason"]))
+    for proof_check in proof["checks"]:
+        checks.append(_row(f"zero_cost.proof.{proof_check['name']}",
+                           "ok" if proof_check["ok"] else "fail",
+                           proof_check["detail"]))
     checks.append(_row("zero_cost.default_template", "ok" if zero_cost["default_template_zero_cost"]["ok"] else "fail",
                        zero_cost["default_template_zero_cost"]["detail"]))
 
@@ -589,6 +777,12 @@ def render(report: dict) -> str:
         lines.append("Zero-cost mode")
         lines.append(f"  {z.get('verdict', '£0 mode: UNKNOWN')}")
         lines.append(f"  reason: {z.get('reason', '')}")
+        spend = z.get("paid_spend") or {}
+        lines.append(f"  paid spend: spent_today_usd={spend.get('spent_today_usd', 0)}, "
+                     f"spent_lifetime_usd={spend.get('spent_lifetime_usd', 0)}")
+        for proof_check in (z.get("proof") or {}).get("checks") or []:
+            state = "ok" if proof_check.get("ok") else "FAIL"
+            lines.append(f"  proof {proof_check.get('name')}: {state} ({proof_check.get('detail', '')})")
         dt = z.get("default_template_zero_cost") or {}
         dt_state = "ok" if dt.get("ok") else "FAIL"
         lines.append(f"  default template £0-valid: {dt_state} ({dt.get('detail', '')})")

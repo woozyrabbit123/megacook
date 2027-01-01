@@ -459,6 +459,51 @@ def test_parse_reset_out_of_window_ignored_counts_kept():
     assert parsed == {"remaining_requests": 5}
 
 
+def test_parse_reset_overlong_value_ignored_counts_kept():
+    # A reset value longer than any legitimate format is ignored before the
+    # duration regex runs: unitless digit strings otherwise backtrack
+    # quadratically in that regex ('9' * 10000 took seconds), and a hostile
+    # or broken upstream controls this header. The zero-padded and repeated
+    # forms below would parse to an in-window reset without the bound, so
+    # they pin it deterministically, without relying on timing alone.
+    for value in ("0" * 100 + str(int(NOW + 60)), "0" * 100 + "60s",
+                  "1s" * 100):
+        assert parse_rate_limit_headers(
+            "groq", {"x-ratelimit-reset": value}, NOW) is None
+    start = time.perf_counter()
+    parsed = parse_rate_limit_headers(
+        "groq", {"x-ratelimit-remaining": "5",
+                 "x-ratelimit-reset": "9" * 10000}, NOW)
+    elapsed = time.perf_counter() - start
+    assert parsed == {"remaining_requests": 5}
+    assert elapsed < 2.0, f"overlong reset took {elapsed:.2f}s"
+
+
+def test_parse_reset_legitimate_formats_still_parse():
+    cases = [
+        ("2m59.56s", NOW + 179.56),        # Groq composite duration
+        ("1h30m", NOW + 5400),
+        ("500ms", NOW + 0.5),
+        ("2m 59.56s", NOW + 179.56),       # space between duration parts
+        ("60", NOW + 60),                  # plain delta seconds
+        ("60.5", NOW + 60.5),
+        ("+60", NOW + 60),
+        ("1e2", NOW + 100),
+        (str(int(NOW + 3600)), NOW + 3600),            # epoch seconds
+        (str(int((NOW + 3600) * 1000)), NOW + 3600),  # epoch milliseconds
+        ("0" * 62 + "60", NOW + 60),       # exactly at the length bound
+        (" " * 100 + "60" + " " * 100, NOW + 60),  # padding is stripped first
+    ]
+    for value, expected in cases:
+        parsed = parse_rate_limit_headers(
+            "groq", {"x-ratelimit-reset": value}, NOW)
+        assert parsed is not None, value
+        assert parsed["reset_at"] == pytest.approx(expected), value
+    # One character past the bound is ignored, even if it would parse.
+    assert parse_rate_limit_headers(
+        "groq", {"x-ratelimit-reset": "0" * 63 + "60"}, NOW) is None
+
+
 def test_header_persistence_whole_row_replace_and_shared_pool(cfg, store, clock):
     store.record_rate_limit_headers(
         "groq", GROQ, {"remaining_requests": 1, "limit_requests": 100,

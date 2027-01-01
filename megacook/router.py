@@ -155,6 +155,10 @@ _RL_ALIASES = {
 _RL_RESET = ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens",
              "x-ratelimit-reset", "ratelimit-reset")
 _RL_DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+# Longest legitimate reset value, with generous headroom: epoch milliseconds
+# are 13 digits, a composite duration ("191h59m59.999s") is well under 20
+# characters, and sign/fraction/spaces/leading zeros still fit easily.
+_RL_RESET_MAX_LEN = 64
 
 
 def _bounded_count(value):
@@ -185,6 +189,12 @@ def _reset_at(value, now):
         # like every other unusable reset value instead of raising raw.
         return None
     if not text:
+        return None
+    if len(text) > _RL_RESET_MAX_LEN:
+        # Bound before the duration regex: on a long unitless digit string
+        # it backtracks quadratically ('9' * 10000 took seconds), and this
+        # header is upstream-controlled. Overlong is malformed, ignore it
+        # like every other unusable reset value.
         return None
     reset = None
     parts = _RL_DURATION.findall(text)

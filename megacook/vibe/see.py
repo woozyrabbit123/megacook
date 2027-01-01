@@ -20,17 +20,26 @@ Command line (capture + optional review against a spec)::
     python -m megacook.vibe.see --url http://127.0.0.1:8000 --out shots \\
         --spec spec.md --flow flow.json
 
+An existing ``see-report.json`` can also be summarised offline -- no browser,
+no model, no writes, and no page text / screenshot paths / URL credentials
+echoed back (counts and verdict metadata only)::
+
+    python -m megacook.vibe.see --report shots/see-report.json [--json]
+
 Exit codes: 0 = PASS, 1 = FAIL, 2 = UNVERIFIED or an SEE error.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 class SeeError(RuntimeError):
@@ -53,6 +62,18 @@ _SELECTOR_OPS = ("click", "fill", "select", "press", "expect_visible")
 SEVERITIES = ("blocker", "major", "minor")
 
 MAX_STRUCTURE_CHARS = 6000
+
+# Offline report summary bounds: a real see-report.json is well under this,
+# and summarising must never walk an unbounded crafted structure.
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_SUMMARY_ITEMS = 10000
+_MAX_FAILED_STEPS_SHOWN = 50
+_KNOWN_VIEWPORT_KEYS = ("desktop", "mobile", "desktop_after", "mobile_after")
+_KNOWN_ISSUE_KINDS = (
+    "flow_step_failed", "page_error", "console_error", "request_failed",
+    "horizontal_overflow", "text_clipped", "control_covered",
+    "offscreen_control", "offscreen_text", "offscreen_element", "low_contrast",
+)
 
 
 def validate_flow(flow) -> list[dict]:
@@ -400,6 +421,301 @@ def deterministic_issues(viewports: dict, flow_results: dict, console_errors: li
     return issues
 
 
+# ---------------------------------------------------------------------------
+# Offline report summary.  A captured report is evidence a human or a later
+# pipeline stage may need to re-check long after the browser is gone, but the
+# raw file carries page text, screenshot paths and a credentialed URL.
+# summarize_report() therefore emits verdict metadata and counts only: no
+# page text, titles, headings, selectors, error strings, issue details,
+# screenshot/report paths, or URL userinfo/query/fragment ever leave it.
+# Crafted strings in allowlisted fields are bucketed as "other", never echoed.
+# ---------------------------------------------------------------------------
+
+def _redacted_url(url) -> str | None:
+    if not isinstance(url, str) or not url or len(url) > 4096:
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme == "file":
+        return "file://"
+    if scheme not in ("http", "https", "ws", "wss"):
+        return None
+    host = (parts.hostname or "").lower()
+    if not host or len(host) > 253 or not re.fullmatch(r"[a-z0-9._:\-]+", host):
+        return None
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    return f"{scheme}://{host}" + (f":{port}" if port else "")
+
+
+def _bounded_list(report: dict, key: str) -> list:
+    value = report.get(key, [])
+    if not isinstance(value, list):
+        raise SeeError(f"corrupt SEE report: {key!r} must be a list")
+    return value
+
+
+def _bounded_dict(report: dict, key: str) -> dict:
+    value = report.get(key, {})
+    if not isinstance(value, dict):
+        raise SeeError(f"corrupt SEE report: {key!r} must be an object")
+    return value
+
+
+def summarize_report(report) -> dict:
+    """Return a redacted, counts-only summary of a captured SEE report.
+
+    Pure and read-only.  Corrupt state fails closed with :class:`SeeError`;
+    a stored ``PASS`` contradicted by blocking evidence in the same report
+    (or by evidence too large to inspect in full) is reported as an
+    effective ``FAIL`` with ``consistent`` false, never as a pass.
+    """
+    if not isinstance(report, dict):
+        raise SeeError("corrupt SEE report: top level must be an object")
+    if report.get("stage", "see") != "see":
+        raise SeeError("corrupt SEE report: stage is not 'see'")
+    verdict = report.get("deterministic_verdict")
+    if verdict not in ("PASS", "FAIL"):
+        raise SeeError("corrupt SEE report: deterministic_verdict must be PASS or FAIL")
+
+    truncated = False
+
+    issues = _bounded_list(report, "issues")
+    if len(issues) > MAX_SUMMARY_ITEMS:
+        truncated = True
+    by_severity = {"blocker": 0, "major": 0, "minor": 0, "other": 0}
+    by_kind: dict[str, int] = {}
+    for issue in issues[:MAX_SUMMARY_ITEMS]:
+        if not isinstance(issue, dict):
+            raise SeeError("corrupt SEE report: each issue must be an object")
+        severity = issue.get("severity")
+        by_severity[severity if severity in SEVERITIES else "other"] += 1
+        kind = issue.get("kind")
+        kind = kind if kind in _KNOWN_ISSUE_KINDS else "other"
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+
+    flow = _bounded_dict(report, "flow")
+    flow_run = flow_failed = 0
+    failed_steps = []
+    for vp in sorted(flow, key=str):
+        steps = flow[vp]
+        if not isinstance(steps, list):
+            raise SeeError("corrupt SEE report: flow steps must be a list")
+        if len(steps) > MAX_SUMMARY_ITEMS:
+            truncated = True
+        for step in steps[:MAX_SUMMARY_ITEMS]:
+            if not isinstance(step, dict):
+                raise SeeError("corrupt SEE report: each flow step must be an object")
+            flow_run += 1
+            if step.get("ok") is not True:
+                flow_failed += 1
+                if len(failed_steps) < _MAX_FAILED_STEPS_SHOWN:
+                    index = step.get("index")
+                    failed_steps.append({
+                        "viewport": vp if vp in _KNOWN_VIEWPORT_KEYS else "other",
+                        "index": index if isinstance(index, int)
+                        and not isinstance(index, bool) and 0 <= index <= MAX_SUMMARY_ITEMS
+                        else None,
+                        "op": step.get("op") if step.get("op") in FLOW_OPS else "other",
+                    })
+
+    console_errors = len(_bounded_list(report, "console_errors"))
+    console_warnings = len(_bounded_list(report, "console_warnings"))
+    page_errors = len(_bounded_list(report, "page_errors"))
+
+    failed = _bounded_list(report, "failed_requests")
+    if len(failed) > MAX_SUMMARY_ITEMS:
+        truncated = True
+    statuses: dict[str, int] = {}
+    for req in failed[:MAX_SUMMARY_ITEMS]:
+        if not isinstance(req, dict):
+            raise SeeError("corrupt SEE report: each failed request must be an object")
+        status = req.get("status")
+        key = (str(status) if isinstance(status, int)
+               and not isinstance(status, bool) and 100 <= status <= 599 else "other")
+        statuses[key] = statuses.get(key, 0) + 1
+
+    structure = _bounded_dict(report, "structure")
+    structure_summary = {}
+    for vp in _KNOWN_VIEWPORT_KEYS:
+        if vp not in structure:
+            continue
+        entry = structure[vp]
+        if not isinstance(entry, dict):
+            raise SeeError("corrupt SEE report: structure entries must be objects")
+        row = {}
+        for key in ("headings", "controls", "clipped", "covered",
+                    "offscreen", "low_contrast"):
+            value = entry.get(key, [])
+            if not isinstance(value, list):
+                raise SeeError(f"corrupt SEE report: structure {key!r} must be a list")
+            row[key] = min(len(value), MAX_SUMMARY_ITEMS)
+        document = entry.get("document", {})
+        if not isinstance(document, dict):
+            raise SeeError("corrupt SEE report: structure document must be an object")
+        row["horizontal_overflow"] = document.get("horizontal_overflow") is True
+        structure_summary[vp] = row
+    if any(vp not in _KNOWN_VIEWPORT_KEYS for vp in structure):
+        truncated = True  # unrecognised evidence we will not echo or trust
+
+    screenshots = _bounded_dict(report, "screenshots")
+    viewports = _bounded_dict(report, "viewports")
+    viewport_summary = {}
+    for vp in ("desktop", "mobile"):
+        spec = viewports.get(vp)
+        if isinstance(spec, dict):
+            dims = {}
+            for key in ("width", "height"):
+                value = spec.get(key)
+                dims[key] = (value if isinstance(value, int)
+                             and not isinstance(value, bool) and 0 < value <= 100000
+                             else None)
+            viewport_summary[vp] = dims
+
+    generated_at = report.get("generated_at")
+    if not (isinstance(generated_at, str)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", generated_at)):
+        generated_at = None
+    version = report.get("playwright_version")
+    if not (isinstance(version, str)
+            and re.fullmatch(r"[0-9][0-9A-Za-z.+\-]{0,31}", version)):
+        version = None
+
+    evidence_fail = bool(
+        by_severity["blocker"] or by_severity["major"] or by_severity["other"]
+        or flow_failed or console_errors or page_errors or failed)
+    consistent = (verdict == "FAIL") == evidence_fail and not truncated
+    effective = "FAIL" if verdict == "FAIL" or evidence_fail or truncated else "PASS"
+    if verdict == "FAIL" and not evidence_fail:
+        consistent = False
+
+    return {
+        "stage": "see",
+        "verdict": verdict,
+        "effective_verdict": effective,
+        "consistent": consistent,
+        "url": _redacted_url(report.get("url")),
+        "generated_at": generated_at,
+        "playwright_version": version,
+        "viewports": viewport_summary,
+        "screenshots": {
+            "count": len(screenshots),
+            "viewports": [vp for vp in _KNOWN_VIEWPORT_KEYS if vp in screenshots],
+        },
+        "flow": {"run": flow_run, "failed": flow_failed,
+                 "failed_steps": failed_steps},
+        "console_errors": console_errors,
+        "console_warnings": console_warnings,
+        "page_errors": page_errors,
+        "failed_requests": {"count": len(failed), "statuses": statuses},
+        "structure": structure_summary,
+        "issues": {
+            "total": min(len(issues), MAX_SUMMARY_ITEMS),
+            "by_severity": by_severity,
+            "by_kind": by_kind,
+            "truncated": truncated,
+        },
+    }
+
+
+def load_report(path) -> dict:
+    """Load a ``see-report.json`` read-only, bounded and fail-closed.
+
+    Refuses symlinks, FIFOs/devices/directories and oversize files (opening
+    a FIFO would block), duplicate JSON keys and non-finite constants.
+    Writes nothing.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, TypeError, ValueError) as e:
+        raise SeeError(f"could not read SEE report {path}: {e}") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SeeError(f"SEE report {path} is not a regular file")
+        if info.st_size > MAX_REPORT_BYTES:
+            raise SeeError(f"SEE report {path} exceeds {MAX_REPORT_BYTES} bytes")
+        chunks, total = [], 0
+        while total <= MAX_REPORT_BYTES:
+            chunk = os.read(fd, min(65536, MAX_REPORT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_REPORT_BYTES:
+            raise SeeError(f"SEE report {path} exceeds {MAX_REPORT_BYTES} bytes")
+    except OSError as e:
+        raise SeeError(f"could not read SEE report {path}: {e}") from e
+    finally:
+        os.close(fd)
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise SeeError(f"corrupt SEE report {path}: duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise SeeError(f"corrupt SEE report {path}: non-finite constant {name}")
+
+    try:
+        report = json.loads(b"".join(chunks).decode("utf-8"),
+                            object_pairs_hook=no_duplicates,
+                            parse_constant=no_constants)
+    except SeeError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise SeeError(f"could not parse SEE report {path}: {e}") from e
+    # The C JSON scanner tolerates nesting deep enough to blow the stack of
+    # anything that later walks the report recursively; bound it explicitly
+    # (iteratively, so the check itself cannot recurse).
+    stack, nodes = [(report, 0)], 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if depth > 64 or nodes > 2_000_000:
+            raise SeeError(f"corrupt SEE report {path}: nesting or size too deep")
+        if isinstance(node, dict):
+            stack.extend((value, depth + 1) for value in node.values())
+        elif isinstance(node, list):
+            stack.extend((value, depth + 1) for value in node)
+    summarize_report(report)  # validate shape/verdict; corrupt state fails closed
+    return report
+
+
+def format_report_summary(summary: dict) -> str:
+    """Human-readable lines for a :func:`summarize_report` summary."""
+    issues = summary["issues"]["by_severity"]
+    lines = [
+        f"SEE {summary['effective_verdict']}: {summary['url'] or '(url withheld)'}",
+        f"  stored verdict: {summary['verdict']}"
+        + ("" if summary["consistent"] else " (inconsistent with its evidence)"),
+        f"  screenshots: {summary['screenshots']['count']} "
+        f"({', '.join(summary['screenshots']['viewports']) or 'none'})",
+        f"  flow steps: {summary['flow']['run']} run, {summary['flow']['failed']} failed",
+        f"  console errors: {summary['console_errors']}, "
+        f"page errors: {summary['page_errors']}, "
+        f"failed requests: {summary['failed_requests']['count']}",
+        f"  issues: {summary['issues']['total']} "
+        f"(blocker {issues['blocker']}, major {issues['major']}, "
+        f"minor {issues['minor']}, other {issues['other']})"
+        + (" [truncated]" if summary["issues"]["truncated"] else ""),
+    ]
+    for vp, row in summary["structure"].items():
+        lines.append(
+            f"  {vp}: {row['headings']} headings, {row['controls']} controls, "
+            f"{row['clipped']} clipped, {row['covered']} covered, "
+            f"{row['offscreen']} offscreen, {row['low_contrast']} low-contrast, "
+            f"horizontal_overflow={row['horizontal_overflow']}")
+    return "\n".join(lines)
+
+
 def capture(url: str, out_dir, flow=None, *, viewports=None, wait_ms: int = 200,
             timeout_ms: int = 20000, full_page: bool = True) -> dict:
     """Open ``url`` in headless Chromium and return the SEE evidence report.
@@ -573,8 +889,11 @@ def main(argv=None) -> int:
         prog="python -m megacook.vibe.see",
         description="SEE stage: headless screenshots (desktop+mobile), main-flow click-through, "
                     "console errors and a spec review of the screenshots.")
-    parser.add_argument("--url", required=True, help="page URL (http:// or file://)")
-    parser.add_argument("--out", required=True, help="directory for screenshots and see-report.json")
+    parser.add_argument("--url", help="page URL (http:// or file://)")
+    parser.add_argument("--out", help="directory for screenshots and see-report.json")
+    parser.add_argument("--report",
+                        help="existing see-report.json to summarise offline "
+                             "(no browser, model or writes; counts only)")
     parser.add_argument("--flow", help="JSON file with the main-flow step list")
     parser.add_argument("--spec", help="spec.md; when given the screenshots are reviewed against it")
     parser.add_argument("--no-vision", action="store_true",
@@ -586,6 +905,25 @@ def main(argv=None) -> int:
     parser.add_argument("--router-url", default="http://127.0.0.1:8787")
     parser.add_argument("--json", action="store_true", help="print the full JSON results")
     args = parser.parse_args(argv)
+
+    if args.report:
+        if args.url or args.out or args.flow or args.spec:
+            print("SEE ERROR: --report is offline and cannot be combined with "
+                  "--url/--out/--flow/--spec", file=sys.stderr)
+            return 2
+        try:
+            summary = summarize_report(load_report(args.report))
+        except SeeError as e:
+            print(f"SEE ERROR: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, indent=2) if args.json
+              else format_report_summary(summary))
+        return 0 if summary["effective_verdict"] == "PASS" else 1
+
+    if not args.url or not args.out:
+        print("SEE ERROR: --url and --out are required unless --report is given",
+              file=sys.stderr)
+        return 2
 
     try:
         flow = _flow_from_file(args.flow) if args.flow else None

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import copy
 import ipaddress
+import json
 import math
 import os
 import re
 import socket
 import stat
+import sys
 import tomllib
 import urllib.parse
 from pathlib import Path
@@ -1092,3 +1095,94 @@ def state_dir(cfg) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigError("server.state_dir must be a non-empty path string")
     return Path(raw).expanduser()
+
+
+def config_summary(cfg) -> dict:
+    """Effective setup at a glance, with no secret values ever included.
+
+    Only provider names, enabled flags, model ids and non-secret server /
+    feature settings are reported; credential fields and env values are
+    never read into the summary.
+    """
+    if not isinstance(cfg, dict):
+        raise ConfigError("config must be a table")
+    raw_providers = cfg.get("providers")
+    providers = []
+    for name, spec in sorted(
+            (raw_providers if isinstance(raw_providers, dict) else {}).items(),
+            key=lambda item: str(item[0])):
+        if not isinstance(spec, dict):
+            continue
+        raw_models = spec.get("models")
+        models = [m.get("id") for m in
+                  (raw_models if isinstance(raw_models, list) else [])
+                  if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        # Only a real bool counts: a junk "false"/1 must not report a
+        # provider as enabled (validate() rejects these on the load path,
+        # but the summary must stay truthful for any mapping handed to it).
+        enabled = spec.get("enabled", True)
+        providers.append({
+            "name": name if isinstance(name, str) else str(name),
+            "enabled": enabled if isinstance(enabled, bool) else False,
+            "models": models,
+        })
+    def _section(name):
+        value = cfg.get(name)
+        return value if isinstance(value, dict) else {}
+    def _str_or_none(value):
+        return value if isinstance(value, str) else None
+    def _int_or_none(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+    server = _section("server")
+    cache_enabled = _section("cache").get("enabled", False)
+    return {
+        "server": {
+            "host": _str_or_none(server.get("host")),
+            "port": _int_or_none(server.get("port")),
+            "state_dir": _str_or_none(server.get("state_dir")),
+        },
+        "providers": providers,
+        "enabled_providers": [p["name"] for p in providers if p["enabled"]],
+        "cache_enabled": cache_enabled if isinstance(cache_enabled, bool) else False,
+        "backup_keep": _int_or_none(_section("backup").get("keep")),
+        "kill_switch_path": _str_or_none(
+            _section("security").get("kill_switch_path")),
+    }
+
+
+def render_config_summary(summary: dict) -> str:
+    server = summary["server"]
+    lines = [f"server {server['host']}:{server['port']} state_dir={server['state_dir']}"]
+    for provider in summary["providers"]:
+        state = "enabled" if provider["enabled"] else "disabled"
+        lines.append(f"  {provider['name']} [{state}] models={len(provider['models'])}")
+    lines.append(f"cache_enabled={summary['cache_enabled']} backup_keep={summary['backup_keep']}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python3 -m megacook.config",
+        description="Show the effective megacook config (no secrets).")
+    sub = ap.add_subparsers(dest="command", required=True)
+    show = sub.add_parser("show", help="show effective providers/server setup")
+    show.add_argument("--config", default=None, help="config.toml path")
+    show.add_argument("--json", action="store_true", help="print JSON")
+    args = ap.parse_args(argv)
+    try:
+        summary = config_summary(load(args.config))
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"config: {exc}", file=sys.stderr)
+        return 1
+    try:
+        if args.json:
+            print(json.dumps(summary, indent=1, sort_keys=True))
+        else:
+            print(render_config_summary(summary))
+    except BrokenPipeError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import urllib.request
 from pathlib import Path
 
@@ -35,18 +36,60 @@ Reply with ONLY JSON:
 
 EXIT_CODES = {"pass": 0, "warn": 10, "block": 20}
 
+# The env file holds a handful of API keys and a gate reply is a short JSON
+# verdict; anything larger is corrupt or planted, and reading it unbounded
+# would let it OOM the caller.
+MAX_ENV_BYTES = 64 * 1024
+MAX_REPLY_CHARS = 256 * 1024
+_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+
 
 def load_env(path: Path = ENV_PATH) -> dict:
-    env = {}
+    """Read API keys from the env file, failing closed to ``{}``.
+
+    A planted symlink/FIFO/device, a hardlinked or oversized file, non-UTF-8
+    content or a duplicate key (which credential wins would be ambiguous)
+    yields no credentials at all, so the gate blocks instead of sending a
+    key read from somewhere it was never configured to trust.
+    """
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    except (OSError, UnicodeDecodeError):
-        pass
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, TypeError, ValueError):
+        return {}
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 \
+                or info.st_size > MAX_ENV_BYTES:
+            return {}
+        chunks, remaining = [], MAX_ENV_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return {}
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_ENV_BYTES:
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    env = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k in env:
+            return {}
+        env[k] = v.strip().strip('"').strip("'")
     return env
 
 
@@ -55,11 +98,14 @@ def get_env(name: str, env: dict | None = None) -> str:
     hermetic and cannot be skewed by keys in the process environment); only
     with env=None does the process environment win over the config file."""
     if env is not None:
-        return (env.get(name) or "").strip()
+        value = env.get(name) if isinstance(env, dict) else None
+        return value.strip() if isinstance(value, str) else ""
     v = os.environ.get(name, "").strip()
     if v:
         return v
-    return (load_env() or {}).get(name, "").strip()
+    loaded = load_env()
+    value = loaded.get(name, "") if isinstance(loaded, dict) else ""
+    return value.strip() if isinstance(value, str) else ""
 
 
 def attempts(env: dict | None = None) -> list:
@@ -70,7 +116,8 @@ def attempts(env: dict | None = None) -> list:
     if get_env("NVIDIA_API_KEY", env):
         out += [("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"),
                 ("nvidia", "qwen/qwen4-35b-a3b")]
-    if get_env("CLOUDFLARE_API_TOKEN", env) and get_env("CLOUDFLARE_ACCOUNT_ID", env):
+    if get_env("CLOUDFLARE_API_TOKEN", env) \
+            and _ACCOUNT_ID.match(get_env("CLOUDFLARE_ACCOUNT_ID", env)):
         out += [("cloudflare", "@cf/openai/gpt-oss-120b"),
                 ("cloudflare", "@cf/openai/gpt-oss-20b")]
     return out
@@ -84,7 +131,12 @@ def post_json(url: str, key: str, payload: dict, timeout: int = 120) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+        raw = resp.read(MAX_REPLY_CHARS + 1)
+    if len(raw) > MAX_REPLY_CHARS:
+        raise ValueError("provider reply exceeds size cap")
+    return json.loads(raw.decode("utf-8"),
+                      object_pairs_hook=_no_duplicates,
+                      parse_constant=_reject_constant)
 
 
 def _message(provider: str, model: str, messages: list, env: dict | None) -> str:
@@ -101,10 +153,25 @@ def _message(provider: str, model: str, messages: list, env: dict | None) -> str
         msg = data["choices"][0]["message"]
     else:
         acct = get_env("CLOUDFLARE_ACCOUNT_ID", env)
+        if not _ACCOUNT_ID.match(acct):
+            raise ValueError("invalid Cloudflare account id")
         url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
         data = post_json(url, get_env("CLOUDFLARE_API_TOKEN", env), payload)
         msg = data["result"]["choices"][0]["message"]
     return (msg.get("content") or "").strip()
+
+
+def _no_duplicates(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        data[key] = value
+    return data
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite JSON constant {name}")
 
 
 _SEVERITIES = ("high", "medium", "low")
@@ -118,13 +185,20 @@ def parse_verdict(text: str) -> dict:
     ``warn``) that carries a high-severity finding, a ``pass`` with a medium
     finding, a non-list ``findings`` value silently dropped to ``[]``, or a
     finding with an unknown severity must never wave a checkpoint through."""
+    if not isinstance(text, str) or len(text) > MAX_REPLY_CHARS:
+        raise ValueError("gate reply must be a bounded string")
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         raise ValueError("no JSON in gate reply")
-    obj = json.loads(m.group(0))
+    try:
+        obj = json.loads(m.group(0), object_pairs_hook=_no_duplicates,
+                         parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("gate reply JSON is nested too deeply") from exc
     if not isinstance(obj, dict):
         raise ValueError("gate reply must be a JSON object")
-    verdict = str(obj.get("verdict", "")).lower().strip()
+    raw_verdict = obj.get("verdict", "")
+    verdict = raw_verdict.lower().strip() if isinstance(raw_verdict, str) else ""
     if verdict not in ("pass", "warn", "block"):
         raise ValueError(f"bad verdict {verdict!r}")
     reason = obj.get("reason")
@@ -160,6 +234,9 @@ def parse_verdict(text: str) -> dict:
 
 def check(kind: str, text: str, env: dict | None = None) -> dict:
     """Return the gate verdict.  A gate that cannot run fails closed ('block')."""
+    if not isinstance(kind, str) or not isinstance(text, str):
+        return {"verdict": "block", "reason": "gate input must be text",
+                "findings": [], "model": None}
     routes = attempts(env)
     if not routes:
         return {"verdict": "block", "reason": "no free gpt-oss route configured",

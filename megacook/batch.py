@@ -1061,3 +1061,129 @@ def resume_batch(state_dir, client, **kwargs) -> dict:
                             state_dir=state_dir,
                             target_language=manifest.get("target_language"), **kwargs)
     raise BatchError("checkpoint does not describe a resumable batch")
+
+
+
+def _plan_display_id(key, kind) -> str:
+    """Operator-facing id for an order entry (which is a results key).
+
+    Run batches store order as ``_record_key(id)`` (JSON-encoded), document
+    batches as raw chunk/reduce keys.  Decode the former; never echo
+    control characters or unbounded text from a planted checkpoint.
+    """
+    value = key
+    if kind == "run" and isinstance(key, str):
+        try:
+            decoded = json.loads(key)
+        except ValueError:
+            decoded = key
+        if isinstance(decoded, (str, int)) and not isinstance(decoded, bool):
+            value = decoded
+    text = str(value)[:MAX_ID_CHARS]
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def resume_plan(state_dir, limit=100) -> dict:
+    """Read-only plan for resuming a checkpoint: pending/error ids and call
+    budget, without running anything or echoing results/errors/prompts.
+
+    Order entries are results keys as written by the runner (run batches:
+    ``_record_key(id)``; document batches: chunk/reduce keys), so they are
+    looked up directly, never re-encoded.  Only pending steps are resumable:
+    the runner skips steps already in results, so an error-only checkpoint
+    would make no further calls.  Counts are recomputed from the order scan
+    and planted status/kind/out/call figures are sanitised, so a crafted
+    checkpoint cannot echo unbounded text or inconsistent totals.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000:
+        raise BatchError("resume plan limit must be an integer between 1 and 10000")
+    state_dir = Path(state_dir)
+    manifest = load_manifest(state_dir)
+    status = batch_status(state_dir, manifest=manifest)
+    order = manifest.get("order")
+    results = manifest.get("results")
+    if order is None:
+        order = []
+    if results is None:
+        results = {}
+    cap = MAX_RECORDS + MAX_CHUNKS
+    if not isinstance(order, list) or not isinstance(results, dict) \
+            or len(order) > cap or len(results) > cap:
+        raise BatchError("batch checkpoint order/results are corrupt; refusing")
+    kind = manifest.get("kind") if manifest.get("kind") in ("run", "document") else None
+    pending_ids, error_ids = [], []
+    pending = errors = completed = duplicates = 0
+    seen = set()
+    for key in order:
+        if not isinstance(key, str) or len(key) > MAX_ID_CHARS + 2:
+            raise BatchError("batch checkpoint order/results are corrupt; refusing")
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        row = results.get(key)
+        if isinstance(row, dict) and row.get("status") == "error":
+            errors += 1
+            if len(error_ids) < limit:
+                error_ids.append(_plan_display_id(key, kind))
+        elif isinstance(row, dict) and row.get("status") == "ok":
+            completed += 1
+        else:
+            pending += 1
+            if len(pending_ids) < limit:
+                pending_ids.append(_plan_display_id(key, kind))
+    def _calls(value):
+        return value if (isinstance(value, int) and not isinstance(value, bool)
+                         and 0 <= value <= MAX_CALLS_CAP) else None
+    calls_made = _calls(manifest.get("calls_made", 0))
+    max_calls = _calls(manifest.get("max_calls"))
+    remaining = (max(0, max_calls - calls_made)
+                 if calls_made is not None and max_calls is not None else None)
+    raw_status = status.get("status")
+    clean_status = raw_status if raw_status in (
+        "running", "paused", "cancelled", "complete", "error") else "unknown"
+    out = manifest.get("out")
+    clean_out = ("".join(c if c.isprintable() else "?" for c in out[:512])
+                 if isinstance(out, str) else None)
+    resumable = kind is not None and pending > 0
+    inconsistent = clean_status == "complete" and pending > 0
+    return {**status, "kind": kind, "status": clean_status,
+            "total": len(seen), "completed": completed, "errors": errors,
+            "pending": pending, "calls_made": calls_made,
+            "max_calls": max_calls, "out": clean_out,
+            "resumable": resumable, "inconsistent": inconsistent,
+            "duplicate_order_entries": duplicates,
+            "pending_ids": pending_ids, "error_ids": error_ids,
+            "pending_truncated": pending > len(pending_ids),
+            "error_truncated": errors > len(error_ids),
+            "calls_remaining": remaining,
+            "next_action": ("resume" if resumable else
+                            "inspect-errors" if errors and not pending else
+                            "none-complete" if clean_status == "complete"
+                            else "inspect-checkpoint")}
+
+
+def main(argv=None) -> int:
+    import argparse, sys
+    ap = argparse.ArgumentParser(prog="python3 -m megacook.batch")
+    sub = ap.add_subparsers(dest="command", required=True)
+    plan = sub.add_parser("resume-plan", help="show pending/error ids and call budget, run nothing")
+    plan.add_argument("state_dir")
+    plan.add_argument("--limit", type=int, default=100)
+    plan.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        result = resume_plan(args.state_dir, limit=args.limit)
+    except BatchError as exc:
+        print(f"batch: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=1, sort_keys=True))
+    else:
+        print(f"{result['status']} pending={result['pending']} errors={result['errors']} "
+              f"calls_remaining={result['calls_remaining']} next={result['next_action']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

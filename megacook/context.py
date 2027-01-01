@@ -38,11 +38,24 @@ _CONTEXT_TEXT = re.compile(
 def estimate_text_tokens(text) -> int:
     if not isinstance(text, str) or not text:
         return 0
-    return max(1, math.ceil(len(text.encode("utf-8")) / 3))
+    # surrogatepass: a lone surrogate (what json.loads yields for a client
+    # body's "\ud800" escape) encodes as its 3-byte CESU form instead of
+    # raising UnicodeEncodeError, so it is counted, conservatively, like any
+    # other 3-byte character.  Well-formed text encodes identically.
+    return max(1, math.ceil(len(text.encode("utf-8", "surrogatepass")) / 3))
 
 
-def _estimate_value(value) -> int:
-    """Conservative token estimate for an arbitrary JSON-ish value."""
+# Nesting deeper than this is charged per extra level (see _estimate_value);
+# real chat/tool payloads nest a handful of levels, so well-formed estimates
+# are unchanged.
+_DEPTH_CAP = 64
+_DEEP_LEVEL_TOKENS = 1
+# A container that (transitively) contains itself is charged this flat amount
+# for the cyclic reference instead of being descended into forever.
+_CYCLE_TOKENS = 8
+
+
+def _estimate_scalar(value) -> int:
     if value is None:
         return 0
     if isinstance(value, str):
@@ -50,13 +63,89 @@ def _estimate_value(value) -> int:
     if isinstance(value, bool):
         return 1
     if isinstance(value, (int, float)):
-        return estimate_text_tokens(repr(value))
-    if isinstance(value, dict):
-        return sum(estimate_text_tokens(str(k)) + _estimate_value(v)
-                   for k, v in value.items())
-    if isinstance(value, (list, tuple)):
-        return sum(_estimate_value(v) for v in value)
-    return estimate_text_tokens(str(value))
+        try:
+            return estimate_text_tokens(repr(value))
+        except ValueError:
+            # An int with more digits than the int<->str limit: charge by
+            # magnitude (~0.30103 digits per bit, 3 bytes per token).
+            return max(1, math.ceil(value.bit_length() * 0.30103 / 3))
+    try:
+        return estimate_text_tokens(str(value))
+    except Exception:
+        return _CYCLE_TOKENS
+
+
+def _estimate_value(value) -> int:
+    """Conservative token estimate for an arbitrary JSON-ish value.
+
+    Iterative (explicit stack), so deeply nested client content cannot raise
+    RecursionError.  Containers nested beyond ``_DEPTH_CAP`` levels are
+    charged ``_DEEP_LEVEL_TOKENS`` per extra level on top of their contents,
+    so a deeply nested value never estimates below its shallow equivalent.
+    A container already on the current path (a cycle, only constructible by
+    a Python caller, not by JSON) is charged a flat ``_CYCLE_TOKENS`` and
+    not descended into again; shared but acyclic substructures are counted
+    in full at each occurrence, exactly as the recursive version counted
+    them.  Shallow, acyclic values estimate byte-identically to before.
+    """
+    total = 0
+    # Stack items are (value, depth, is_exit_marker).  Exit markers remove a
+    # container from the current path once its children are done.
+    stack = [(value, 0, False)]
+    on_path = set()
+    while stack:
+        item, depth, is_exit = stack.pop()
+        if is_exit:
+            on_path.discard(id(item))
+            continue
+        if isinstance(item, dict):
+            if id(item) in on_path:
+                total += _CYCLE_TOKENS
+                continue
+            if depth > _DEPTH_CAP:
+                total += _DEEP_LEVEL_TOKENS
+            on_path.add(id(item))
+            stack.append((item, depth, True))
+            for k, v in item.items():
+                total += estimate_text_tokens(k if isinstance(k, str)
+                                              else _safe_str(k))
+                stack.append((v, depth + 1, False))
+        elif isinstance(item, (list, tuple)):
+            if id(item) in on_path:
+                total += _CYCLE_TOKENS
+                continue
+            if depth > _DEPTH_CAP:
+                total += _DEEP_LEVEL_TOKENS
+            on_path.add(id(item))
+            stack.append((item, depth, True))
+            for v in item:
+                stack.append((v, depth + 1, False))
+        else:
+            total += _estimate_scalar(item)
+    return total
+
+
+def _safe_str(value) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
+def _validate_token_count(name, value):
+    """A token budget/reserve must be a finite, non-bool, non-negative number.
+
+    Anything else (NaN, inf, bool, string, negative, None) raises a clear
+    ValueError naming the field, instead of a raw TypeError/ValueError from
+    int()/comparisons or silent coercion that could mis-decide fit.  Valid
+    values are returned unchanged (int or float), preserving existing
+    arithmetic for well-formed callers.
+    """
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError(
+            f"{name} must be a finite, non-negative number, got {value!r}")
+    return value
 
 
 def estimate_message_tokens(message) -> int:
@@ -83,10 +172,13 @@ def estimate_request_tokens(body, reserved_output=0) -> int:
 
     Counts messages (including tool calls and tool results), tool
     definitions, and the other generation fields that reach the upstream.
+    ``reserved_output`` must be a finite, non-bool, non-negative number;
+    anything else raises ValueError.
     """
+    reserved_output = _validate_token_count("reserved_output", reserved_output)
     if not isinstance(body, dict):
-        return int(reserved_output or 0)
-    total = int(reserved_output or 0)
+        return int(reserved_output)
+    total = int(reserved_output)
     messages = body.get("messages")
     if isinstance(messages, list):
         total += sum(estimate_message_tokens(m) for m in messages)
@@ -103,13 +195,19 @@ def is_context_length_error(status, provider_code=None, provider_message=None) -
 
     Only 400/413/422 answers qualify, and only with a recognised provider
     code or message; every other rejection keeps its existing behaviour.
+    Shapes are explicit: ``status`` must be an int (not bool/float/str) and
+    the code/message must be strings; anything else simply does not match
+    instead of being coerced via str().
     """
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
     if status not in (400, 413, 422):
         return False
-    code = str(provider_code or "").strip().lower()
+    code = provider_code.strip().lower() if isinstance(provider_code, str) else ""
     if code in _CONTEXT_CODES:
         return True
-    return bool(_CONTEXT_TEXT.search(str(provider_message or "")))
+    message = provider_message if isinstance(provider_message, str) else ""
+    return bool(_CONTEXT_TEXT.search(message))
 
 
 def _role(message):
@@ -142,7 +240,12 @@ def compact_messages(messages, budget_tokens, reserved_output=0, overhead_tokens
 
     Returns ``(messages, removed_turns, removed_messages)``, or ``None``
     when even the protected content cannot fit the budget.
+    ``budget_tokens``, ``reserved_output`` and ``overhead_tokens`` must be
+    finite, non-bool, non-negative numbers; anything else raises ValueError.
     """
+    budget_tokens = _validate_token_count("budget_tokens", budget_tokens)
+    reserved_output = _validate_token_count("reserved_output", reserved_output)
+    overhead_tokens = _validate_token_count("overhead_tokens", overhead_tokens)
     if not isinstance(messages, list) or not messages:
         return None
     last_user = max((i for i, m in enumerate(messages) if _role(m) == "user"),

@@ -176,6 +176,18 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
   their existing order, and repeated invalid tool calls demote a model for tool calling
   only. Quality only reorders models that already passed every policy gate, and
   explicit-model requests are unchanged. `megacook rank --task <class>` explains the order.
+- **Response cache.** Identical requests from the same identified agent reuse a completed
+  answer, streaming and non-streaming alike (converted between SSE and JSON, tool calls and
+  usage included); concurrent identical requests coalesce behind one upstream call. Only
+  complete successful answers are cached, per agent/trust, with the usual opt-outs
+  (`"cache": false`, `Cache-Control: no-store`, `X-Megacook-Cache: bypass`); anonymous
+  requests are never cached and the kill switch refuses cached replies too. A replay only
+  happens while the answering model is still eligible under the current config/privacy
+  rules. `[cache] persistent = true` additionally stores entries on disk (separate from
+  quota data, 0700 directory/0600 files, TTL and byte/entry limits; corrupt entries are
+  discarded as misses) — manage it with `megacook cache stats` / `megacook cache clear`.
+  `[cache] recover_streams = true` continues a text stream that ends prematurely once on
+  another eligible free model, emitting only the new suffix and a single `[DONE]`.
 - **Context-aware routing.** Declare a model's window with `context_tokens` in its
   `[[providers.<name>.models]]` table and `auto` skips models that cannot hold the
   conservatively estimated request (messages, tools, tool calls/results, non-ASCII text)

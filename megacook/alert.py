@@ -263,8 +263,10 @@ def raise_alert(cfg, key, message, env=None, clock=time.time) -> bool:
         # alerts.json is lost. The stable key is passed to the hook as well.
         idempotency_key = f"alert:{key}:{at}"
         try:
-            if not reserve_external_send(state_dir(cfg) / "sendguard.sqlite3",
-                                         idempotency_key):
+            if not reserve_external_send(
+                    state_dir(cfg) / "sendguard.sqlite3", idempotency_key,
+                    kill_switch_path=(cfg.get("security") or {}).get(
+                        "kill_switch_path")):
                 log.info("alert hook suppressed duplicate %s", key)
                 return True
             run_command(hook, timeout, env=env, extra={

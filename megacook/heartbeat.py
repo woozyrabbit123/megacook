@@ -509,7 +509,10 @@ class Heartbeat:
         """
         incident = self.last_peer_ts if self.last_peer_ts is not None else self.watch_started
         key = f"heartbeat:{kind}:{self.h['peer_id']}:{incident}"
-        if not reserve_external_send(state_dir(self.cfg) / "sendguard.sqlite3", key):
+        if not reserve_external_send(
+                state_dir(self.cfg) / "sendguard.sqlite3", key,
+                kill_switch_path=(self.cfg.get("security") or {}).get(
+                    "kill_switch_path")):
             log.info("heartbeat %s hook suppressed duplicate for %s", kind, self.h["peer_id"])
             return None
         return key

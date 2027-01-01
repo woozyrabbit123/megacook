@@ -1,0 +1,1 @@
+I'll start by exploring the worktree structure and the relevant test files.

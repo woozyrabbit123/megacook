@@ -73,6 +73,39 @@ def test_training_model_refuses_dict_shapes_before_upstream(kilo, upstream):
     assert upstream.calls == []
 
 
+def test_training_model_refuses_personal_and_health_in_dict_shapes(kilo, upstream):
+    """Nested dict shapes must also catch personal-ID and health content."""
+    c, st, r = kilo
+    nhs = "943 476 5919"
+    health = "patient record attached"
+    probes = [
+        {"model": KILO, "messages": [{"role": "user", "content": {"text": "NHS " + nhs}}]},
+        {"model": KILO, "messages": [{"role": "user", "content": {"text": health}}]},
+        {"model": KILO, "messages": [{"role": "user", "content": "hi"}, {
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "note", "arguments": {"nhs": nhs}}}]}]},
+        {"model": KILO, "messages": [{"role": "user", "content": "hi"}, {
+            "role": "assistant",
+            "tool_calls": [{"id": "c2", "type": "function", "function": {
+                "name": "note", "arguments": {"text": health}}}]}]},
+        {"model": KILO, "messages": [{"role": "user", "content": "hi"}],
+         "response_format": {"type": "json_schema", "json_schema": {
+             "name": "out", "schema": {"type": "object",
+                                       "description": "nhs=" + nhs}}}},
+        {"model": KILO, "messages": [{"role": "user", "content": "hi"}],
+         "response_format": {"type": "json_schema", "json_schema": {
+             "name": "out", "schema": {"type": "object",
+                                       "description": health}}}},
+    ]
+    for body in probes:
+        with pytest.raises(RequestError) as err:
+            r.complete(body, headers=LABEL)
+        assert err.value.status == 403
+        assert err.value.code in ("personal_context_refused", "private_provider_required")
+    assert upstream.calls == []
+
+
 def test_training_model_serves_clean_labelled_request(kilo, upstream):
     c, st, r = kilo
     upstream.responses["kilo"] = [{"status": 200}]

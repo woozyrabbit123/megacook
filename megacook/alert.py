@@ -21,6 +21,13 @@ that silently re-fires the hook for an incident that may already be open.
   the incident first and skips the hook instead of crashing after the
   write. Well-formed state, the sendguard reservation and its idempotency
   key format are unchanged.
+- Huge ints (too large to convert to float, where ``math.isfinite`` raises
+  ``OverflowError``) and deeply nested JSON (``RecursionError``) follow the
+  same contract instead of escaping as raw crashes; a timeout above the
+  hook cap is invalid config up front, before any sendguard reservation.
+  Overflow floats (``1e999`` -> ``inf``, bypassing ``parse_constant``) are
+  rejected at parse time wherever they appear, including preserved extra
+  record fields, so a later rewrite cannot crash on ``allow_nan=False``.
 """
 from __future__ import annotations
 
@@ -35,7 +42,7 @@ import time
 from pathlib import Path
 
 from .config import state_dir
-from .hooks import run_command, secret_names
+from .hooks import MAX_HOOK_TIMEOUT_SECONDS, run_command, secret_names
 from .private_fs import open_private_lock
 from .sendguard import reserve_external_send
 
@@ -88,14 +95,36 @@ def _reject_constant(name):
     raise AlertStateError(f"alerts.json contains non-finite constant {name}")
 
 
+def _parse_finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise AlertStateError(
+            f"alerts.json contains non-finite float {text}")
+    return value
+
+
+def _is_finite_number(value) -> bool:
+    """True for a real int/float; huge ints are not finite timestamps.
+
+    ``math.isfinite(10**400)`` raises ``OverflowError`` (int too large to
+    convert to float) instead of returning False, so it must be caught
+    here or the fail-closed contract above escapes as a raw crash.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _validate_record(key, record) -> None:
     if not isinstance(record, dict):
         raise AlertStateError(f"alert record {key!r} is not an object")
     if not isinstance(record.get("open"), bool):
         raise AlertStateError(f"alert record {key!r} has non-bool 'open'")
     at = record.get("at")
-    if isinstance(at, bool) or not isinstance(at, (int, float)) \
-            or not math.isfinite(at) or at < 0:
+    if not _is_finite_number(at) or at < 0:
         raise AlertStateError(f"alert record {key!r} has invalid 'at'")
     if not isinstance(record.get("message"), str):
         raise AlertStateError(f"alert record {key!r} has non-string 'message'")
@@ -142,10 +171,12 @@ def read_alerts(cfg) -> dict:
     try:
         data = json.loads(raw.decode("utf-8"),
                           object_pairs_hook=_no_duplicates,
-                          parse_constant=_reject_constant)
+                          parse_constant=_reject_constant,
+                          parse_float=_parse_finite_float)
     except AlertStateError:
         raise
-    except (UnicodeDecodeError, ValueError) as e:
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        # RecursionError: deeply nested JSON within the size cap.
         raise AlertStateError(f"alerts.json is corrupt: {e}") from e
     if not isinstance(data, dict):
         raise AlertStateError("alerts.json is not a JSON object")
@@ -184,8 +215,7 @@ def _opened_at(clock) -> float:
     except Exception as e:
         log.error("alert clock failed (%s); using wall time", type(e).__name__)
         return time.time()
-    if isinstance(at, bool) or not isinstance(at, (int, float)) \
-            or not math.isfinite(at) or at < 0:
+    if not _is_finite_number(at) or at < 0:
         log.error("alert clock returned invalid value %r; using wall time", at)
         return time.time()
     return at
@@ -212,8 +242,10 @@ def _hook_config(cfg):
         log.error("alert hook must be a shell string or argument array; hook skipped")
         return None, None
     timeout = alert_cfg.get("timeout_seconds", 15)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
-            or not math.isfinite(timeout) or timeout <= 0:
+    # Above the hook cap run_command would refuse only after the sendguard
+    # reservation is burned, so treat it as invalid config here instead.
+    if not _is_finite_number(timeout) or timeout <= 0 \
+            or timeout > MAX_HOOK_TIMEOUT_SECONDS:
         log.error("alert timeout_seconds %r is invalid; hook skipped", timeout)
         return None, None
     return hook, timeout

@@ -20,6 +20,7 @@ Invariants:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import re
@@ -51,6 +52,17 @@ CATASTROPHIC_WEIGHT = 3.0
 CATASTROPHIC_MIN = 2
 CATASTROPHIC_FACTOR = 0.5
 MAX_EVENTS_PER_BUCKET = 500
+# Eval replies are capped at 512 output tokens, so 1 MiB is generous; a
+# larger body is a buggy or squatting process on the router port, not a
+# router answer, and is never buffered whole. Error detail is only ever
+# shown truncated, so it is read with a much smaller cap.
+MAX_EVAL_RESPONSE_BYTES = 1024 * 1024
+MAX_EVAL_ERROR_BYTES = 64 * 1024
+# An eval call that waits longer than this is hung, not slow (the packaged
+# config uses 120s). Re-validated here for direct callers, like
+# health.check_router, because config validation only requires positive.
+MAX_EVAL_TIMEOUT_SECONDS = 3600.0
+_MAX_MODEL_CHARS = 512
 
 
 def normalize_category(value) -> str:
@@ -572,44 +584,176 @@ def run_eval(models, cases, *, max_calls, quality_store, caller, force=False):
     return summary
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the eval POST must stay on 127.0.0.1:<port>.
+
+    Returning None makes urllib raise HTTPError for the 30x instead of
+    following it, so a process squatting the router port cannot bounce
+    the prompt off loopback and around every router gate.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _valid_model_name(value) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= _MAX_MODEL_CHARS
+            and value == value.strip()
+            and not any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value))
+
+
+def _clean_detail(raw) -> str:
+    """Bounded, terminal-safe error detail from an untrusted reply body."""
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", "replace")
+    else:
+        text = str(raw)
+    cleaned = "".join(
+        c if ord(c) >= 0x20 and ord(c) != 0x7F else " " for c in text)
+    return cleaned.strip()[:300]
+
+
+def _read_capped(resp, cap: int) -> bytes:
+    raw = resp.read(cap + 1)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise EvalCallError("loopback router returned a non-bytes reply")
+    if len(raw) > cap:
+        raise EvalCallError(
+            f"loopback router reply exceeds {cap} bytes; refusing it")
+    # read(amt) can return a short body silently when the peer closes
+    # early; a positive remaining Content-Length means it was truncated.
+    remaining = getattr(resp, "length", None)
+    if isinstance(remaining, int) and remaining > 0:
+        raise EvalCallError("loopback router reply was truncated")
+    return bytes(raw)
+
+
+def _read_detail(resp) -> str:
+    """Error detail: read at most the cap, truncate rather than fail."""
+    raw = resp.read(MAX_EVAL_ERROR_BYTES + 1)
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    return _clean_detail(bytes(raw)[:MAX_EVAL_ERROR_BYTES])
+
+
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite constant {value}")
+
+
 def loopback_caller(cfg, timeout=120):
     """Caller that pins each eval case to its model via the loopback router.
 
     Going through the router keeps every existing gate in force (kill
     switch, £0/free allowlist, privacy, sendguard, yes-gate): an eval call
     is an ordinary explicit-model request for a fixed public prompt.
+
+    The transport fails closed: no proxy, no redirects off loopback,
+    capped success/error reads, strict JSON, and port/timeout/model/case
+    validation before any socket work. A malformed reply is an
+    ``EvalCallError`` (never graded or recorded as a model result), and
+    invalid config raises ``QualityError`` for the CLI to report.
     """
-    port = int(cfg["server"]["port"])
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    server = cfg.get("server") if isinstance(cfg, dict) else None
+    port = server.get("port") if isinstance(server, dict) else None
+    if isinstance(port, bool) or not isinstance(port, int) \
+            or not 1 <= port <= 65535:
+        raise QualityError("server.port must be an integer in 1..65535")
+    if isinstance(timeout, bool) \
+            or not isinstance(timeout, (int, float)) \
+            or timeout <= 0 or timeout > MAX_EVAL_TIMEOUT_SECONDS \
+            or not math.isfinite(timeout):
+        raise QualityError(
+            "eval timeout must be a finite number in "
+            f"(0, {MAX_EVAL_TIMEOUT_SECONDS:g}] seconds")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
 
     def call(model, case):
+        if not _valid_model_name(model):
+            raise EvalCallError("invalid eval model name")
+        if not isinstance(case, dict):
+            raise EvalCallError("invalid eval case")
+        prompt = case.get("prompt")
+        category = normalize_category(case.get("category"))
+        tools = case.get("tools")
+        if not isinstance(prompt, str) or not prompt.strip() \
+                or not category \
+                or (tools is not None and not isinstance(tools, list)):
+            raise EvalCallError("invalid eval case")
         body = {
             "model": model,
-            "messages": [{"role": "user", "content": case["prompt"]}],
+            "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 512,
             "temperature": 0,
         }
-        if case.get("tools"):
-            body["tools"] = case["tools"]
+        if tools:
+            body["tools"] = tools
         headers = {"Content-Type": "application/json",
-                   "X-Megacook-Task": case["category"]}
+                   "X-Megacook-Task": category}
         if case.get("_builtin"):
             # Fixed public prompts may use training-on-data free lanes.
             headers["X-Megacook-Content-Source"] = "technical"
+        try:
+            data = json.dumps(body).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            raise EvalCallError(
+                "eval case is not JSON-serialisable") from None
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
-            data=json.dumps(body).encode(), headers=headers, method="POST")
+            data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode() or "{}")
-                selected = resp.headers.get("X-Megacook-Model")
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status != 200:
+                    detail = _read_detail(resp)
+                    raise EvalCallError(
+                        f"router HTTP {status}: {detail}",
+                        status=status if isinstance(status, int) else None)
+                raw = _read_capped(resp, MAX_EVAL_RESPONSE_BYTES)
+                resp_headers = getattr(resp, "headers", None)
+                selected = resp_headers.get("X-Megacook-Model") \
+                    if resp_headers is not None else None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:300]
+            try:
+                detail = _read_detail(exc)
+            except Exception:
+                detail = ""
             raise EvalCallError(f"router HTTP {exc.code}: {detail}",
                                 status=exc.code) from None
-        except (OSError, ValueError) as exc:
-            raise EvalCallError(f"loopback router unreachable: {exc}") from None
-        if isinstance(payload, dict) and selected:
+        except EvalCallError:
+            raise
+        except (OSError, ValueError,
+                http.client.HTTPException) as exc:
+            raise EvalCallError(
+                "loopback router unreachable: "
+                f"{_clean_detail(str(exc))}") from None
+        if selected and not _valid_model_name(selected):
+            raise EvalCallError(
+                "loopback router returned a malformed "
+                "X-Megacook-Model header")
+        try:
+            payload = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_strict_object,
+                parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            raise EvalCallError(
+                "loopback router returned malformed JSON") from None
+        if not isinstance(payload, dict):
+            raise EvalCallError(
+                "loopback router returned a non-object JSON reply")
+        if selected:
             payload["_megacook_model"] = selected
         return payload
 

@@ -87,6 +87,54 @@ def llm_server(answer="finish the job", fail=False, delay=0.0,
     return server, seen, "http://127.0.0.1:%d" % server.server_address[1]
 
 
+def policy_llm_server(*, kill_switch=False, response_status=200, retry_after=None,
+                      on_post=None):
+    state = {"kill_switch": kill_switch}
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, status, body, headers=None):
+            raw = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(raw)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path != "/health":
+                return self._send(404, {})
+            self._send(200, {"status": "ok", "kill_switch": state["kill_switch"]})
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.path)
+            if on_post:
+                on_post(state)
+            if response_status == 200:
+                self._send(200, {
+                    "model": "openrouter/test/model-x",
+                    "choices": [{"message": {"content": "done"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                })
+                return
+            body = {"error": {"code": "kill_switch" if state["kill_switch"] else "busy",
+                              "message": "temporarily unavailable"}}
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+            self._send(response_status, body, headers)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, state, seen, "http://127.0.0.1:%d/v1" % server.server_address[1]
+
+
 def raw_http(port, payload):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(payload)
@@ -389,6 +437,137 @@ def test_worker_poll_loop_sleeps_then_stops_at_max_jobs(hub):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a1_kill_switch_before_drain_leaves_all_jobs_pending_without_attempts(hub):
+    _url, client = hub
+    llm, _state, calls, llm_url = policy_llm_server(kill_switch=True)
+    try:
+        ids = [client.enqueue("job %d" % n)["job"]["id"] for n in range(3)]
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url)
+        records = worker.run(drain=True)
+        assert records == [{"claimed": False, "reason": "kill_switch", "scope": None}]
+        assert calls == []
+        for job_id in ids:
+            job = client.job(job_id)["job"]
+            assert job["state"] == "pending" and job["attempts"] == 0
+    finally:
+        llm.shutdown()
+        llm.server_close()
+
+
+def test_a2_kill_switch_mid_job_refunds_the_claimed_attempt(hub):
+    _url, client = hub
+
+    def enable_switch(state):
+        state["kill_switch"] = True
+
+    llm, _state, calls, llm_url = policy_llm_server(on_post=enable_switch,
+                                                     response_status=503)
+    try:
+        job_id = client.enqueue("in flight")["job"]["id"]
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url)
+        record = worker.run_once()
+        job = client.job(job_id)["job"]
+        assert record["outcome"] == "paused"
+        assert job["state"] == "pending" and job["attempts"] == 0
+        assert client.status()["paused"] is True
+        assert calls == ["/v1/chat/completions"]
+    finally:
+        llm.shutdown()
+        llm.server_close()
+
+
+def test_attempt_refund_is_capped_per_job(store):
+    job_id = store.enqueue("refund cap")["job"]["id"]
+    first = store.claim("laptop", "laptop-1")["job"]
+    store.pause("kill_switch", lease_id=first["lease_id"])
+    assert store.job(job_id)["job"]["attempts"] == 0
+
+    store.resume()
+    second = store.claim("laptop", "laptop-1")["job"]
+    store.pause("kill_switch", lease_id=second["lease_id"])
+    job = store.job(job_id)["job"]
+    assert job["state"] == "pending" and job["attempts"] == 1
+    assert job["attempt_refunds"] == 1
+
+
+def test_a3_queue_pause_persists_across_worker_restart(hub, store, clock):
+    _url, client = hub
+    llm, _state, calls, llm_url = policy_llm_server(kill_switch=True)
+    try:
+        job_id = client.enqueue("survive restart")["job"]["id"]
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url)
+        worker.run_once()
+        restarted_store = QueueStore(store.path, clock=clock)
+        assert restarted_store.status()["paused"] is True
+        assert client.job(job_id)["job"]["state"] == "pending"
+        assert client.status()["paused"] is True
+        restarted = QueueHTTPServer(("127.0.0.1", 0), restarted_store, "tok")
+        threading.Thread(target=restarted.serve_forever, daemon=True).start()
+        restarted_url = "http://127.0.0.1:%d" % restarted.server_address[1]
+        restarted_worker = RemoteQueueWorker(QueueClient(restarted_url, "tok"),
+                                             node="laptop", worker_id="laptop-2",
+                                             llm_url=llm_url)
+        record = restarted_worker.run_once()
+        assert record["reason"] == "kill_switch"
+        assert restarted_store.status()["counts"]["leased"] == 0
+        assert calls == []
+        restarted.shutdown()
+        restarted.server_close()
+    finally:
+        llm.shutdown()
+        llm.server_close()
+
+
+def test_a4_clearing_switch_completes_each_job_once(hub):
+    _url, client = hub
+    llm, state, calls, llm_url = policy_llm_server(kill_switch=True)
+    try:
+        ids = [client.enqueue("job %d" % n)["job"]["id"] for n in range(3)]
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url)
+        worker.run(drain=True)
+        state["kill_switch"] = False
+        records = worker.run(drain=True)
+        assert sum(record.get("outcome") == "done" for record in records) == 3
+        assert calls == ["/v1/chat/completions"] * 3
+        for job_id in ids:
+            job = client.job(job_id)["job"]
+            assert job["state"] == "done" and job["attempts"] == 1
+    finally:
+        llm.shutdown()
+        llm.server_close()
+
+
+def test_a5_sustained_503_uses_bounded_backoff_and_retry_after(hub, clock, monkeypatch):
+    _url, client = hub
+    llm, _state, calls, llm_url = policy_llm_server(response_status=503, retry_after=1)
+    try:
+        client.enqueue("retry carefully", max_attempts=20)
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        started = clock.now
+        monkeypatch.setattr("megacook.remote_queue.time.sleep", fake_sleep)
+        worker = RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
+                                   llm_url=llm_url, poll_seconds=0.01)
+        records = worker.run(max_jobs=5)
+        failures = [record for record in records if record.get("claimed")]
+        assert len(failures) == 5 and all(record["outcome"] == "failed" for record in failures)
+        assert len(calls) == 5
+        assert sleeps == [1, 2, 4, 8]
+        assert clock.now - started == sum(sleeps)
+        assert all(0 < seconds <= 300 for seconds in sleeps)
+    finally:
+        llm.shutdown()
+        llm.server_close()
 
 
 def test_worker_finish_and_abandon_failures(tmp_path, hub):

@@ -118,6 +118,14 @@ def test_server_busy_returns_503_when_all_slots_held(router, live_server):
     assert status == 200 and json.loads(body)["status"] == "ok"
 
 
+def test_health_reports_kill_switch_state(router, live_server, monkeypatch):
+    _server, port = live_server
+    monkeypatch.setattr(server_mod, "kill_switch_on", lambda _cfg: True)
+    status, body, _ = raw_http(port, "GET", "/health")
+    assert status == 200
+    assert json.loads(body)["kill_switch"] is True
+
+
 def test_server_busy_send_failure_is_swallowed_and_request_closed(router):
     server = make_server(router, port=0)
     held = 0

@@ -207,7 +207,7 @@ def test_secret_shaped_input_is_never_echoed():
             {"name": "sk-live.secretvalue", "status": "fail", "detail": ""},
             {"name": "env.config", "status": "warn", "detail": SECRET},
         ], ok=False),
-        backups=[{"age_seconds": 1.0, "path": f"/home/x/{SECRET}"}],
+        backups=[{"age_seconds": 1.0, "path": f"~/x/{SECRET}"}],
     )
     assert SECRET not in json.dumps(report)
     assert "secretvalue" not in json.dumps(report)

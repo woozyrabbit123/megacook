@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat as _stat
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,37 @@ def protected_paths(extra=()):
             seen.add(str(p))
             out.append(p)
     return tuple(out)
+
+
+def protected_report(extra=()) -> dict:
+    """Read-only inventory of protected paths: existence and kind only.
+
+    Uses lstat, so symlinks are reported as symlinks and never followed;
+    no file contents are read, nothing is snapshotted, restored or written.
+    """
+    rows = []
+    for path in protected_paths(extra):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            rows.append({"path": str(path), "kind": "missing", "size": None})
+            continue
+        if _stat.S_ISLNK(info.st_mode):
+            kind = "symlink"
+        elif _stat.S_ISREG(info.st_mode):
+            kind = "file"
+        elif _stat.S_ISDIR(info.st_mode):
+            kind = "dir"
+        else:
+            kind = "other"
+        rows.append({"path": str(path), "kind": kind,
+                     "size": info.st_size if kind == "file" else None})
+    return {
+        "paths": rows,
+        "count": len(rows),
+        "missing": sum(1 for r in rows if r["kind"] == "missing"),
+        "symlinks": sum(1 for r in rows if r["kind"] == "symlink"),
+    }
 
 
 def snapshot_protected(paths=None, extra=()):

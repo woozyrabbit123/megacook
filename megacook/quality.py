@@ -19,13 +19,17 @@ Invariants:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import sys
 import threading
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -59,6 +63,17 @@ CATASTROPHIC_WEIGHT = 3.0
 CATASTROPHIC_MIN = 2
 CATASTROPHIC_FACTOR = 0.5
 MAX_EVENTS_PER_BUCKET = 500
+# Eval replies are capped at 512 output tokens, so 1 MiB is generous; a
+# larger body is a buggy or squatting process on the router port, not a
+# router answer, and is never buffered whole. Error detail is only ever
+# shown truncated, so it is read with a much smaller cap.
+MAX_EVAL_RESPONSE_BYTES = 1024 * 1024
+MAX_EVAL_ERROR_BYTES = 64 * 1024
+# An eval call that waits longer than this is hung, not slow (the packaged
+# config uses 120s). Re-validated here for direct callers, like
+# health.check_router, because config validation only requires positive.
+MAX_EVAL_TIMEOUT_SECONDS = 3600.0
+_MAX_MODEL_CHARS = 512
 
 
 def normalize_category(value) -> str:
@@ -453,6 +468,22 @@ class QualityStore:
             "sufficient": weight >= float(min_samples),
         }
 
+    def snapshot(self):
+        """Copy of the raw score buckets, for read-only reporting.
+
+        Never writes and never takes the file lock, so reporting cannot
+        create or mutate the store. Values are whatever is on disk;
+        callers must tolerate malformed planted rows.
+        """
+        with self._lock:
+            scores = self._load()["scores"]
+            return {
+                model: ({cat: (list(events) if isinstance(events, list)
+                               else events)
+                         for cat, events in cats.items()}
+                        if isinstance(cats, dict) else cats)
+                for model, cats in scores.items()}
+
     def is_completed(self, key):
         with self._lock:
             return key in self._load()["completed"]
@@ -633,45 +664,438 @@ def run_eval(models, cases, *, max_calls, quality_store, caller, force=False):
     return summary
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the eval POST must stay on 127.0.0.1:<port>.
+
+    Returning None makes urllib raise HTTPError for the 30x instead of
+    following it, so a process squatting the router port cannot bounce
+    the prompt off loopback and around every router gate.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _valid_model_name(value) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= _MAX_MODEL_CHARS
+            and value == value.strip()
+            and not any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value))
+
+
+def _clean_detail(raw) -> str:
+    """Bounded, terminal-safe error detail from an untrusted reply body."""
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", "replace")
+    else:
+        text = str(raw)
+    cleaned = "".join(
+        c if ord(c) >= 0x20 and ord(c) != 0x7F else " " for c in text)
+    return cleaned.strip()[:300]
+
+
+def _read_capped(resp, cap: int) -> bytes:
+    raw = resp.read(cap + 1)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise EvalCallError("loopback router returned a non-bytes reply")
+    if len(raw) > cap:
+        raise EvalCallError(
+            f"loopback router reply exceeds {cap} bytes; refusing it")
+    # read(amt) can return a short body silently when the peer closes
+    # early; a positive remaining Content-Length means it was truncated.
+    remaining = getattr(resp, "length", None)
+    if isinstance(remaining, int) and remaining > 0:
+        raise EvalCallError("loopback router reply was truncated")
+    return bytes(raw)
+
+
+def _read_detail(resp) -> str:
+    """Error detail: read at most the cap, truncate rather than fail."""
+    raw = resp.read(MAX_EVAL_ERROR_BYTES + 1)
+    if not isinstance(raw, (bytes, bytearray)):
+        return ""
+    return _clean_detail(bytes(raw)[:MAX_EVAL_ERROR_BYTES])
+
+
+def _strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite constant {value}")
+
+
 def loopback_caller(cfg, timeout=120):
     """Caller that pins each eval case to its model via the loopback router.
 
     Going through the router keeps every existing gate in force (kill
     switch, £0/free allowlist, privacy, sendguard, yes-gate): an eval call
     is an ordinary explicit-model request for a fixed public prompt.
+
+    The transport fails closed: no proxy, no redirects off loopback,
+    capped success/error reads, strict JSON, and port/timeout/model/case
+    validation before any socket work. A malformed reply is an
+    ``EvalCallError`` (never graded or recorded as a model result), and
+    invalid config raises ``QualityError`` for the CLI to report.
     """
-    port = int(cfg["server"]["port"])
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    server = cfg.get("server") if isinstance(cfg, dict) else None
+    port = server.get("port") if isinstance(server, dict) else None
+    if isinstance(port, bool) or not isinstance(port, int) \
+            or not 1 <= port <= 65535:
+        raise QualityError("server.port must be an integer in 1..65535")
+    if isinstance(timeout, bool) \
+            or not isinstance(timeout, (int, float)) \
+            or timeout <= 0 or timeout > MAX_EVAL_TIMEOUT_SECONDS \
+            or not math.isfinite(timeout):
+        raise QualityError(
+            "eval timeout must be a finite number in "
+            f"(0, {MAX_EVAL_TIMEOUT_SECONDS:g}] seconds")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
 
     def call(model, case):
+        if not _valid_model_name(model):
+            raise EvalCallError("invalid eval model name")
+        if not isinstance(case, dict):
+            raise EvalCallError("invalid eval case")
+        prompt = case.get("prompt")
+        category = normalize_category(case.get("category"))
+        tools = case.get("tools")
+        if not isinstance(prompt, str) or not prompt.strip() \
+                or not category \
+                or (tools is not None and not isinstance(tools, list)):
+            raise EvalCallError("invalid eval case")
         body = {
             "model": model,
-            "messages": [{"role": "user", "content": case["prompt"]}],
+            "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 512,
             "temperature": 0,
         }
-        if case.get("tools"):
-            body["tools"] = case["tools"]
+        if tools:
+            body["tools"] = tools
         headers = {"Content-Type": "application/json",
-                   "X-Megacook-Task": case["category"]}
+                   "X-Megacook-Task": category}
         if case.get("_builtin"):
             # Fixed public prompts may use training-on-data free lanes.
             headers["X-Megacook-Content-Source"] = "technical"
+        try:
+            data = json.dumps(body).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            raise EvalCallError(
+                "eval case is not JSON-serialisable") from None
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
-            data=json.dumps(body).encode(), headers=headers, method="POST")
+            data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode() or "{}")
-                selected = resp.headers.get("X-Megacook-Model")
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status != 200:
+                    detail = _read_detail(resp)
+                    raise EvalCallError(
+                        f"router HTTP {status}: {detail}",
+                        status=status if isinstance(status, int) else None)
+                raw = _read_capped(resp, MAX_EVAL_RESPONSE_BYTES)
+                resp_headers = getattr(resp, "headers", None)
+                selected = resp_headers.get("X-Megacook-Model") \
+                    if resp_headers is not None else None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:300]
+            try:
+                detail = _read_detail(exc)
+            except Exception:
+                detail = ""
             raise EvalCallError(f"router HTTP {exc.code}: {detail}",
                                 status=exc.code) from None
-        except (OSError, ValueError) as exc:
-            raise EvalCallError(f"loopback router unreachable: {exc}") from None
-        if isinstance(payload, dict) and selected:
+        except EvalCallError:
+            raise
+        except (OSError, ValueError,
+                http.client.HTTPException) as exc:
+            raise EvalCallError(
+                "loopback router unreachable: "
+                f"{_clean_detail(str(exc))}") from None
+        if selected and not _valid_model_name(selected):
+            raise EvalCallError(
+                "loopback router returned a malformed "
+                "X-Megacook-Model header")
+        try:
+            payload = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_strict_object,
+                parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            raise EvalCallError(
+                "loopback router returned malformed JSON") from None
+        if not isinstance(payload, dict):
+            raise EvalCallError(
+                "loopback router returned a non-object JSON reply")
+        if selected:
             payload["_megacook_model"] = selected
         return payload
 
     return call
+
+
+# --- quality report export -------------------------------------------------
+# Scores drive ranking, but until now the only view was `rank --task` for
+# already-configured candidates. The report enumerates everything measured
+# in the store — including models no longer configured — as shareable
+# Markdown or JSON. It is strictly read-only: no calls, no writes, no
+# gating decisions, so it cannot admit, promote or spend anything.
+
+def _iso_utc(ts):
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _report_params(cfg, half_life_seconds, min_samples):
+    ranking = _ranking_cfg(cfg)
+    if half_life_seconds is None:
+        try:
+            half_life_seconds = float(
+                ranking.get("quality_half_life_seconds", 604800.0))
+        except (TypeError, ValueError):
+            half_life_seconds = 604800.0
+    if min_samples is None:
+        try:
+            min_samples = float(ranking.get("quality_min_samples", 3))
+        except (TypeError, ValueError):
+            min_samples = 3.0
+    half = float(half_life_seconds)
+    if not math.isfinite(half) or half <= 0:
+        half = 604800.0
+    minimum = float(min_samples)
+    if not math.isfinite(minimum) or minimum < 0:
+        minimum = 3.0
+    return half, (int(minimum) if minimum == int(minimum) else minimum)
+
+
+def build_quality_report(quality_store, *, category=None, now=None, cfg=None,
+                         half_life_seconds=None, min_samples=None):
+    """Shareable per-model/per-category quality report from the store.
+
+    Quality and effective samples reuse ``QualityStore.summary`` so the
+    numbers are exactly the decayed values ranking sees. A bucket is
+    ``stale`` when its newest sample is older than one half-life (its
+    evidence has decayed by more than half) and ``sufficient`` when its
+    effective samples clear the ranking minimum-sample gate. Malformed
+    planted buckets are skipped, never trusted or repaired.
+    """
+    wanted = None
+    if category is not None:
+        wanted = normalize_category(category)
+        if not wanted:
+            raise QualityError(f"invalid category {category!r}")
+    now = float(quality_store.clock() if now is None else now)
+    half, minimum = _report_params(cfg, half_life_seconds, min_samples)
+    rows = []
+    for model, cats in sorted(quality_store.snapshot().items()):
+        if not isinstance(model, str) or not model \
+                or not isinstance(cats, dict):
+            continue
+        for raw_category, events in sorted(cats.items()):
+            cat = normalize_category(raw_category)
+            if not cat or cat != raw_category or not isinstance(events, list):
+                continue
+            if wanted is not None and cat != wanted:
+                continue
+            info = quality_store.summary(
+                model, cat, now=now, half_life_seconds=half,
+                min_samples=minimum)
+            valid = []
+            sources = {}
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                try:
+                    ts, score = float(event["ts"]), float(event["score"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (math.isfinite(ts) and math.isfinite(score)):
+                    continue
+                valid.append((ts, min(1.0, max(0.0, score))))
+                source = event.get("source")
+                if isinstance(source, str) and source:
+                    sources[source] = sources.get(source, 0) + 1
+            if not valid:
+                continue
+            last_at = info["last_at"]
+            age = None if last_at is None else max(0.0, now - last_at)
+            rows.append({
+                "model": model, "category": cat,
+                "quality": info["quality"],
+                "raw_mean": round(
+                    sum(s for _, s in valid) / len(valid), 6),
+                "samples": info["samples"],
+                "effective_samples": info["effective_samples"],
+                "sufficient": info["sufficient"],
+                "stale": age is None or age > half,
+                "catastrophic": info["catastrophic"],
+                "sources": dict(sorted(sources.items())),
+                "first_at": min(ts for ts, _ in valid),
+                "last_at": last_at,
+                "last_at_iso": _iso_utc(last_at),
+                "age_seconds": None if age is None else round(age, 3),
+            })
+    rows.sort(key=lambda r: (r["category"], -r["quality"], r["model"]))
+    categories = []
+    for cat in sorted({r["category"] for r in rows}):
+        in_cat = [r for r in rows if r["category"] == cat]
+        categories.append({
+            "category": cat,
+            "models": len({r["model"] for r in in_cat}),
+            "samples": sum(r["samples"] for r in in_cat),
+            "sufficient_models": sum(1 for r in in_cat if r["sufficient"]),
+            "stale_models": sum(1 for r in in_cat if r["stale"]),
+            "best_model": in_cat[0]["model"],
+            "best_quality": in_cat[0]["quality"],
+        })
+    models = []
+    for model in sorted({r["model"] for r in rows}):
+        mine = sorted((r for r in rows if r["model"] == model),
+                      key=lambda r: r["category"])
+        models.append({
+            "model": model,
+            "samples": sum(r["samples"] for r in mine),
+            "categories": mine,
+        })
+    return {
+        "schema_version": 1,
+        "generated_at": _iso_utc(now),
+        "generated_at_ts": now,
+        "category_filter": wanted,
+        "half_life_seconds": half,
+        "min_samples": minimum,
+        "totals": {
+            "models": len(models),
+            "categories": len(categories),
+            "buckets": len(rows),
+            "samples": sum(r["samples"] for r in rows),
+            "sufficient_buckets": sum(1 for r in rows if r["sufficient"]),
+            "stale_buckets": sum(1 for r in rows if r["stale"]),
+            "catastrophic": sum(r["catastrophic"] for r in rows),
+        },
+        "categories": categories,
+        "models": models,
+        "rows": rows,
+    }
+
+
+def _md_cell(value):
+    return str(value).replace("\\", "\\\\").replace("|", "\\|") \
+        .replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+
+def _age_text(age_seconds):
+    if age_seconds is None:
+        return "never"
+    if age_seconds < 3600:
+        return f"{age_seconds / 60:.0f}m ago"
+    if age_seconds < 86400:
+        return f"{age_seconds / 3600:.1f}h ago"
+    return f"{age_seconds / 86400:.1f}d ago"
+
+
+def render_quality_report_markdown(report):
+    """Markdown rendering of ``build_quality_report`` output."""
+    totals = report["totals"]
+    lines = [
+        "# megacook quality report",
+        "",
+        f"Generated {report['generated_at']} · "
+        f"{totals['samples']} sample(s) · {totals['models']} model(s) · "
+        f"{totals['categories']} categor"
+        f"{'y' if totals['categories'] == 1 else 'ies'} · "
+        f"half-life {report['half_life_seconds'] / 86400:g}d · "
+        f"minimum effective samples {report['min_samples']}",
+        "",
+        "Quality is the decayed score ranking uses (0.5 = neutral prior); "
+        "`stale` means the newest sample is older than one half-life, "
+        "`thin` means too few effective samples to move ranking.",
+        "",
+    ]
+    if not report["rows"]:
+        lines.append("No quality samples recorded yet. "
+                     "Run `megacook eval run` to measure free models.")
+        return "\n".join(lines) + "\n"
+    for cat in report["categories"]:
+        lines += [f"## {cat['category']}", "",
+                  "| Model | Quality | Raw mean | Samples | Effective | "
+                  "Last sample | Notes |",
+                  "|---|---:|---:|---:|---:|---|---|"]
+        for row in report["rows"]:
+            if row["category"] != cat["category"]:
+                continue
+            notes = []
+            if row["stale"]:
+                notes.append("stale")
+            if not row["sufficient"]:
+                notes.append("thin")
+            if row["catastrophic"]:
+                notes.append(f"catastrophic x{row['catastrophic']}")
+            lines.append(
+                f"| {_md_cell(row['model'])} | {row['quality']:.3f} | "
+                f"{row['raw_mean']:.3f} | {row['samples']} | "
+                f"{row['effective_samples']:.2f} | "
+                f"{_age_text(row['age_seconds'])} | "
+                f"{', '.join(notes) or '-'} |")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main(argv=None):
+    """`python3 -m megacook.quality report [--json] [--category X]`.
+
+    Read-only: reads the quality store (from config, or ``--store``) and
+    prints the report. Makes no model calls and writes nothing.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python3 -m megacook.quality",
+        description="megacook quality scores")
+    sub = parser.add_subparsers(dest="command")
+    rep = sub.add_parser(
+        "report", help="export per-model/per-category quality scores")
+    rep.add_argument("--json", action="store_true",
+                     help="emit JSON instead of Markdown")
+    rep.add_argument("--category",
+                     help="only this task class (aliases accepted)")
+    rep.add_argument("--store",
+                     help="quality.json path (default: from config)")
+    rep.add_argument("--config", help="config path (default: discovered)")
+    args = parser.parse_args(argv)
+    if args.command != "report":
+        parser.print_usage(sys.stderr)
+        return 2
+    cfg = None
+    try:
+        if args.store:
+            store = QualityStore(args.store)
+            if args.config:
+                from .config import load as load_config
+                cfg = load_config(args.config)
+        else:
+            from .config import load as load_config
+            cfg = load_config(args.config)
+            store = QualityStore.for_config(cfg)
+        report = build_quality_report(store, category=args.category, cfg=cfg)
+    except (QualityError, ValueError, OSError) as exc:
+        print(f"megacook: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_quality_report_markdown(report), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

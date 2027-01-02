@@ -39,17 +39,24 @@ Results file (one JSON object per line):
 Usage:
     python3 -m megacook.evalset validate eval/sets/nightly-v1.jsonl
     python3 -m megacook.evalset score eval/sets/nightly-v1.jsonl results.jsonl
-    python3 -m megacook.evalset list eval/sets/nightly-v1.jsonl
+    python3 -m megacook.evalset list eval/sets/nightly-v1.jsonl [--json] [--category shell]
+    python3 -m megacook.evalset show eval/sets/nightly-v1.jsonl <task-id> [--json]
+
+``list``/``show`` print only a fixed-size summary per task (id, category,
+difficulty, oracle type, prompt byte/char size, prompt SHA-256 fingerprint);
+the prompt, oracle and notes themselves are never printed.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
 import resource
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,7 +81,15 @@ MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 
 # Hard cap on a set/results JSONL file read into memory.  The shipped
 # nightly set is ~11 KiB; 64 MiB is generous headroom, not a target.
+# Reads are O_NOFOLLOW + regular-file/single-link fstat (mirroring
+# alert.read_alerts), so a planted symlink/hardlink/FIFO at the set or
+# results path is refused instead of followed or blocked on.
 MAX_JSONL_BYTES = 64 * 1024 * 1024
+
+# Hard cap on rows one ``list`` call prints.  A 64 MiB set can hold hundreds
+# of thousands of tiny tasks; listing them all would flood the caller.
+# Narrow with --category or inspect one task with ``show`` instead.
+MAX_LIST_TASKS = 1000
 
 # How much of the capped oracle output a cap-failure reason may show.
 _ORACLE_TAIL_CHARS = 200
@@ -90,12 +105,70 @@ class EvalSetError(ValueError):
     """Raised when an eval set or results file violates the schema."""
 
 
+def _no_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise EvalSetError(f"duplicate key {key!r} in JSON object")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name):
+    raise EvalSetError(f"invalid JSON constant {name!r}")
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        # 1e999 is finite syntax that overflows to inf; parse_constant
+        # never sees it, and inf == inf would pass a wrong answer.
+        raise EvalSetError(f"non-finite JSON number {text!r}")
+    return value
+
+
+def _reject_lone_surrogates(value) -> None:
+    """Lone surrogates cannot encode as UTF-8; left in, they crash file
+    writes during command grading instead of failing the row. Paired
+    surrogates decode to a real character in json.loads, so any
+    U+D800..U+DFFF code point left here is lone."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
+                raise EvalSetError("lone surrogate in JSON string (not UTF-8 encodable)")
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _strict_json_loads(text: str):
+    """json.loads that fails closed: no duplicate keys (never last-wins, so
+    a candidate file cannot overwrite its own wrong value into a pass), no
+    NaN/Infinity constants, no overflow-to-inf floats, no lone surrogates.
+    Raises EvalSetError, JSONDecodeError (a ValueError), or RecursionError
+    on pathological nesting; callers map those to their own error surface."""
+    value = json.loads(text, object_pairs_hook=_no_duplicates,
+                       parse_constant=_reject_constant,
+                       parse_float=_finite_float)
+    _reject_lone_surrogates(value)
+    return value
+
+
 def _rel_path(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise EvalSetError(f"{where}: path must be a non-empty string")
     # Canonical relative paths only: no absolute paths, no NUL, and no
     # empty/'.'/'..' components, so two spellings of one file cannot
     # silently overwrite each other when written to the oracle temp dir.
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EvalSetError(
+            f"{where}: path is not UTF-8 encodable") from None
     parts = value.split("/")
     if value.startswith("/") or "\x00" in value or any(
             part in ("", ".", "..") for part in parts):
@@ -243,7 +316,9 @@ def validate_set(tasks: Any) -> list[dict]:
         extra = set(task) - ALLOWED_TOP_FIELDS
         if extra:
             raise EvalSetError(f"task {tid}: unknown field(s) {sorted(extra)}")
-        if not isinstance(task["id"], str) or not ID_RE.match(task["id"]):
+        # fullmatch, not match: the $ anchor would accept a trailing
+        # newline in the id, breaking list/log output carrying it.
+        if not isinstance(task["id"], str) or not ID_RE.fullmatch(task["id"]):
             raise EvalSetError(f"task {tid}: id must match {ID_RE.pattern}")
         if task["id"] in seen:
             raise EvalSetError(f"duplicate task id {task['id']!r}")
@@ -262,15 +337,40 @@ def validate_set(tasks: Any) -> list[dict]:
 
 def _read_jsonl(path: str | Path) -> list[Any]:
     p = Path(path)
-    if not p.is_file():
-        raise EvalSetError(f"file not found: {p}")
+    # O_NONBLOCK so opening a planted FIFO cannot hang the grader before
+    # the fstat below refuses it; it is a no-op for regular files.
     try:
-        with p.open("rb") as fh:
-            raw = fh.read(MAX_JSONL_BYTES + 1)
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise EvalSetError(f"file not found: {p}") from None
     except OSError as exc:
-        raise EvalSetError(f"{p}: cannot read as UTF-8: {exc}") from exc
+        raise EvalSetError(f"{p}: cannot open safely: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise EvalSetError(f"{p}: not a regular file")
+        if info.st_size > MAX_JSONL_BYTES:
+            raise EvalSetError(
+                f"{p}: file exceeds {MAX_JSONL_BYTES} bytes "
+                f"({info.st_size} bytes)")
+        chunks = []
+        remaining = MAX_JSONL_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except EvalSetError:
+        raise
+    except OSError as exc:
+        raise EvalSetError(f"{p}: cannot read: {exc}") from exc
+    finally:
+        os.close(fd)
     if len(raw) > MAX_JSONL_BYTES:
-        raise EvalSetError(f"{p}: file exceeds {MAX_JSONL_BYTES} bytes")
+        raise EvalSetError(f"{p}: exceeds the {MAX_JSONL_BYTES}-byte cap")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -280,8 +380,12 @@ def _read_jsonl(path: str | Path) -> list[Any]:
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError as exc:
+            rows.append(_strict_json_loads(line))
+        except EvalSetError as exc:
+            raise EvalSetError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
+        except (ValueError, RecursionError) as exc:
+            # ValueError covers JSONDecodeError and oversized int literals;
+            # RecursionError is pathological nesting, not a grader crash.
             raise EvalSetError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
     return rows
 
@@ -312,6 +416,11 @@ def _validate_result_row(row: Any, where: str) -> dict:
         _rel_path(p, where)
         if not isinstance(c, str):
             raise EvalSetError(f"{where}: file {p!r} content must be a string")
+        try:
+            c.encode("utf-8")
+        except UnicodeEncodeError:
+            raise EvalSetError(
+                f"{where}: file {p!r} content is not UTF-8 encodable") from None
     return row
 
 
@@ -494,10 +603,14 @@ def grade_row(task: dict, row: dict | None) -> tuple[bool, str]:
         if path not in files:
             return False, f"file missing: {path}"
         try:
-            actual = json.loads(files[path])
-        except json.JSONDecodeError as exc:
+            actual = _strict_json_loads(files[path])
+            equal = _strict_json_equal(actual, oracle["expected"])
+        except (ValueError, RecursionError) as exc:
+            # Duplicate keys / NaN / Infinity / deep nesting in candidate
+            # content fail this row; they must never pass by last-wins or
+            # crash the grader with a raw RecursionError.
             return False, f"file is not valid JSON: {path}: {exc}"
-        if _strict_json_equal(actual, oracle["expected"]):
+        if equal:
             return True, "ok"
         return False, f"JSON mismatch in {path}"
 
@@ -601,6 +714,40 @@ def oracle_type_counts(tasks: list[dict]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def _bounded_repr(value: str) -> str:
+    """repr() of user input, length-bounded and control-char escaped."""
+    if len(value) > 64:
+        return repr(value[:64]) + "..."
+    return repr(value)
+
+
+def task_summary(task: dict) -> dict:
+    """Fixed-size, leak-free summary of one validated task.
+
+    Only id/category/difficulty/oracle type plus the prompt's byte/char
+    size and SHA-256 fingerprint: the prompt, oracle and notes are never
+    included, so summaries are safe to log or diff between set versions.
+    """
+    prompt = task["prompt"]
+    try:
+        prompt_bytes = prompt.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # A JSON "\ud800" escape loads as a lone surrogate, which has no
+        # UTF-8 encoding (hence no byte size or fingerprint).  Fail cleanly
+        # without echoing any of the prompt.
+        raise EvalSetError(
+            f"task {task['id']}: prompt is not encodable as UTF-8") from exc
+    return {
+        "id": task["id"],
+        "category": task["category"],
+        "difficulty": task["difficulty"],
+        "oracle_type": task["oracle"]["type"],
+        "prompt_bytes": len(prompt_bytes),
+        "prompt_chars": len(prompt),
+        "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evalset", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -612,11 +759,26 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("set")
     p_score.add_argument("results")
 
-    p_list = sub.add_parser("list", help="list tasks in an eval set")
+    p_list = sub.add_parser("list", help="list task summaries in an eval set")
     p_list.add_argument("set")
+    p_list.add_argument("--json", action="store_true", dest="as_json",
+                        help="print summaries as a JSON array")
+    p_list.add_argument("--category", metavar="CATEGORY",
+                        help=f"only tasks in this category ({'|'.join(CATEGORIES)})")
+
+    p_show = sub.add_parser("show", help="show one task summary by id")
+    p_show.add_argument("set")
+    p_show.add_argument("task_id", metavar="ID")
+    p_show.add_argument("--json", action="store_true", dest="as_json",
+                        help="print the summary as a JSON object")
 
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "list" and args.category is not None \
+                and args.category not in CATEGORIES:
+            raise EvalSetError(
+                f"unknown category {_bounded_repr(args.category)}: "
+                f"expected one of {', '.join(CATEGORIES)}")
         tasks = load_set(args.set)
         if args.cmd == "validate":
             cats = sorted({t["category"] for t in tasks})
@@ -626,8 +788,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.cmd == "list":
-            for t in tasks:
-                print(f"{t['id']}\t{t['category']}\t{t['difficulty']}\t{t['oracle']['type']}")
+            selected = [t for t in tasks
+                        if args.category is None or t["category"] == args.category]
+            if len(selected) > MAX_LIST_TASKS:
+                raise EvalSetError(
+                    f"too many tasks to list: {len(selected)} > {MAX_LIST_TASKS}; "
+                    "narrow with --category or use show")
+            if args.as_json:
+                # Summarise everything before printing anything, so a bad
+                # prompt fails the whole call instead of half a listing.
+                summaries = [task_summary(t) for t in selected]
+                print(json.dumps(summaries, indent=2))
+            else:
+                # Plain list keeps its original four columns exactly, so
+                # existing consumers parsing them do not break; sizes and
+                # fingerprints are in --json list and show.
+                for t in selected:
+                    print(f"{t['id']}\t{t['category']}\t{t['difficulty']}\t{t['oracle']['type']}")
+            return 0
+        if args.cmd == "show":
+            task = next((t for t in tasks if t["id"] == args.task_id), None)
+            if task is None:
+                raise EvalSetError(
+                    f"unknown task id {_bounded_repr(args.task_id)}")
+            summary = task_summary(task)
+            if args.as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                for key, value in summary.items():
+                    print(f"{key}={value}")
             return 0
         rows = load_results(args.results)
         summary = grade_results(tasks, rows)

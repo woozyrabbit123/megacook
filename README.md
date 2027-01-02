@@ -39,9 +39,12 @@ A small, **free-only** local LLM router and quota-aware worker autoscaler for Li
 It puts one OpenAI-compatible endpoint on `127.0.0.1:8787` in front of several free
 provider tiers and decides how many local agent workers the machine can afford to run.
 
-## Worker node join (registry slice)
+## Worker node join and dispatch
 
-Register this machine with a running router (one command). This is registry/heartbeat only; it does **not** dispatch jobs to remote nodes.
+Register this machine with a running router (one command), then give it real
+work: jobs submitted to the router are claimed under a lease by a joined node,
+run on that machine against its own local (free-only) megacook router, and the
+answer is reported back. No second listener or queue token is needed.
 
 ```bash
 # on the router: set a join token in config
@@ -53,10 +56,23 @@ Register this machine with a running router (one command). This is registry/hear
 export MEGACOOK_NODE_JOIN_TOKEN="..."
 megacook node join http://127.0.0.1:8787 --name "$(hostname)" --once   # register + one heartbeat (test/script)
 megacook node join http://127.0.0.1:8787 --name "$(hostname)"          # register + heartbeat loop
+megacook node join http://127.0.0.1:8787 --work                        # join + run dispatched jobs
+megacook node submit http://127.0.0.1:8787 "summarise this" --id job-1 # queue a job for joined nodes
+megacook node job http://127.0.0.1:8787 job-1                         # state + result
 
 # leave
 megacook node leave http://127.0.0.1:8787 <node_id> --node-token <node_token>
 ```
+
+Dispatch is lease-based (the same queue store as `megacook remote-queue`,
+hosted by the router in `<state_dir>/node-jobs.json`): submitting and reading
+results need the join token; claiming, heartbeating, finishing or abandoning a
+lease additionally need that node's own token, and a lease can only be finished
+by the node that claimed it. If a node dies mid-job the lease expires and the
+job is handed out again (bounded attempts). The kill switch refuses claims, so
+jobs pause instead of running; execution goes through the worker machine's
+local router, so the £0 free-only wall and privacy gates still apply, and a
+non-loopback `--llm-url` needs `--allow-remote-llm`.
 
 `GET /v1/nodes` and `GET /v1/status` show connected/stale nodes (`stale_after_seconds`, default 90). Missing/invalid join token is refused. The join token comes from `--token`, else `MEGACOOK_NODE_JOIN_TOKEN`, else `[nodes] join_token` in the local config. Re-joining after a restart registers a new `node_id`; the old entry stays listed (stale) until removed with `node leave`.
 
@@ -224,6 +240,28 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
+## Ask one question (`megacook ask`)
+
+The simplest way to ask megacook one question, without curling the router or
+setting up a batch. The prompt goes to the local router as an ordinary
+chat-completions request, so the kill switch, £0/free-model wall, privacy
+and approval checks all apply exactly as they do for any other client:
+
+```bash
+megacook ask "summarise the trade-offs of X in three bullets"
+echo "what is 2+2?" | megacook ask            # prompt from stdin
+megacook ask --model auto --json "ping"       # {answer, model, ...} as JSON
+megacook ask --timeout 30 "slow question"     # seconds to wait for the router
+```
+
+`--model` defaults to `auto` (free models only), `--timeout` to the config
+timeout, and `--router-url` to the config port on `127.0.0.1` (literal
+loopback only — a non-loopback URL is a usage error). Exit codes: 0 answer
+printed, 1 router refused/unreachable (including the kill switch), 2 usage
+error. The prompt and upstream error bodies never appear in error messages.
+`python -m megacook.ask` accepts the same flags. For many records or a long
+document, use `megacook batch` below instead.
+
 ## Batch and document processing (`megacook batch`)
 
 Process many records or a long document through the local router, with
@@ -315,7 +353,7 @@ config snippet — to route to it, as fallback or preferred, with local-only req
 via model `local` or the `x-megacook-local-only` header); more free keys add lanes
 (free first). Paid providers are hard-denied on
 the free allowlist — a paid or trial key cannot be used as a booster. Another machine
-as a worker node is not wired to capacity yet (`megacook doctor` says "not yet wired").
+as a worker node adds counted capacity and runs dispatched jobs (`node submit` / `node join --work`).
 Removing any of it falls back to the same £0 mode.
 
 ## Install

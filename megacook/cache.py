@@ -13,6 +13,27 @@ from pathlib import Path
 
 from .private_fs import atomic_write_text
 
+
+def dumps_utf8(obj, **kwargs) -> bytes:
+    """JSON-encode ``obj`` to bytes, surviving lone surrogates.
+
+    ``json.loads`` yields a lone surrogate for a ``\\ud800`` escape in a
+    client request or an upstream reply; ``json.dumps(..., ensure_ascii=
+    False).encode()`` then raises ``UnicodeEncodeError``, turning a
+    well-formed JSON payload into a 500 at hash/cache-key/response sites.
+    Well-formed text keeps byte-identical UTF-8 output (so existing cache
+    keys and wire bytes do not change); only when a lone surrogate is
+    present does this fall back to ASCII-escaped JSON, which round-trips
+    the exact code points through ``json.loads``.  Callers must not pass
+    ``ensure_ascii``; other ``json.dumps`` errors (unserialisable values,
+    ``allow_nan=False``) still propagate.
+    """
+    try:
+        return json.dumps(obj, ensure_ascii=False, **kwargs).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(obj, ensure_ascii=True, **kwargs).encode("ascii")
+
+
 # Fields that change the completion and therefore the cache key.
 KEY_FIELDS = (
     "model", "messages", "temperature", "top_p", "stop", "seed", "tools", "tool_choice",
@@ -60,8 +81,8 @@ def cache_key(body, agent: str, trust: str, gate: str = "") -> str:
         "gate": gate or "",
         "request": normalize_request(body),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode()).hexdigest()
+    raw = dumps_utf8(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _validate_ttl(ttl_seconds) -> float:
@@ -106,7 +127,7 @@ def _validate_limit(name, value) -> int:
 
 
 def _sse(obj) -> bytes:
-    return b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n"
+    return b"data: " + dumps_utf8(obj) + b"\n\n"
 
 
 def completion_to_events(body: dict) -> list:

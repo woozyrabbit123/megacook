@@ -14,7 +14,8 @@ def test_neutralize_handles_non_str_and_nested_delimiters():
 
 def test_wrap_untrusted_serialises_non_str_content_and_cleans_source():
     wrapped = wrap_untrusted({"a": 1}, source="web\nline")
-    assert wrapped.startswith(BEGIN + " source=web line\n") and wrapped.endswith("\n" + END)
+    # label is one safe token (#301): a space would let it spoof header fields
+    assert wrapped.startswith(BEGIN + " source=web-line\n") and wrapped.endswith("\n" + END)
     assert json.dumps({"a": 1}) in wrapped
     assert wrap_untrusted("body", source="\n ").startswith(BEGIN + " source=external\n")
     assert json_text(None) == "null" and json_text(object()).startswith("<object object at")

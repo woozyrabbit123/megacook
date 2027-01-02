@@ -11,7 +11,8 @@ State lives in a coordination directory (default ``~/zenith-coord``, override
   reviews.jsonl   {"ts","bot","date","did","failed","improvement"[,"key","sig"]}
 
 Every write is signed with the bot's Ed25519 key once the bot has a registered key
-(private key in ``~/.config/zc/keys/<bot>.ed25519``, 0600; public keys registered in
+(private key in ``~/.config/zc/keys/<bot>.ed25519``, 0600 in a 0700 dir, refused
+on load if linked or group/world-accessible; public keys registered in
 ``board.json``).  ``zc verify`` exits non-zero (1) when any entry is BAD-SIG
 (``--advisory`` restores report-only rc 0); unsigned entries are accepted only for a bot
 with no registered key yet and are flagged by ``zc verify`` / ``zc brief``.  Retired
@@ -507,27 +508,112 @@ def _fingerprint(pub):
     return hashlib.sha256(pub).hexdigest()[:16]
 
 
-def _load_private(bot):
+def _ensure_private_key_dir(directory):
+    """Create/tighten the private-key directory to 0700, failing closed.
+
+    A pre-existing loose directory is tightened (``makedirs(mode=0o700)``
+    alone leaves it 0755); a symlinked, non-directory or wrong-owner path is
+    refused before any key material is written through it.  The check and
+    the chmod go through an ``O_NOFOLLOW`` directory fd so neither follows a
+    planted link.
+    """
     try:
-        with open(_priv_path(bot), "r", encoding="ascii") as f:
-            raw = f.read().strip()
-        seed = bytes.fromhex(raw)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd = os.open(directory,
+                     os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise Usage(f"refused: private key directory {directory} is not a "
+                    "private directory", 12)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise Usage(f"refused: private key directory {directory} is not a "
+                        "private directory", 12)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _load_private(bot):
+    """Load the bot's seed, or None if absent/unusable/unsafe.
+
+    Fail closed like SSH: a symlinked, hardlinked, non-regular, wrong-owner
+    or group/world-accessible key file is refused rather than silently used
+    for signing.  ``O_NONBLOCK`` keeps a planted FIFO from hanging the load;
+    the read is bounded (a seed is 64 hex chars).
+    """
+    try:
+        fd = os.open(_priv_path(bot),
+                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            return None
+        chunks, total = [], 0
+        while total <= 4096:
+            chunk = os.read(fd, 4097 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > 4096:
+            return None
+        seed = bytes.fromhex(b"".join(chunks).decode("ascii").strip())
         return seed if len(seed) == 32 else None
     except (OSError, ValueError):
         return None
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_key_file(path, data, mode):
+    """Replace ``path`` with ``data`` via an unpredictable temp file.
+
+    ``mkstemp`` creates the temp ``O_CREAT|O_EXCL`` at 0600, so a planted
+    symlink/hardlink/loose file at a guessable temp name is never followed,
+    truncated or chmodded, and the seed is never world-readable waiting for
+    a post-write chmod.  ``fchmod`` to the final mode happens before any
+    bytes are written.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write on key file")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:  # make the rename itself durable where the platform allows it
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def _write_private_path(path, seed):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, (seed.hex() + "\n").encode("ascii"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _ensure_private_key_dir(os.path.dirname(path) or ".")
+    _atomic_write_key_file(path, (seed.hex() + "\n").encode("ascii"), 0o600)
 
 
 def _keys_dir(d):
@@ -535,13 +621,12 @@ def _keys_dir(d):
 
 
 def _write_pub(path, pub):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="ascii") as f:
-        f.write(base64.b64encode(pub).decode("ascii") + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    # Public keys stay 0644 so the other bots can read them, but the write
+    # still goes through mkstemp: a planted symlink at a predictable temp
+    # name must not turn keygen/register/rotate into an arbitrary-file
+    # truncation.
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    _atomic_write_key_file(path, base64.b64encode(pub) + b"\n", 0o644)
 
 
 def _read_pub_file(path):
@@ -852,7 +937,7 @@ def _flag_verify(d, results, counts):
 def cmd_keygen(d, bot_arg=None):
     bot = _bot_from(bot_arg)
     keydir = default_key_dir()
-    os.makedirs(keydir, mode=0o700, exist_ok=True)
+    _ensure_private_key_dir(keydir)
     with _lock(d):
         if os.path.exists(_priv_path(bot)):
             raise Usage(f"private key already exists for {bot}; use rotate-key", 2)
@@ -955,7 +1040,12 @@ def cmd_rotate_key(d, bot_arg=None, new_pub_arg=None, sig=None):
         if _key_registered_other_bot(d, bot, fp):
             raise Usage(f"refused: key {fp} is already registered to another bot", 12)
         old_priv = _priv_path(bot)
-        if os.path.exists(old_priv):
+        _ensure_private_key_dir(default_key_dir())
+        if os.path.lexists(old_priv):
+            info = os.lstat(old_priv)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise Usage(f"refused: private key path for {bot} is not a "
+                            "regular file; not retiring it", 12)
             retired_key = os.path.join(default_key_dir(), f"{bot}.{old_fp}.ed25519")
             os.replace(old_priv, retired_key)
             os.chmod(retired_key, 0o600)
@@ -1639,6 +1729,111 @@ def snapshot(directory=None):
     }
 
 
+
+# ------------------------------------------------------------------ claims report
+MAX_CLAIMS_BYTES = 4 * 1024 * 1024
+
+def _claim_field(value, limit):
+    # Str only: str() of a planted dict/list field would repr nested
+    # material (e.g. a sig) into the report. _one_line alone leaves
+    # ESC/other control chars, so strip C0/C1/DEL for terminal safety.
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", _one_line(value, limit))
+
+def claims_report(d, *, holder=None, status=None, open_only=False,
+                  limit=50, now=None):
+    """Read-only claims list/report; brief only shows 4 open items truncated.
+
+    Never creates the directory or lock, never returns key/sig material
+    (only signed=True/False), fields capped and terminal-safe. Corrupt
+    lines are counted, not presented. Only the last MAX_CLAIMS_BYTES
+    are read; ``truncated`` says when totals cover that tail only.
+    """
+    if status is not None and status not in ("claimed", "done", "released"):
+        raise Usage(f"unknown claim status {status!r}", 2)
+    if isinstance(limit, bool):
+        raise Usage(f"invalid claims limit {limit!r}", 2)
+    try:
+        limit = max(1, min(int(limit), 500))
+    except (TypeError, ValueError, OverflowError):
+        raise Usage(f"invalid claims limit {limit!r}", 2) from None
+    now = now or _now()
+    claims, corrupt, truncated = [], 0, False
+    path = _path(d, "claims.jsonl")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:  # symlink (ELOOP), permission, not-a-directory...
+        raise Usage(f"claims.jsonl unreadable: {exc.strerror or exc}", 2) from None
+    if fd is not None:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise Usage("claims.jsonl is not a regular file", 2)
+            start = max(0, info.st_size - MAX_CLAIMS_BYTES)
+            truncated = bool(start)
+            raw = os.pread(fd, info.st_size - start, start)
+        except OSError as exc:
+            raise Usage(f"claims.jsonl unreadable: {exc.strerror or exc}",
+                        2) from None
+        finally:
+            os.close(fd)
+        lines = raw.decode("utf-8", "replace").splitlines()
+        if start:
+            lines = lines[1:]  # first line may be cut mid-record
+            corrupt += 1
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                corrupt += 1
+                continue
+            if not isinstance(entry, dict) or not isinstance(entry.get("item"), str):
+                corrupt += 1
+                continue
+            claims.append(entry)
+    counts = {}
+    for entry in claims:
+        key = entry.get("status") if entry.get("status") in (
+            "claimed", "done", "released") else "other"
+        counts[key] = counts.get(key, 0) + 1
+    open_items = _open_claims(claims, now)
+    rows = open_items if open_only else list(reversed(claims))
+    if holder:
+        rows = [r for r in rows if r.get("bot") == holder]
+    if status:
+        rows = [r for r in rows if r.get("status") == status]
+    shown = [{
+        "ts": _claim_field(r.get("ts"), 32), "bot": _claim_field(r.get("bot"), 32),
+        "item": _claim_field(r.get("item"), 160),
+        "status": _claim_field(r.get("status"), 16),
+        "note": _claim_field(r.get("note"), 200),
+        "signed": bool(r.get("sig")),
+    } for r in rows[:limit]]
+    return {"counts": counts, "total": len(claims), "open": len(open_items),
+            "corrupt_lines": corrupt, "matched": len(rows),
+            "truncated": truncated, "claims": shown}
+
+def cmd_claims(d, holder=None, status=None, open_only=False, limit=50,
+               as_json=False):
+    result = claims_report(d, holder=holder, status=status,
+                           open_only=open_only, limit=limit)
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("claims total=%d open=%d corrupt=%d counts=%s%s" % (
+            result["total"], result["open"], result["corrupt_lines"],
+            result["counts"], " truncated=tail-only" if result["truncated"] else ""))
+        for row in result["claims"]:
+            print("  %s %-8s %-9s %s %s" % (row["ts"], row["bot"],
+                  row["status"], row["item"], row["note"]))
+    return 0
+
 # ---------------------------------------------------------------- CLI
 
 def _build_parser():
@@ -1727,6 +1922,12 @@ def _build_parser():
     ap.add_argument("--on-behalf", action="store_true",
                     help="also require the token when appending a claim")
 
+    cl = sub.add_parser("claims", help="list/report claims (read-only)")
+    cl.add_argument("--holder", default=None, help="only this bot")
+    cl.add_argument("--status", choices=("claimed", "done", "released"))
+    cl.add_argument("--open-only", action="store_true")
+    cl.add_argument("--limit", type=int, default=50)
+    cl.add_argument("--json", action="store_true", dest="as_json")
     sub.add_parser("brief", help="print the 15-line summary")
     return p
 
@@ -1797,6 +1998,10 @@ def main(argv=None):
         if args.cmd == "append-signed":
             return cmd_append_signed(d, args.entry, on_behalf=args.on_behalf,
                                      bot_arg=args.bot)
+        if args.cmd == "claims":
+            return cmd_claims(d, holder=args.holder, status=args.status,
+                              open_only=args.open_only, limit=args.limit,
+                              as_json=args.as_json)
         if args.cmd == "brief":
             return cmd_brief(d, bot_arg=args.bot)
     except Usage as e:

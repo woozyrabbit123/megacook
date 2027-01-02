@@ -187,6 +187,12 @@ def check_free(provider: str, model: dict, extra=()) -> None:
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
+    if "paid" in model and model["paid"] is not False:
+        # A paid declaration contradicts free = true, in any form: the
+        # send-path exclusions test ``paid is True``, so a typo such as
+        # paid = "true" or paid = 1 would otherwise be treated as
+        # not-paid and routed. Only paid = false (or absent) is free.
+        raise ConfigError(f"{provider}/{mid}: model declares paid; refused under the £0 wall")
     if provider == "openrouter":
         # OpenRouter's own auto free router ("Free Models Router", 0/0 pricing,
         # 200k context) has no ":free" suffix. Exact match only - every other
@@ -897,9 +903,9 @@ def validate(cfg: dict) -> dict:
         _num(ow, "retry_backoff_seconds", 0)
         if not isinstance(ow["checkpoint_dir"], str):
             raise ConfigError("opencode_workers.checkpoint_dir must be a path string")
-        _int(ow, "events_max_bytes", 1024)
+        _int(ow, "events_max_bytes", 1024, 64 * 1024 * 1024)
         _int(ow, "max_concurrency", 1, 64)
-        _int(ow, "job_timeout_seconds", 1)
+        _int(ow, "job_timeout_seconds", 1, 7 * 24 * 3600)
         _int(ow, "max_attempts", 1, 10)
         _num(ow, "backoff_base_seconds", 0, True)
         _num(ow, "backoff_max_seconds", 0, True)

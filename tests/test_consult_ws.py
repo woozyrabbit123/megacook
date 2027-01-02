@@ -272,7 +272,11 @@ def test_cdp_http_body_over_cap_refused(monkeypatch):
             reads.append(n)
             return b"x" * (100 if n < 0 else min(n, 100))
 
-    monkeypatch.setattr(ws_module, "urlopen", lambda req, timeout: Resp())
+    class Opener:
+        def open(self, req, timeout=None):
+            return Resp()
+
+    monkeypatch.setattr(ws_module, "_build_opener", lambda: Opener())
     with pytest.raises(TransportError, match="too large"):
         CDP("http://127.0.0.1:9222").version()
     assert reads == [9]  # capped read: cap + 1, never unbounded

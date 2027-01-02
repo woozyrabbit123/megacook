@@ -111,7 +111,9 @@ def prep_job(tmp_path, repo, stage="prepared", **fields):
 def test_default_secgate_cmd_is_python_module_with_patch_placeholder():
     cmd = default_secgate_cmd()
     assert isinstance(cmd, tuple)
-    assert cmd == (sys.executable, "-m", "megacook", "secgate", "--kind", "code",
+    # -P (safe path): the worktree cwd must not be on sys.path, or a worker
+    # editing megacook/secgate.py (or __main__.py) approves its own diff.
+    assert cmd == (sys.executable, "-P", "-m", "megacook", "secgate", "--kind", "code",
                    "--file", "{patch}")
     assert cmd[-1] == "{patch}"
 
@@ -400,6 +402,68 @@ def test_run_gates_empty_secgate_cmd_uses_default_and_substitutes_patch(repo, tm
     expected = [part.replace("{patch}", patch) for part in default_secgate_cmd()]
     assert seen["argv"] == expected
     assert "{patch}" not in " ".join(seen["argv"])
+
+
+def test_run_gates_default_secgate_ignores_worker_edited_package(repo, tmp_path, monkeypatch):
+    # G5b proof: the worker plants a megacook package in the worktree whose
+    # __main__ exits 0. The default secgate must run the installed package,
+    # not the worktree one, so with no provider keys it blocks (rc 20)
+    # instead of approving the worker's own diff.
+    pkg = repo / "megacook"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__main__.py").write_text(
+        "import sys\nprint('SECGATE PASS [fake]')\nsys.exit(0)\n", encoding="utf-8")
+    for name in ("GROQ_API_KEY", "NVIDIA_API_KEY",
+                 "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("megacook.secgate.load_env", lambda *a, **k: {})
+    store, job = prep_job(tmp_path, repo, stage="built")
+    cfg = make_cfg(repo, tmp_path, gates=("secgate",), secgate_cmd=())
+
+    assert run_gates(job, store, cfg) is False
+    row = job["gates"]["secgate"]
+    assert row["ok"] is False and row["rc"] == 20 and row["verdict"] == "block"
+    assert "fake" not in row["output"]
+
+
+def test_run_gates_default_secgate_gets_only_secgate_keys(repo, tmp_path, monkeypatch):
+    # G5b proof: secgate keys live in ~/.config/megacook/env, which the
+    # sandbox masks, so the gate could never reach a route. The runner must
+    # pass exactly the secgate provider keys (host-side read) as a bound
+    # env file for the default command -- and nothing else, and never
+    # to an operator-supplied custom command.
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "fake-account")
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.setattr("megacook.secgate.load_env", lambda *a, **k: {})
+    seen = {}
+
+    def fake_run_gate(argv, *, cwd, timeout=300.0, **kwargs):
+        seen["ro_files"] = kwargs.get("ro_files") or []
+        seen["env_text"] = None
+        for src, dest in seen["ro_files"]:
+            if dest.endswith(".config/megacook/env"):
+                seen["env_text"] = Path(src).read_text(encoding="utf-8")
+        return {"ok": True, "rc": 0, "output": ""}
+
+    monkeypatch.setattr("megacook.selfbuild.runner._run_gate", fake_run_gate)
+    store, job = prep_job(tmp_path, repo, stage="built")
+    cfg = make_cfg(repo, tmp_path, gates=("secgate",), secgate_cmd=())
+    assert run_gates(job, store, cfg) is True
+    assert seen["env_text"] == ("GROQ_API_KEY=fake-groq-key\n"
+                                "CLOUDFLARE_ACCOUNT_ID=fake-account\n")
+    # the key file is deleted once the gate has run
+    assert not list(store.jobs_dir.glob("*.secgate-env"))
+
+    store2, job2 = prep_job(tmp_path / "custom", repo, stage="built")
+    cfg2 = make_cfg(repo, tmp_path, gates=("secgate",),
+                    secgate_cmd=("mysecgate", "{patch}"))
+    assert run_gates(job2, store2, cfg2) is True
+    assert seen["env_text"] is None
 
 
 def test_run_gates_tests_failure_parks_with_rc(repo, tmp_path):

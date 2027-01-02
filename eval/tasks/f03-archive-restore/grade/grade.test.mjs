@@ -24,12 +24,17 @@ test("f03: restoreHabit brings an archived habit back", () => {
   const [gym, read] = s.habits;
   s = lib.archiveHabit(s, gym.id);
   s = lib.restoreHabit(s, gym.id);
+  assert.equal(s.habits[0].archived, false);
   assert.deepEqual(lib.activeHabits(s), [gym.id, read.id]);
 });
 
 test("f03: summary excludes archived habits from total, doneToday and longestStreak", () => {
   let s = twoHabits();
   const [gym, read] = s.habits;
+  // Gym's streak (3) must beat Read's (1): if longestStreak counted
+  // archived habits it would be 3, so expecting 1 discriminates.
+  s = lib.tick(s, gym.id, "2026-03-08");
+  s = lib.tick(s, gym.id, "2026-03-09");
   s = lib.tick(s, gym.id, "2026-03-10");
   s = lib.tick(s, read.id, "2026-03-10");
   s = lib.archiveHabit(s, gym.id);
@@ -53,4 +58,16 @@ test("f03: archiving one habit leaves the others tickable and active", () => {
   s = lib.tick(s, read.id, "2026-03-10");
   assert.deepEqual(s.habits[1].ticks, ["2026-03-10"]);
   assert.deepEqual(lib.activeHabits(s), [read.id]);
+});
+
+test("f03: archiveHabit throws RangeError on an unknown habit id", () => {
+  const s = twoHabits();
+  assert.throws(() => lib.archiveHabit(s, "nope"), RangeError);
+});
+
+test("f03: restoreHabit throws RangeError on an unknown habit id", () => {
+  let s = twoHabits();
+  const [gym] = s.habits;
+  s = lib.archiveHabit(s, gym.id);
+  assert.throws(() => lib.restoreHabit(s, "nope"), RangeError);
 });

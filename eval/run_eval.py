@@ -32,7 +32,11 @@ The optional meta sidecar (EVAL_META_FILE) carries builder-side measurements:
       "model": "...", "provider": "..."
     }
 `tokens` may also be a bare integer. Fields left out are recorded as null
-(never guessed). Pass --router-url to additionally snapshot the router's own
+(never guessed). The sidecar is untrusted: a symlink/non-regular/oversized
+file is refused, only an allowlisted bounded projection is recorded as
+``builder_meta`` (unknown keys dropped), and invalid figures become null
+with a ``builder_meta_error`` note instead of crashing or being guessed.
+Pass --router-url to additionally snapshot the router's own
 /stats usage per task (delta of usage.by_model by provider prefix).
 
 Controls (calibration; never counted as product measurements):
@@ -47,9 +51,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -136,72 +142,284 @@ def apply_mutant(task, workdir: Path, mutant_id: str):
     return m
 
 
-def normalise_tokens(meta):
-    """Return (tokens_dict_or_none, source)."""
+# The builder is the untrusted side and knows EVAL_META_FILE, while the
+# results JSONL is shared/committed as evidence. The meta sidecar is
+# therefore read fail-closed (no symlink/non-regular file, bounded size)
+# and only an allowlisted, bounded projection is ever recorded: unknown
+# keys are dropped, never copied verbatim, and invalid figures become
+# null plus an error note -- never a crash and never a guessed number.
+META_MAX_BYTES = 256 * 1024
+META_MAX_STR = 512
+META_MAX_PROVIDER = 128
+META_MAX_PROVIDERS = 64
+META_MAX_COUNT = 10**15
+
+
+def read_builder_meta(meta_file):
+    """Return (meta_dict_or_None, error_or_None) for the builder sidecar.
+
+    A missing file is normal (the sidecar is optional) and is not an
+    error. A symlink, non-regular file, oversized file, non-UTF-8 or
+    non-object JSON is refused whole: nothing from it is recorded.
+    """
+    try:
+        fd = os.open(meta_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        return None, f"builder meta file refused: {e.strerror or e}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "builder meta file refused: not a regular file"
+        if st.st_size > META_MAX_BYTES:
+            return None, f"builder meta file refused: {st.st_size} bytes exceeds {META_MAX_BYTES} cap"
+        chunks = []
+        remaining = META_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as e:
+        return None, f"builder meta file refused: {e.strerror or e}"
+    finally:
+        os.close(fd)
+    if len(raw) > META_MAX_BYTES:
+        return None, f"builder meta file refused: exceeds {META_MAX_BYTES} byte cap"
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        return None, f"builder meta file is not valid JSON: {e}"
+    if not isinstance(meta, dict):
+        return None, "builder meta file refused: top level is not a JSON object"
+    return meta, None
+
+
+def _valid_count(value):
+    """A finite, non-negative integral count within bounds, else None.
+
+    Bools are refused (True is not 1 token), as are inf/NaN, negatives,
+    non-integral floats and absurd magnitudes.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= META_MAX_COUNT else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and 0 <= value <= META_MAX_COUNT:
+            return int(value)
+    return None
+
+
+def normalise_tokens(meta, errors):
+    """Return (tokens_dict_or_None, source). Invalid figures append to
+    ``errors`` and null the whole measurement rather than guessing."""
     if not isinstance(meta, dict):
         return None, None
     tok = meta.get("tokens")
     by_provider = {}
     total = None
+    invalid = False
 
     def add_provider(name, entry):
-        if not isinstance(entry, dict):
+        nonlocal invalid
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > META_MAX_PROVIDER
+            or not isinstance(entry, dict)
+        ):
+            invalid = True
             return
-        p = int(entry.get("prompt_tokens") or 0)
-        c = int(entry.get("completion_tokens") or 0)
-        t = entry.get("total_tokens")
-        t = int(t) if t is not None else p + c
+        values = {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if entry.get(key) is None:
+                values[key] = None
+            else:
+                values[key] = _valid_count(entry[key])
+                if values[key] is None:
+                    invalid = True
+                    return
+        p = values["prompt_tokens"] or 0
+        c = values["completion_tokens"] or 0
+        t = values["total_tokens"] if values["total_tokens"] is not None else p + c
+        if t > META_MAX_COUNT:
+            invalid = True
+            return
         cur = by_provider.setdefault(
             name, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "requests": 0}
         )
         cur["prompt_tokens"] += p
         cur["completion_tokens"] += c
         cur["total_tokens"] += t
+        if cur["total_tokens"] > META_MAX_COUNT:
+            invalid = True
 
-    if isinstance(tok, dict):
-        bp = tok.get("by_provider")
-        if isinstance(bp, dict):
-            for name, entry in bp.items():
-                add_provider(str(name), entry)
-        elif isinstance(bp, list):
-            for entry in bp:
-                if isinstance(entry, dict):
-                    add_provider(str(entry.get("provider") or "unknown"), entry)
-        if tok.get("total") is not None:
-            total = int(tok["total"])
-    elif isinstance(tok, (int, float)):
-        total = int(tok)
+    if tok is not None:
+        if isinstance(tok, dict):
+            bp = tok.get("by_provider")
+            if bp is not None:
+                if isinstance(bp, dict):
+                    if len(bp) > META_MAX_PROVIDERS:
+                        invalid = True
+                    else:
+                        for name, entry in bp.items():
+                            add_provider(name, entry)
+                elif isinstance(bp, list):
+                    if len(bp) > META_MAX_PROVIDERS:
+                        invalid = True
+                    else:
+                        for entry in bp:
+                            if isinstance(entry, dict):
+                                add_provider(entry.get("provider") or "unknown", entry)
+                            else:
+                                invalid = True
+                else:
+                    invalid = True
+            if tok.get("total") is not None:
+                total = _valid_count(tok["total"])
+                if total is None:
+                    invalid = True
+        else:
+            total = _valid_count(tok)
+            if total is None:
+                invalid = True
     usage = meta.get("usage")
-    if isinstance(usage, list):
-        for entry in usage:
-            if isinstance(entry, dict):
-                add_provider(str(entry.get("provider") or "unknown"), entry)
+    if usage is not None:
+        if isinstance(usage, list) and len(usage) <= META_MAX_PROVIDERS:
+            for entry in usage:
+                if isinstance(entry, dict):
+                    add_provider(entry.get("provider") or "unknown", entry)
+                else:
+                    invalid = True
+        else:
+            invalid = True
 
+    if invalid or len(by_provider) > META_MAX_PROVIDERS:
+        errors.append("builder meta token figures invalid; tokens recorded as null")
+        return None, None
     if by_provider:
         summed = sum(v["total_tokens"] for v in by_provider.values())
+        if summed > META_MAX_COUNT:
+            errors.append("builder meta token figures invalid; tokens recorded as null")
+            return None, None
         if total is None:
             total = summed
-        for v in by_provider.values():
-            v["requests"] = v.get("requests", 0)
         return {"total": total, "by_provider": by_provider}, "builder_meta"
     if total is not None:
         return {"total": total, "by_provider": {}}, "builder_meta"
     return None, None
 
 
+# Allowlisted scalar sidecar fields (docstring contract + crew_worker).
+# Anything else the builder writes is dropped, not recorded.
+_META_STR_FIELDS = ("engine", "model", "provider", "task_id", "run_id", "tokens_source")
+_META_SANDBOX_STR_FIELDS = ("mechanism", "run_dir", "log", "session")
+
+
+def _bounded_str(value):
+    return value if isinstance(value, str) and len(value) <= META_MAX_STR else None
+
+
+def _meta_extras(meta, errors):
+    extras = {}
+    for key in _META_STR_FIELDS:
+        if meta.get(key) is None:
+            continue
+        value = _bounded_str(meta[key])
+        if value is None:
+            errors.append(f"builder meta field {key!r} invalid; dropped")
+        else:
+            extras[key] = value
+    if meta.get("rc") is not None:
+        rc = meta["rc"]
+        if isinstance(rc, bool) or not isinstance(rc, int) or not -512 <= rc <= 512:
+            errors.append("builder meta field 'rc' invalid; dropped")
+        else:
+            extras["rc"] = rc
+    if meta.get("timed_out") is not None:
+        if isinstance(meta["timed_out"], bool):
+            extras["timed_out"] = meta["timed_out"]
+        else:
+            errors.append("builder meta field 'timed_out' invalid; dropped")
+    if meta.get("seconds") is not None:
+        seconds = meta["seconds"]
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            # Bounds before isfinite: math.isfinite() raises OverflowError
+            # on a huge int (e.g. a 4000-digit JSON integer).
+            or not 0 <= seconds <= META_MAX_COUNT
+            or not math.isfinite(seconds)
+        ):
+            errors.append("builder meta field 'seconds' invalid; dropped")
+        else:
+            extras["seconds"] = seconds
+    if meta.get("sandbox") is not None:
+        sandbox = meta["sandbox"]
+        if not isinstance(sandbox, dict):
+            errors.append("builder meta field 'sandbox' invalid; dropped")
+        else:
+            kept = {}
+            for key in _META_SANDBOX_STR_FIELDS:
+                if sandbox.get(key) is None:
+                    continue
+                value = _bounded_str(sandbox[key])
+                if value is None:
+                    errors.append(f"builder meta field 'sandbox.{key}' invalid; dropped")
+                else:
+                    kept[key] = value
+            if sandbox.get("allowed") is not None:
+                allowed = sandbox["allowed"]
+                if (
+                    isinstance(allowed, list)
+                    and len(allowed) <= META_MAX_PROVIDERS
+                    and all(_bounded_str(v) is not None for v in allowed)
+                ):
+                    kept["allowed"] = list(allowed)
+                else:
+                    errors.append("builder meta field 'sandbox.allowed' invalid; dropped")
+            dropped = set(sandbox) - set(_META_SANDBOX_STR_FIELDS) - {"allowed"}
+            if dropped:
+                errors.append(f"builder meta sandbox: {len(dropped)} unknown key(s) dropped")
+            extras["sandbox"] = kept
+    known = set(_META_STR_FIELDS) | {"rc", "timed_out", "seconds", "sandbox",
+                                     "tokens", "usage", "retries", "conflicts"}
+    unknown = set(meta) - known
+    if unknown:
+        errors.append(f"builder meta: {len(unknown)} unknown key(s) dropped, not recorded")
+    return extras or None
+
+
 def normalise_meta(meta):
-    out = {"tokens": None, "tokens_source": None, "retries": None, "conflicts": None, "extras": None}
+    out = {"tokens": None, "tokens_source": None, "retries": None, "conflicts": None,
+           "extras": None, "builder_meta": None, "errors": []}
     if not isinstance(meta, dict):
         return out
-    tokens, source = normalise_tokens(meta)
+    errors = out["errors"]
+    tokens, source = normalise_tokens(meta, errors)
     out["tokens"] = tokens
     out["tokens_source"] = source
-    if isinstance(meta.get("retries"), (int, float)):
-        out["retries"] = int(meta["retries"])
-    if isinstance(meta.get("conflicts"), (int, float)):
-        out["conflicts"] = int(meta["conflicts"])
-    extras = {k: v for k, v in meta.items() if k not in ("tokens", "usage", "retries", "conflicts")}
-    out["extras"] = extras if extras else None
+    for key in ("retries", "conflicts"):
+        if meta.get(key) is None:
+            continue
+        value = _valid_count(meta[key])
+        if value is None:
+            errors.append(f"builder meta field {key!r} invalid; recorded as null")
+        else:
+            out[key] = value
+    out["extras"] = _meta_extras(meta, errors)
+    # Recorded builder_meta is the allowlisted projection only -- never
+    # the builder's dict verbatim.
+    projection = dict(out["extras"] or {})
+    projection["tokens"] = tokens
+    projection["tokens_source"] = source
+    projection["retries"] = out["retries"]
+    projection["conflicts"] = out["conflicts"]
+    out["builder_meta"] = projection
     return out
 
 
@@ -484,6 +702,7 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
         "retries": None,
         "conflicts": None,
         "builder_meta": None,
+        "builder_meta_error": None,
         "router_usage_delta": None,
         "failing_checks": [],
         "artifacts": [],
@@ -504,6 +723,12 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
     prompt_file = workdir / "PROMPT.md"
     prompt_file.write_text(task["prompt"] + "\n", encoding="utf-8")
     meta_file = workdir.parent / f"{task['id']}__r{rep}.meta.json"
+    try:
+        meta_file.unlink()  # stale sidecar (or planted symlink) from a reused workroot
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass  # e.g. a directory: read_builder_meta refuses it fail-closed below
 
     router_before = router_usage(args.router_url) if args.router_url else None
 
@@ -539,11 +764,7 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
                 f"builder exited {res['rc']}: {(res['stderr_tail'] or res['stdout_tail'] or '')[-400:]}"
             )
     row["build_s"] = build_seconds
-    if meta_file.is_file():
-        try:
-            builder_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except Exception as e:
-            row["errors"].append(f"builder meta file is not valid JSON: {e}")
+    builder_meta, meta_error = read_builder_meta(meta_file)
 
     # --- grade phase ---------------------------------------------------------
     gtype = task["grader"].get("type")
@@ -581,7 +802,11 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
 
     # --- measurement fields --------------------------------------------------
     nm = normalise_meta(builder_meta)
-    row["builder_meta"] = builder_meta if isinstance(builder_meta, dict) else None
+    # Only the allowlisted projection is recorded; meta problems are an
+    # error note on the row, never a grading failure and never a crash.
+    row["builder_meta"] = nm["builder_meta"]
+    meta_errors = ([meta_error] if meta_error else []) + nm["errors"]
+    row["builder_meta_error"] = "; ".join(meta_errors) if meta_errors else None
     row["tokens"] = nm["tokens"]
     row["tokens_source"] = nm["tokens_source"]
     row["retries"] = nm["retries"]
@@ -597,8 +822,10 @@ def measure_task(task, args, suite_sha, workroot, artifacts_root, rep):
 
     if not args.keep:
         shutil.rmtree(workdir, ignore_errors=True)
-        if meta_file.exists():
-            meta_file.unlink()
+        try:
+            meta_file.unlink()  # also removes a planted symlink/FIFO itself
+        except OSError:
+            pass
     return row
 
 
@@ -728,6 +955,7 @@ def main():
                         "retries": None,
                         "conflicts": None,
                         "builder_meta": None,
+                        "builder_meta_error": None,
                         "router_usage_delta": None,
                         "failing_checks": [],
                         "artifacts": [],

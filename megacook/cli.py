@@ -139,9 +139,37 @@ def _node_http_status(exc):
     return int(m.group(1)) if m else None
 
 
+# Node register/heartbeat/leave replies are small JSON objects. Anything
+# larger is a buggy or hostile endpoint, not a node answer, so the client
+# never buffers more than this (same bound as remote_queue's MAX_BODY_BYTES).
+_MAX_NODE_REPLY_BYTES = 256 * 1024
+
+
 def _node_http_json(method, url, token, body=None, timeout=10):
     import urllib.error
+    import urllib.parse
     import urllib.request
+
+    # Only http(s) routers: build_opener's default handlers would happily
+    # read file:// (local files as a "node reply") or data: URLs, and a
+    # router URL can come from config/env, not just the operator's argv.
+    # Refuse before any token is attached or sent; never echo the URL,
+    # which may itself carry credentials.
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise RuntimeError("node router URL must be http(s); refusing")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        """Refuse redirects: tokens go only to the operator-chosen router.
+
+        Returning None makes urllib raise HTTPError for the 30x instead of
+        following it, so the join token (Authorization header) and node
+        token (JSON body) can never be forwarded to a redirect target the
+        operator did not choose.
+        """
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     data = None if body is None else json.dumps(body).encode()
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -149,17 +177,47 @@ def _node_http_json(method, url, token, body=None, timeout=10):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # ProxyHandler({}) so ambient http_proxy/https_proxy env can never route
+    # the tokens through a proxy the operator did not choose for megacook.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_NODE_REPLY_BYTES + 1)
     except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            obj = json.loads(raw.decode() or "{}")
-        except Exception:
-            obj = {"error": raw.decode(errors="replace")}
-        raise RuntimeError(f"HTTP {e.code}: {obj}") from None
-    return json.loads(raw.decode() or "{}")
+        # Never echo the upstream body: it may contain the tokens or
+        # terminal escape sequences, and heartbeat prints this to stderr
+        # every retry. The status alone drives _node_http_status (403/404).
+        # Close without reading so the socket is not leaked per retry.
+        e.close()
+        raise RuntimeError(f"HTTP {e.code}: request failed") from None
+    if len(raw) > _MAX_NODE_REPLY_BYTES:
+        raise RuntimeError(
+            f"node reply too large (over {_MAX_NODE_REPLY_BYTES} bytes); "
+            "refusing")
+
+    def _no_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    def _no_constants(name):
+        raise ValueError("non-finite constant")
+
+    try:
+        # Strict JSON: duplicate keys (a second node_id/node_token silently
+        # winning) and NaN/Infinity are not a well-behaved router reply.
+        obj = json.loads(raw.decode() or "{}",
+                         object_pairs_hook=_no_duplicate_keys,
+                         parse_constant=_no_constants)
+    except (ValueError, RecursionError):
+        raise RuntimeError("node reply is not valid JSON; refusing") from None
+    if not isinstance(obj, dict):
+        raise RuntimeError("node reply is not a JSON object; refusing")
+    return obj
 
 
 def _node_config(args):
@@ -177,11 +235,99 @@ def _node_config(args):
         return None
 
 
+class _NodeDispatchClient:
+    """QueueClient-shaped adapter over the router's node-dispatch routes.
+
+    Lets RemoteQueueWorker (lease heartbeat, bounded LLM call, abandon on
+    failure) run jobs claimed from the router this node joined, with the
+    join token in the Authorization header and the node token in the body.
+    """
+
+    def __init__(self, router_url, join_token, node_id, node_token):
+        self.router_url = router_url.rstrip("/")
+        self.join_token = join_token
+        self.node_id = node_id
+        self.node_token = node_token
+
+    def _post(self, path, body):
+        from .remote_queue import QueueClientError
+        try:
+            return _node_http_json(
+                "POST", f"{self.router_url}{path}", self.join_token,
+                {"node_token": self.node_token, **body})
+        except RuntimeError as e:
+            raise QueueClientError(_node_http_status(e) or 0, str(e)) from None
+
+    def claim(self, node, worker_id, cap=1, accept_models=None):
+        return self._post(f"/v1/nodes/{self.node_id}/claim",
+                          {"worker_id": worker_id,
+                           "accept_models": accept_models})
+
+    def heartbeat(self, lease_id):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/heartbeat", {})
+
+    def finish(self, lease_id, **fields):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/finish", fields)
+
+    def abandon(self, lease_id, reason="abandoned"):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/abandon",
+                          {"reason": reason})
+
+
+def _node_work(args, router_url, token, node_id, node_token, name):
+    """Claim and run dispatched jobs via this machine's local LLM endpoint.
+
+    The endpoint is the node's own megacook router by default, so the £0
+    free-only wall, kill switch and privacy gates apply to execution; a
+    non-loopback --llm-url is refused by RemoteQueueWorker unless the
+    operator passes --allow-remote-llm.
+    """
+    from .remote_queue import QueueClientError, RemoteQueueWorker
+    client = _NodeDispatchClient(router_url, token, node_id, node_token)
+    worker = RemoteQueueWorker(
+        client, node=node_id, worker_id=name,
+        llm_url=args.llm_url or "http://127.0.0.1:8787/v1",
+        model=getattr(args, "model", None),
+        poll_seconds=2.0,
+        allow_remote_llm=bool(getattr(args, "allow_remote_llm", False)))
+    import time as _time
+    try:
+        if args.once:
+            print(json.dumps(worker.run_once(), indent=2))
+            return 0
+        print(f"megacook: node {node_id} working dispatched jobs "
+              "(Ctrl-C to stop)", file=sys.stderr)
+        while True:  # stream records; never accumulate them in memory
+            record = worker.run_once()
+            if record.get("claimed"):
+                print(json.dumps(record), flush=True)
+            else:
+                _time.sleep(worker.poll_seconds)
+    except QueueClientError as e:
+        print(f"megacook: node dispatch failed: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+
 def _node_command(args):
     import socket
     import time as _time
     router_url = args.router_url.rstrip("/")
     token = _node_join_token_arg(args, _node_config(args))
+    if args.node_command == "submit":
+        body = {"prompt": args.prompt}
+        if getattr(args, "id", None):
+            body["id"] = args.id
+        if getattr(args, "model", None):
+            body["model"] = args.model
+        out = _node_http_json("POST", f"{router_url}/v1/nodes/jobs", token, body)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.node_command == "job":
+        out = _node_http_json("GET", f"{router_url}/v1/nodes/jobs/{args.job_id}",
+                              token)
+        print(json.dumps(out, indent=2))
+        return 0
     if args.node_command == "leave":
         node_token = getattr(args, "node_token", None) or os.environ.get("MEGACOOK_NODE_TOKEN")
         if not node_token:
@@ -208,6 +354,8 @@ def _node_command(args):
     node_token = node.get("token")
     print(json.dumps({"registered": True, "node_id": node_id, "name": name, "router": router_url,
                       "capabilities": caps, "node_token": node_token}, indent=2))
+    if getattr(args, "work", False):
+        return _node_work(args, router_url, token, node_id, node_token, name)
     if args.once:
         hb = _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
                              {"node_token": node_token})
@@ -474,7 +622,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="megacook", description="Free-only LLM router and worker autoscaler",
                                      allow_abbrev=False)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", help="configuration file (default: /etc/megacook/config.toml if a system layout exists, then XDG/home discovery, then packaged config)")
+    parser.add_argument("--config", help="configuration file (default: XDG discovery, then packaged config)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("router", help="run the local OpenAI-compatible router")
     auto = sub.add_parser("autoscaler", help="run the worker autoscaler")
@@ -535,6 +683,23 @@ def main(argv=None):
     nj.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
     nj.add_argument("--interval", type=_seconds(allow_zero=True), default=30.0, help="heartbeat interval seconds")
     nj.add_argument("--once", action="store_true", help="register and send one heartbeat, then exit")
+    nj.add_argument("--work", action="store_true",
+                    help="after joining, claim and run dispatched jobs (see node submit)")
+    nj.add_argument("--llm-url", help="local OpenAI-compatible endpoint for --work "
+                    "(default http://127.0.0.1:8787/v1, this machine's megacook router)")
+    nj.add_argument("--model", help="model for --work jobs without one (default auto)")
+    nj.add_argument("--allow-remote-llm", action="store_true",
+                    help="allow a non-loopback --llm-url (prompts leave this machine)")
+    ns = nsub.add_parser("submit", help="submit a job for joined worker nodes to run")
+    ns.add_argument("router_url")
+    ns.add_argument("prompt")
+    ns.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
+    ns.add_argument("--id", help="stable job id (resubmitting the same id is a no-op)")
+    ns.add_argument("--model", help="pin the job to a free model id")
+    njob = nsub.add_parser("job", help="show a submitted node job's state and result")
+    njob.add_argument("router_url")
+    njob.add_argument("job_id")
+    njob.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
     nl = nsub.add_parser("leave", help="remove a node registration from the router")
     nl.add_argument("router_url")
     nl.add_argument("node_id")
@@ -681,6 +846,24 @@ def main(argv=None):
         bcmd = bsub.add_parser(name, help=help_text)
         bcmd.add_argument("--out", help="output file identifying the batch")
         bcmd.add_argument("--state-dir", help="checkpoint directory")
+    ask = sub.add_parser(
+        "ask", help="ask one question through the loopback router and print the answer",
+        description="Ask one question through the loopback router (kill switch, "
+                    "£0/free-model wall, privacy and approval checks apply) and "
+                    "print the answer. With no prompt words, or a lone '-', the "
+                    "prompt is read from stdin. Exit codes: 0 answer printed, "
+                    "1 router refused/unreachable (including the kill switch), "
+                    "2 usage error.")
+    ask.add_argument("prompt", nargs="*",
+                     help="the question (words are joined); omit or use '-' to read stdin")
+    ask.add_argument("--model", default="auto",
+                     help="model to request (default: auto, free models only)")
+    ask.add_argument("--json", action="store_true",
+                     help="print {answer, model, finish_reason, usage} as JSON")
+    ask.add_argument("--router-url",
+                     help="loopback router URL (default: config port on 127.0.0.1)")
+    ask.add_argument("--timeout", type=_seconds(allow_zero=False),
+                     help="seconds to wait for the router (default: config timeout)")
     # Accept --config before or after the subcommand.
     args_in = list(sys.argv[1:] if argv is None else argv)
     for i, value in enumerate(list(args_in)):
@@ -742,6 +925,13 @@ def main(argv=None):
                 return consult_main(args.consult_args)
             except SystemExit as e:  # argparse --help / usage errors
                 return e.code if isinstance(e.code, int) else 2
+        if args.command == "ask":
+            # Like batch: no provider keys of its own, loopback router only.
+            # Config is best-effort (router port, kill-switch path, timeout).
+            from .ask import run_ask
+            return run_ask(args.prompt, model=args.model, as_json=args.json,
+                           router_url=args.router_url, timeout=args.timeout,
+                           cfg=_node_config(args) or {})
         if args.command == "batch":
             from .batch import BatchError
             try:

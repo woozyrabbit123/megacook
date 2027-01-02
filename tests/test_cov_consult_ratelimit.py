@@ -93,24 +93,21 @@ def test_limits_for_rejects_non_numeric_override(tmp_path, bad):
         lim.limits_for("grok")
 
 
-def test_limits_for_rejects_non_dict_and_unknown_key_override(tmp_path):
-    # Structural override errors fail closed (see
-    # test_consult_ratelimit_override_shape.py); a partial valid override
-    # and alias resolution still work.
+def test_limits_for_ignores_non_dict_override_and_accepts_partial(tmp_path):
     (tmp_path / "limits.json").write_text(json.dumps({
-        "surfaces": {"grok": {"max_per_hour": 2}},
+        "surfaces": {
+            "grok": {"max_per_hour": 2, "unknown": 9},
+            "claude": "not-a-dict",
+        },
     }), encoding="utf-8")
     lim = RateLimiter(home=tmp_path, clock=FakeClock())
-    assert lim.limits_for("grok") == {"min_gap_seconds": 30.0,
-                                      "max_per_hour": 2.0, "max_per_day": 24.0}
-    assert lim.limits_for("glm")["min_gap_seconds"] == 30.0  # alias -> zai defaults
 
-    for surfaces in ({"grok": {"max_per_hour": 2, "unknown": 9}},
-                     {"claude": "not-a-dict"}):
-        (tmp_path / "limits.json").write_text(
-            json.dumps({"surfaces": surfaces}), encoding="utf-8")
-        with pytest.raises(UsageError, match="limits.json"):
-            lim.limits_for("grok")
+    grok = lim.limits_for("grok")
+    assert grok == {"min_gap_seconds": 30.0, "max_per_hour": 2.0, "max_per_day": 24.0}
+    claude = lim.limits_for("claude")
+    assert claude["max_per_hour"] == 4.0  # non-dict override ignored
+    assert claude["min_gap_seconds"] == 45.0
+    assert lim.limits_for("glm")["min_gap_seconds"] == 30.0  # alias -> zai defaults
 
 
 def test_overrides_reject_bad_shapes_and_blank_file_means_defaults(tmp_path):

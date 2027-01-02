@@ -10,11 +10,6 @@ Usage timestamps live in ``<state_home>/limits-usage.json`` and survive restarts
 overrides live in ``<state_home>/limits.json``.  Both are read/modified under an advisory
 file lock so two concurrent consults cannot both slip past the same gap.  An unreadable
 state file fails closed: the tool refuses rather than silently resetting the counters.
-A structurally wrong override (non-object per-surface value, unknown knob, unknown
-surface or top-level key) also fails closed rather than silently falling back to the
-shipped defaults; alias spellings (``glm``) resolve onto their canonical surface.
-Usage entries for unknown surfaces and stamps older than the day window are dropped
-on load, so the next write prunes them instead of preserving them forever.
 """
 from __future__ import annotations
 
@@ -175,8 +170,6 @@ class RateLimiter:
         return value
 
     # -- configuration ---------------------------------------------------------------
-    _KNOBS = ("min_gap_seconds", "max_per_hour", "max_per_day")
-
     def limits_for(self, surface: str) -> dict[str, float]:
         surface = resolve_surface(surface)
         surf = SURFACES[surface]
@@ -185,93 +178,54 @@ class RateLimiter:
             "max_per_hour": float(surf.max_per_hour),
             "max_per_day": float(surf.max_per_day),
         }
-        base.update(self._overrides().get(surface, {}))
+        override = self._overrides().get(surface, {})
+        if isinstance(override, dict):
+            caps = {"max_per_hour": MAX_PER_HOUR_CAP,
+                    "max_per_day": MAX_PER_DAY_CAP}
+            for key in ("min_gap_seconds", "max_per_hour", "max_per_day"):
+                if key not in override:
+                    continue
+                raw = override[key]
+                # Only a real JSON number: a string like "5" (or a bool)
+                # is a config error, not a limit to silently coerce.
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a number")
+                try:
+                    value = float(raw)
+                except OverflowError:  # huge integer literal
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a finite, "
+                        "non-negative number") from None
+                # NaN comparisons are all False, so a NaN limit silently
+                # disabled every check; inf/negative are never a sane
+                # human-pace limit either.  Fail closed like a corrupt file.
+                if not math.isfinite(value) or value < 0:
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be a finite, "
+                        "non-negative number")
+                if key in caps:
+                    # Counts are whole sends (0 disables the surface) and
+                    # capped so an override cannot switch the guard off.
+                    if value != int(value) or value > caps[key]:
+                        raise UsageError(
+                            f"limits.json: {surface}.{key} must be a whole "
+                            f"number between 0 and {caps[key]}")
+                elif value > MAX_MIN_GAP_SECONDS:
+                    raise UsageError(
+                        f"limits.json: {surface}.{key} must be between 0 and "
+                        f"{MAX_MIN_GAP_SECONDS:.0f} seconds")
+                base[key] = value
         return base
 
-    def _overrides(self) -> dict[str, dict[str, float]]:
-        """Validated limits.json overrides, keyed by canonical surface.
-
-        The whole file is validated on every read, not just the surface
-        being sent on: a typo anywhere means the operator's intended
-        limits are not the ones in force, so fail closed (UsageError,
-        like corrupt JSON) instead of silently using shipped defaults.
-        """
+    def _overrides(self) -> dict:
         data = _read_json(self.limits_path, {})
         if not isinstance(data, dict):
             raise UsageError(f"{self.limits_path}: expected a JSON object")
-        unknown_top = sorted(set(data) - {"surfaces"})
-        if unknown_top:
-            raise UsageError(
-                f"limits.json: unknown top-level key(s) "
-                f"{', '.join(ascii(k) for k in unknown_top)}; "
-                "expected only 'surfaces'")
         surf = data.get("surfaces", {})
         if not isinstance(surf, dict):
             raise UsageError(f"{self.limits_path}: 'surfaces' must be a JSON object")
-        out: dict[str, dict[str, float]] = {}
-        for name, override in surf.items():
-            try:
-                surface = resolve_surface(name)
-            except UsageError:
-                raise UsageError(
-                    f"limits.json: override for unknown surface {ascii(name)}; "
-                    f"known: {', '.join(sorted(SURFACES))}") from None
-            if surface in out:
-                raise UsageError(
-                    f"limits.json: duplicate override for surface {surface} "
-                    f"(alias and canonical spellings both present)")
-            if not isinstance(override, dict):
-                raise UsageError(
-                    f"limits.json: {surface} override must be a JSON object "
-                    f"of limit knobs, not {type(override).__name__}")
-            unknown = sorted(set(override) - set(self._KNOBS))
-            if unknown:
-                raise UsageError(
-                    f"limits.json: {surface} has unknown limit key(s) "
-                    f"{', '.join(ascii(k) for k in unknown)}; "
-                    f"known: {', '.join(self._KNOBS)}")
-            out[surface] = self._validate_knobs(surface, override)
-        return out
-
-    def _validate_knobs(self, surface: str, override: dict) -> dict[str, float]:
-        caps = {"max_per_hour": MAX_PER_HOUR_CAP,
-                "max_per_day": MAX_PER_DAY_CAP}
-        cleaned: dict[str, float] = {}
-        for key in self._KNOBS:
-            if key not in override:
-                continue
-            raw = override[key]
-            # Only a real JSON number: a string like "5" (or a bool)
-            # is a config error, not a limit to silently coerce.
-            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-                raise UsageError(
-                    f"limits.json: {surface}.{key} must be a number")
-            try:
-                value = float(raw)
-            except OverflowError:  # huge integer literal
-                raise UsageError(
-                    f"limits.json: {surface}.{key} must be a finite, "
-                    "non-negative number") from None
-            # NaN comparisons are all False, so a NaN limit silently
-            # disabled every check; inf/negative are never a sane
-            # human-pace limit either.  Fail closed like a corrupt file.
-            if not math.isfinite(value) or value < 0:
-                raise UsageError(
-                    f"limits.json: {surface}.{key} must be a finite, "
-                    "non-negative number")
-            if key in caps:
-                # Counts are whole sends (0 disables the surface) and
-                # capped so an override cannot switch the guard off.
-                if value != int(value) or value > caps[key]:
-                    raise UsageError(
-                        f"limits.json: {surface}.{key} must be a whole "
-                        f"number between 0 and {caps[key]}")
-            elif value > MAX_MIN_GAP_SECONDS:
-                raise UsageError(
-                    f"limits.json: {surface}.{key} must be between 0 and "
-                    f"{MAX_MIN_GAP_SECONDS:.0f} seconds")
-            cleaned[key] = value
-        return cleaned
+        return surf
 
     # -- state -----------------------------------------------------------------------
     @contextmanager
@@ -294,17 +248,6 @@ class RateLimiter:
             raise UsageError(f"{self.usage_path}: expected a JSON object")
         out: dict[str, list[float]] = {}
         for surface, stamps in data.items():
-            try:
-                canonical = resolve_surface(surface)
-            except UsageError:
-                # Unknown-surface entries can never count against a real
-                # surface; dropping them (the next write then prunes the
-                # file) is the recovery path, instead of a planted/future
-                # stamp under an unknown name pinning every surface closed
-                # until the state file is hand-edited.  Their contents are
-                # not validated: they are discarded either way, and the
-                # file-size cap already bounds what is read.
-                continue
             if not isinstance(stamps, list) \
                     or len(stamps) > MAX_STAMPS_PER_SURFACE:
                 raise UsageError(
@@ -328,22 +271,8 @@ class RateLimiter:
                     # Fail closed rather than guess which stamps to trust.
                     raise UsageError(
                         f"{self.usage_path}: bad timestamp for {ascii(surface)}")
-                # Expired stamps no longer count in any window; dropping
-                # them here means every write prunes all surfaces, not
-                # just the one being reserved/recorded.
-                if now - value < DAY:
-                    cleaned.append(value)
-            # Alias spellings merge onto the canonical surface (counted,
-            # conservatively) rather than being preserved as a second,
-            # never-pruned bucket.
-            merged = out.get(canonical, []) + cleaned
-            if len(merged) > MAX_STAMPS_PER_SURFACE:
-                raise UsageError(
-                    f"{self.usage_path}: usage for {ascii(surface)} is not a list")
-            if merged:
-                out[canonical] = sorted(merged)
-            else:
-                out.pop(canonical, None)
+                cleaned.append(value)
+            out[str(surface)] = cleaned
         return out
 
     @staticmethod

@@ -75,9 +75,13 @@ def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=F
         raise BackupError("restore refused: interactive TTY required")
     owners = _restore_owner_uids(uid, euid, env)
     root = backup_dir(cfg)
+    # Owner checks must stat the directory itself, not a link target an
+    # attacker chose: a symlinked root/state dir is refused outright.
+    _refuse_dir_symlink(root, "restore refused: backups directory")
     if not root.exists() or root.stat().st_uid not in owners:
         raise BackupError("restore refused: backups directory is missing or not owned by the running user")
     state = state_dir(cfg)
+    _refuse_dir_symlink(state, "restore refused: state directory")
     db = state / "megacook.sqlite3"
     target = db if db.exists() else state
     if target.exists() and target.stat().st_uid not in owners:
@@ -86,6 +90,63 @@ def assert_owner_restore(cfg, i_am_owner=True, env=None, uid=None, require_tty=F
 
 def backup_dir(cfg) -> Path:
     return Path(cfg["backup"]["dir"]).expanduser()
+
+
+def _refuse_dir_symlink(path, what: str) -> None:
+    """Refuse a planted symlink at a directory megacook owns/trusts.
+
+    Member symlinks inside a snapshot were already refused, but the
+    directories themselves were followed: a symlinked backup root was
+    chmodded, filled and pruned through the link, a symlinked snapshot
+    was trusted by a root restore, and symlinked restore/verify/config
+    destination dirs were resolved, chmodded 0700 and written into
+    (as root, for live restore).  Only the leaf megacook owns, creates
+    or trusts is checked; symlinked ancestors above it (a symlinked
+    home directory, a /tmp alias) keep working.
+    """
+    try:
+        leaf = Path(path).expanduser()
+        if "\x00" in str(leaf):
+            raise ValueError("embedded null byte")
+    except (TypeError, ValueError, RuntimeError):
+        # Hostile leaf (non-path type, NUL, ~nosuchuser): fail closed as
+        # BackupError, never a raw traceback, and never echo the value.
+        raise BackupError(
+            f"{what} path is invalid; refusing to follow it") from None
+    if leaf.is_symlink():
+        shown = repr(str(path))[:200]
+        raise BackupError(
+            f"{what} {shown} is a symlink; refusing to follow it onto its target")
+    if os.path.lexists(leaf) and not leaf.is_dir():
+        # A regular file/FIFO/device where a directory is owned/trusted:
+        # mkdir(exist_ok)/iterdir would crash raw or worse.  Refuse here,
+        # before any write.  A missing leaf is fine: callers create it or
+        # report it missing with their own message.
+        raise BackupError(
+            f"{what} {repr(str(path))[:200]} is not a directory; refusing it")
+
+
+def _chmod_dir_nofollow(path, what: str) -> None:
+    """chmod 0700 the directory itself, never a swapped-in link target.
+
+    The leaf check and the chmod are separate path operations; opening
+    with O_NOFOLLOW|O_DIRECTORY and fchmod-ing the fd closes the race
+    where the leaf is replaced by a symlink between the two.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise BackupError(
+            f"{what} {repr(str(path))[:200]} is not a directory; refusing it"
+        ) from None
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise BackupError(
+                f"{what} {repr(str(path))[:200]} is not a directory; refusing it")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _regular_file(path: Path) -> bool:
@@ -349,6 +410,9 @@ def _snapshot_sort_key(path: Path):
 
 def list_backups(cfg) -> list[Path]:
     root = backup_dir(cfg)
+    # Listing feeds prune (rmtree) and restore-latest selection, so a
+    # symlinked root must not redirect either onto a victim directory.
+    _refuse_dir_symlink(root, "backups directory")
     if not root.exists():
         return []
     snaps = [p for p in root.iterdir() if _is_good_snapshot(p)]
@@ -436,12 +500,18 @@ def _same_stamp_suffixes(root: Path, stamp: str) -> list[int]:
 
 def backup(cfg, config_file=None, clock=time.time) -> Path:
     state = state_dir(cfg)
+    # The live DB/marker are read from the state leaf; a planted link
+    # there would snapshot a victim database.  Same refusal restore
+    # already applies via assert_owner_restore.
+    _refuse_dir_symlink(state, "state directory")
     live = state / "megacook.sqlite3"
     if live.is_symlink() or not live.exists() or live.stat().st_size <= 0:
         raise BackupError(f"quota database {live} is missing or empty")
     root = backup_dir(cfg)
+    _refuse_dir_symlink(root, "backups directory")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
+    _refuse_dir_symlink(root, "backups directory")
+    _chmod_dir_nofollow(root, "backups directory")
     stamp = _stamp(clock)
     # Build in a hidden partial sibling and publish with a single rename.
     # list_backups/prune/verify ignore hidden entries, so a failed or
@@ -571,6 +641,19 @@ def _resolve(path) -> Path:
 
 
 def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
+    # Preflight every directory before opening or writing anything: the
+    # snapshot source a root restore trusts, the state destination it
+    # chmods and fills, and the config destination's parent.  Callers
+    # that resolve paths first (restore/verify) check the raw leaf
+    # before resolving; this is the second layer for direct callers.
+    _refuse_dir_symlink(snap, "restore refused: backup snapshot")
+    _refuse_dir_symlink(
+        state_dest if state_dest is not None else state_dir(cfg),
+        "restore refused: state destination")
+    if config_dest is not None:
+        _refuse_dir_symlink(
+            Path(config_dest).expanduser().parent,
+            "restore refused: config destination directory")
     snap = Path(snap)
     src_db = snap / "megacook.sqlite3"
     src_cfg = snap / "config.toml"
@@ -592,7 +675,8 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     # defeating the rollback.  Refuse before touching any destination.
     _refuse_sidecars(state / "megacook.sqlite3", "restore destination")
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state, 0o700)
+    _refuse_dir_symlink(state, "restore refused: state destination")
+    _chmod_dir_nofollow(state, "restore refused: state destination")
     live = state / "megacook.sqlite3"
     marker_src = snap / MARKER
     marker = state / MARKER
@@ -662,6 +746,14 @@ def _chown_restored(paths, env) -> None:
 
 def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
     assert_owner_restore(cfg, True, env=env)
+    # Check the raw destination leaf before _resolve() hides the link:
+    # a symlinked state dest would otherwise be chmodded/written as root.
+    if state_dest is not None:
+        _refuse_dir_symlink(state_dest, "restore refused: state destination")
+    if config_dest is not None:
+        _refuse_dir_symlink(
+            Path(config_dest).expanduser().parent,
+            "restore refused: config destination directory")
     live_state = _resolve(state_dir(cfg))
     dest_state = _resolve(state_dest) if state_dest is not None else live_state
     live_db = live_state / "megacook.sqlite3"
@@ -674,11 +766,17 @@ def restore(cfg, snap, config_dest=None, state_dest=None, env=None) -> Path:
 
 
 def verify(cfg, snap=None, dest_dir=None) -> dict:
+    # Raw leaves first, before resolving or opening the snapshot DB:
+    # a symlinked dest would be chmodded/filled, a symlinked snapshot
+    # would be opened (read-write) through the link.
+    if dest_dir is not None:
+        _refuse_dir_symlink(dest_dir, "verify refused: destination directory")
     snaps = list_backups(cfg)
     if snap is None:
         if not snaps:
             raise BackupError("no backups available to verify")
         snap = snaps[-1]
+    _refuse_dir_symlink(snap, "verify refused: backup snapshot")
     snap = Path(snap)
     src_db = snap / "megacook.sqlite3"
     db = _open_checked(src_db)

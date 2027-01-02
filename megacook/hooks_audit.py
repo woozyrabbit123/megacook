@@ -59,7 +59,7 @@ _SHELL_DANGER = (
     (re.compile(r"\brm\s+(?:(?:-\w*[rf]\w*|--recursive|--force)\s+)+"
                 r"(?:/(?:\s|$|\*)|~(?:/|\s|$)|\"?\$HOME\b"
                 r"|\.\.(?:/|\s|$)|\.(?:\s|$))"),
-     "recursive forced delete of a root/home/parent path"),
+     "recursive forced delete of a root or home directory path"),
     (re.compile(r"\bchmod\s+(?:-\w+\s+)*(?:0?777|a\+rwx|o\+w)\b"),
      "world-writable chmod"),
     (re.compile(r"(?:^|[;&|]\s*|\bxargs\s+)(?:\S*/)?sudo\b"),
@@ -156,7 +156,7 @@ def _content_reasons(command, form, sensitive_names):
                 and any(a in ("/", "/*", "~", "$HOME", "..")
                         for a in command[1:]):
             reasons.append("unsafe command: recursive forced delete of a "
-                           "root/home/parent path")
+                           "root or home directory path")
     referenced = {m.group(1) for m in _ENV_REF_RE.finditer(text)}
     referenced |= {m.group(1) for m in re.finditer(
         r"\bprintenv\s+([A-Za-z_][A-Za-z0-9_]*)", text)}

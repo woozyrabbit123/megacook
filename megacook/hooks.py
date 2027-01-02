@@ -220,3 +220,93 @@ def run_command(command, timeout, env=None, extra=None, hide=None):
     if proc.returncode:
         raise RuntimeError(f"hook exited with status {proc.returncode}")
     return proc.returncode
+
+
+def plan_command(command, timeout, env=None, extra=None, hide=None) -> dict:
+    """Dry-run of run_command: validate exactly as it would, spawn nothing.
+
+    Returns the argv/shell form, timeout and env *names* only -- env and
+    extra values (which may carry secrets) are never included.
+    """
+    if command in ("", None, []):
+        return {"would_run": False, "reason": "empty command", "argv": None,
+                "shell": None, "timeout": timeout, "env_names": [],
+                "extra_names": [], "hidden_names": []}
+    if not valid_hook_timeout(timeout):
+        raise ValueError(
+            f"hook timeout must be a finite number in (0, "
+            f"{MAX_HOOK_TIMEOUT_SECONDS:g}] seconds, got {timeout!r}")
+    if hide is None:
+        hide_names = []
+    elif isinstance(hide, (str, bytes)) or not hasattr(hide, "__iter__"):
+        raise ValueError(f"hide must be a collection of env names, got {hide!r}")
+    else:
+        hide_names = [_env_name(name, "hide") for name in hide]
+    if env is not None and not isinstance(env, dict):
+        raise ValueError(f"hook env must be a dict, got {env!r}")
+    env_names = []
+    for key, value in (env or {}).items():
+        _env_name(key, "env")
+        if not isinstance(value, str) or "\x00" in value:
+            raise ValueError(f"invalid env value for {key!r}")
+        env_names.append(key)
+    if extra is not None and not isinstance(extra, dict):
+        raise ValueError(f"hook extra env must be a dict, got {extra!r}")
+    extra_names = []
+    for key, value in (extra or {}).items():
+        _env_name(key, "extra")
+        if "\x00" in str(value):
+            raise ValueError(f"invalid extra env value for {key!r}")
+        extra_names.append(key)
+    # Popen rejects embedded NULs (and an empty argv[0]) only at spawn;
+    # a dry-run that calls those would_run=True is not validating.
+    if isinstance(command, str) and "\x00" not in command:
+        argv, shell = ["/bin/sh", "-c", command], command
+    elif isinstance(command, list) and command and command[0] and all(
+            isinstance(x, str) and "\x00" not in x for x in command):
+        argv, shell = list(command), None
+    else:
+        raise ValueError("hook command must be a shell string or an argument array")
+    return {"would_run": True, "argv": argv, "shell": shell,
+            "timeout": float(timeout), "env_names": sorted(env_names),
+            "extra_names": sorted(extra_names),
+            "hidden_names": sorted(hide_names)}
+
+def main(argv=None) -> int:
+    """python3 -m megacook.hooks [--timeout N] [--hide NAME]... [--json] -- CMD...
+
+    Dry-run only: prints the plan, runs nothing.
+    """
+    import argparse
+    import json
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook hooks",
+        description="Dry-run a hook command (runs nothing)")
+    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--hide", action="append", default=[])
+    parser.add_argument("--shell", help="shell command string instead of argv")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("command", nargs="*")
+    args = parser.parse_args(argv)
+    if args.shell is not None and args.command:
+        print("hooks: give --shell or a command, not both", file=sys.stderr)
+        return 2
+    command = args.shell if args.shell is not None else args.command
+    try:
+        plan = plan_command(command, args.timeout, hide=args.hide)
+        # Empty command skips timeout validation (mirroring run_command),
+        # so refuse to emit non-standard JSON for e.g. --timeout inf.
+        rendered = json.dumps(plan, indent=2, allow_nan=False) if args.json else None
+    except ValueError as exc:
+        print("hooks: %s" % exc, file=sys.stderr)
+        return 2
+    if args.json:
+        print(rendered)
+    else:
+        print("would_run=%s timeout=%s argv=%r hidden=%s" % (
+            plan["would_run"], plan["timeout"], plan["argv"],
+            ",".join(plan["hidden_names"]) or "-"))
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

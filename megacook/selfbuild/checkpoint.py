@@ -44,6 +44,19 @@ TERMINAL_STATUSES = ("done", "parked", "failed", "dry-run")
 
 MAX_EVENTS = 400
 
+# Bounds for report(): rows returned per list, and directory entries scanned
+# before the inventory declares itself truncated instead of walking (and
+# parsing) an unbounded jobs/ directory.
+MAX_REPORT_LIMIT = 1000
+MAX_REPORT_SCAN = 10_000
+
+# Why a checkpoint file could not be inventoried.  Reasons are a fixed enum,
+# never exception text: a corrupt file's contents (duplicate key names, an
+# invented stage, request text) must not ride out through the report.
+REPORT_UNREADABLE_REASONS = ("corrupt", "oversized", "not_regular_file", "vanished")
+
+_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
 # A checkpoint is a small JSON record (400 events at most, no diff -- that
 # lives in a sibling file).  Anything larger is not something this store
 # wrote, so reads and writes are capped instead of loading unbounded input
@@ -70,6 +83,36 @@ class CheckpointError(RuntimeError):
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_timestamp(value):
+    """A strict ``utc_now()`` timestamp as an aware datetime, else None.
+
+    Anything else (free text, offsets, fractional seconds) is refused rather
+    than echoed: report() only ever emits timestamps in this exact shape, so
+    a planted string in created_at/updated_at cannot leak through it.
+    """
+    if not isinstance(value, str) or not _TIMESTAMP_RE.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _report_now(now):
+    """The report's clock: None, a strict timestamp, or an aware datetime."""
+    if now is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            raise CheckpointError("report now must be timezone-aware")
+        return now.astimezone(timezone.utc)
+    parsed = _parse_timestamp(now)
+    if parsed is None:
+        raise CheckpointError("report now is not a UTC timestamp")
+    return parsed
 
 
 def normalise_request(request: str) -> str:
@@ -275,7 +318,7 @@ class JobStore:
         return self.root / "worktrees"
 
     # -- read ------------------------------------------------------------
-    def _read_checkpoint(self, path: Path):
+    def _read_checkpoint(self, path, dir_fd=None):
         """Parse one checkpoint file without trusting what is planted there.
 
         O_NOFOLLOW refuses symlinks, O_NONBLOCK keeps a planted FIFO from
@@ -286,7 +329,7 @@ class JobStore:
         """
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_NONBLOCK", 0))
+                         | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
         except FileNotFoundError:
             raise
         except OSError as e:
@@ -448,3 +491,222 @@ class JobStore:
 
     def active(self) -> list[dict]:
         return [j for j in self.all() if j.get("status") == "active"]
+
+    # -- report ----------------------------------------------------------
+    @staticmethod
+    def _count_field(job, name, issues):
+        """len() of a list field, or None (absent, or present-but-not-a-list)."""
+        if name not in job:
+            return None
+        value = job[name]
+        if not isinstance(value, list):
+            issues.append(f"bad_{name}")
+            return None
+        return len(value)
+
+    def _report_row(self, job: dict, now: datetime) -> dict:
+        """One payload-free inventory row for a validated checkpoint.
+
+        Only enums, strict timestamps, counts and booleans leave this
+        function: request/title/branch/repo/commit/pr_url/parked_reason/
+        result/tests/gates/event and changed-file contents are never copied,
+        so a secret or prompt planted in any of them cannot be echoed by an
+        operator report.  Fields the runner always writes but a legacy or
+        hand-edited checkpoint may lack/corrupt become None plus a fixed
+        issue code instead of being trusted.
+        """
+        issues = []
+        status = job.get("status")
+        if status is None:
+            issues.append("missing_status")
+        stage = job["stage"]  # _validated: always a STAGES member
+        if status == "active" and stage == "done":
+            # run_job() falls through every stage and returns the job still
+            # active, so the service would resume it forever.
+            issues.append("active_at_done_stage")
+        if status == "done" and stage != "done":
+            issues.append("done_status_before_done_stage")
+        stamps = {}
+        for name in ("created_at", "updated_at"):
+            parsed = _parse_timestamp(job.get(name))
+            if parsed is None:
+                issues.append(f"bad_{name}")
+            stamps[name] = parsed
+        rounds = job.get("rounds")
+        if "rounds" in job and (not isinstance(rounds, int)
+                                or isinstance(rounds, bool)
+                                or not 0 <= rounds <= 1_000_000):
+            issues.append("bad_rounds")
+            rounds = None
+        pushed = job.get("pushed")
+        if "pushed" in job and not isinstance(pushed, bool):
+            issues.append("bad_pushed")
+        pushed = pushed is True
+        has_commit = isinstance(job.get("commit"), str) and bool(
+            job["commit"].strip())
+        has_pr = isinstance(job.get("pr_url"), str) and bool(
+            job["pr_url"].strip())
+        if pushed and not has_commit:
+            issues.append("pushed_without_commit")
+        if has_pr and not pushed:
+            issues.append("pr_without_push")
+        updated = stamps["updated_at"]
+        return {
+            "id": job["id"],
+            "status": status,
+            "stage": stage,
+            "resumable": status == "active" and stage != "done",
+            "terminal": status in TERMINAL_STATUSES,
+            "created_at": (job["created_at"] if stamps["created_at"] else None),
+            "updated_at": (job["updated_at"] if updated else None),
+            "updated_age_seconds": (
+                int((now - updated).total_seconds()) if updated else None),
+            "rounds": rounds,
+            "attempts": self._count_field(job, "attempts", issues),
+            "events": len(job["events"]) if isinstance(
+                job.get("events"), list) else 0,
+            "changed_files": self._count_field(job, "changed_files", issues),
+            "has_commit": has_commit,
+            "pushed": pushed,
+            "has_pr": has_pr,
+            "artifacts": {},
+            "issues": issues,
+        }
+
+    @staticmethod
+    def _artifact_state(dir_fd, name: str) -> dict:
+        """Presence of a sibling artifact, from lstat only -- never opened.
+
+        A symlink/FIFO/hardlink/non-regular file is "refused", not followed
+        or blocked on, and its target's size is not reported.
+        """
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {"state": "missing", "bytes": None}
+        except OSError:
+            return {"state": "refused", "bytes": None}
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return {"state": "refused", "bytes": None}
+        return {"state": "present", "bytes": info.st_size}
+
+    def report(self, *, limit: int = 200, now=None) -> dict:
+        """Read-only inventory of the checkpoint store; writes nothing.
+
+        Unlike all() (which silently skips untrustworthy files) and the
+        status summary (which echoes title/parked_reason/pr_url), this
+        surfaces every ``sb-*.json`` checkpoint: readable rows with counts
+        by status/stage, resumable vs terminal, artifact presence and
+        consistency issues, plus unreadable files by id and a generic
+        reason.  No payload field is ever echoed (see _report_row).
+
+        Bounded: at most MAX_REPORT_SCAN directory entries are examined and
+        at most ``limit`` rows per list are returned; counts cover everything
+        scanned, ``omitted`` says how many rows the limit held back, and
+        ``truncated`` is set when either bound bites.  A missing jobs/ is an
+        empty inventory (never recreated); a symlinked/non-directory jobs/
+        fails closed.  The directory is held open with O_NOFOLLOW and every
+        file is opened relative to it, so swapping jobs/ mid-scan cannot
+        redirect the inventory at another directory.
+        """
+        if (not isinstance(limit, int) or isinstance(limit, bool)
+                or not 1 <= limit <= MAX_REPORT_LIMIT):
+            raise CheckpointError(
+                f"report limit must be an integer in 1..{MAX_REPORT_LIMIT}")
+        moment = _report_now(now)
+        counts = {
+            "scanned": 0, "checkpoints": 0, "readable": 0, "unreadable": 0,
+            "ignored": 0, "resumable": 0, "terminal": 0, "inconsistent": 0,
+            "by_status": {name: 0 for name in STATUSES + ("missing",)},
+            "by_stage": {name: 0 for name in STAGES},
+            "unreadable_by_reason": {name: 0
+                                     for name in REPORT_UNREADABLE_REASONS},
+        }
+        rows, unreadable, scan_truncated = [], [], False
+        try:
+            dir_fd = os.open(self.jobs_dir,
+                             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_DIRECTORY", 0))
+        except FileNotFoundError:
+            dir_fd = None
+        except OSError as e:
+            raise CheckpointError(
+                f"{self.jobs_dir} is not a real directory") from e
+        if dir_fd is not None:
+            try:
+                scan_fd = os.dup(dir_fd)
+                try:
+                    with os.scandir(scan_fd) as entries:
+                        for entry in entries:
+                            if counts["scanned"] >= MAX_REPORT_SCAN:
+                                scan_truncated = True
+                                break
+                            counts["scanned"] += 1
+                            name = entry.name
+                            stem = name[:-5] if name.endswith(".json") else ""
+                            if not _JOB_ID_RE.fullmatch(stem):
+                                counts["ignored"] += 1
+                                continue
+                            counts["checkpoints"] += 1
+                            reason = None
+                            try:
+                                info = os.stat(name, dir_fd=dir_fd,
+                                               follow_symlinks=False)
+                            except FileNotFoundError:
+                                reason = "vanished"
+                            except OSError:
+                                reason = "not_regular_file"
+                            else:
+                                if (not stat.S_ISREG(info.st_mode)
+                                        or info.st_nlink != 1):
+                                    reason = "not_regular_file"
+                                elif info.st_size > MAX_CHECKPOINT_BYTES:
+                                    reason = "oversized"
+                            if reason is None:
+                                try:
+                                    data = self._read_checkpoint(
+                                        name, dir_fd=dir_fd)
+                                    job = self._validated(
+                                        data, stem, self.jobs_dir / name)
+                                except FileNotFoundError:
+                                    reason = "vanished"
+                                except CheckpointError:
+                                    reason = "corrupt"
+                            if reason is not None:
+                                counts["unreadable"] += 1
+                                counts["unreadable_by_reason"][reason] += 1
+                                unreadable.append({"id": stem, "reason": reason})
+                                continue
+                            row = self._report_row(job, moment)
+                            counts["readable"] += 1
+                            counts["by_status"][row["status"] or "missing"] += 1
+                            counts["by_stage"][row["stage"]] += 1
+                            counts["resumable"] += row["resumable"]
+                            counts["terminal"] += row["terminal"]
+                            counts["inconsistent"] += bool(row["issues"])
+                            rows.append(row)
+                finally:
+                    os.close(scan_fd)
+                rows.sort(key=lambda r: (r["created_at"] or "", r["id"]))
+                unreadable.sort(key=lambda r: r["id"])
+                for row in rows[:limit]:
+                    row["artifacts"] = {
+                        "diff": self._artifact_state(
+                            dir_fd, f"{row['id']}.diff"),
+                        "pr_body": self._artifact_state(
+                            dir_fd, f"{row['id']}.pr.md"),
+                    }
+            finally:
+                os.close(dir_fd)
+        omitted = {"jobs": max(0, len(rows) - limit),
+                   "unreadable": max(0, len(unreadable) - limit)}
+        return {
+            "generated_at": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "limit": limit,
+            "truncated": scan_truncated or bool(omitted["jobs"]
+                                                or omitted["unreadable"]),
+            "counts": counts,
+            "jobs": rows[:limit],
+            "unreadable": unreadable[:limit],
+            "omitted": omitted,
+        }

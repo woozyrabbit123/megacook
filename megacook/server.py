@@ -648,3 +648,65 @@ def serve(router):
         if watcher is not None:
             watcher.stop_event.set()
         server.server_close()
+
+
+# ------------------------------------------------------------------ route catalogue
+# Every route Handler serves, for operators/clients that need the list
+# without starting the server. The drift-guard test asserts each path
+# literal still appears in this module's handler source.
+ROUTES = (
+    {"method": "GET", "path": "/health", "auth": "loopback Host guard",
+     "description": "liveness + configured free providers"},
+    {"method": "GET", "path": "/v1/models", "auth": "loopback Host guard",
+     "description": "OpenAI-style model list"},
+    {"method": "GET", "path": "/stats", "auth": "loopback Host guard",
+     "description": "usage/cache/node statistics"},
+    {"method": "GET", "path": "/v1/status", "auth": "loopback Host guard",
+     "description": "router status report"},
+    {"method": "GET", "path": "/v1/nodes", "auth": "loopback Host guard",
+     "description": "registered worker nodes"},
+    {"method": "GET", "path": "/dashboard", "auth": "loopback Host guard",
+     "description": "static status page"},
+    {"method": "POST", "path": "/v1/chat/completions",
+     "auth": "loopback Host guard",
+     "description": "chat completions (only completion route)"},
+    {"method": "POST", "path": "/v1/megacook/task",
+     "auth": "loopback Host guard",
+     "description": "record a task outcome"},
+    {"method": "POST", "path": "/v1/nodes/register",
+     "auth": "loopback Host guard + node join token",
+     "description": "register a worker node"},
+    {"method": "POST", "path": "/v1/nodes/<node_id>/heartbeat",
+     "auth": "loopback Host guard + node join token + node token",
+     "description": "worker node heartbeat"},
+    {"method": "DELETE", "path": "/v1/nodes/<node_id>",
+     "auth": "loopback Host guard + node join token + node token",
+     "description": "remove a worker node"},
+)
+
+def routes_report() -> dict:
+    """The route catalogue as data; starts no server, reads no config."""
+    return {"routes": [dict(route) for route in ROUTES],
+            "count": len(ROUTES),
+            "methods": sorted({route["method"] for route in ROUTES})}
+
+def main(argv=None) -> int:
+    """python3 -m megacook.server [routes] [--json]  (starts no server)"""
+    import argparse
+    parser = argparse.ArgumentParser(prog="megacook server",
+        description="List HTTP routes offline (starts no server)")
+    parser.add_argument("command", nargs="?", default="routes",
+                        choices=("routes",))
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    report = routes_report()
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for route in report["routes"]:
+            print("%-6s %-36s %-52s %s" % (route["method"], route["path"],
+                  route["auth"], route["description"]))
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

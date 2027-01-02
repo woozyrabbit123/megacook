@@ -33,6 +33,7 @@ queue), ``done`` / ``failed`` (terminal).
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
@@ -40,6 +41,8 @@ import math
 import os
 import re
 import signal
+import stat as stat_mod
+import sys
 import tempfile
 import threading
 import time
@@ -573,3 +576,429 @@ class CheckpointStore:
                     pass
             removed += 1
         return removed
+
+
+# -- read-only inventory ---------------------------------------------------
+#
+# ``all_checkpoints``/``summary`` above are recovery machinery: they move
+# corrupt files into quarantine, and ``CheckpointStore.__init__`` creates and
+# chmods the directory.  Merely *looking* at checkpoint state therefore
+# mutated it, and there was no way to ask "what is resumable, how old is it,
+# what is corrupt?"  The inventory below is strictly read-only: it never
+# creates, chmods, moves or deletes anything, reads are bounded, and every
+# doubt (symlink, non-regular file, oversized, bad schema, filename/content
+# mismatch, missing/corrupt job spec, live or unknown owner) fails closed --
+# such an entry is never presented as resumable.
+
+MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
+MAX_SCAN_ENTRIES = 10_000
+MAX_INVENTORY_BYTES = 64 * 1024 * 1024  # cumulative read budget per list
+DEFAULT_LIMIT = 50
+MAX_LIMIT = 500
+
+
+def _open_root(root) -> int | None:
+    """Open the checkpoint dir O_NOFOLLOW; None if it does not exist.
+
+    A symlinked root fails closed: the operator can pass the real path.
+    Holding the fd pins the directory, so entries are opened relative to it
+    (``dir_fd``) and a swapped path cannot redirect the reads.
+    """
+    path = Path(root).expanduser()
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise CheckpointError(f"cannot open checkpoint directory {path}: {e}") from e
+
+
+def _read_bounded(dir_fd: int, name: str, cap: int, budget=None):
+    """``(bytes, None, lstat)`` or ``(None, reason, lstat|None)``.
+
+    Symlinks are never followed and non-regular files (fifo, socket, dir)
+    are never opened, so a planted entry cannot block or redirect the read.
+    """
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None, "missing", None
+    except OSError as e:
+        return None, f"cannot stat: {e.strerror or e}", None
+    if stat_mod.S_ISLNK(st.st_mode):
+        return None, "symlink (not followed)", st
+    if not stat_mod.S_ISREG(st.st_mode):
+        return None, "not a regular file", st
+    if st.st_size > cap:
+        return None, f"too large ({st.st_size} bytes > {cap})", st
+    if budget is not None and st.st_size > budget[0]:
+        return None, "inventory byte budget exceeded (not read)", st
+    if budget is not None:
+        budget[0] -= st.st_size
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+    except OSError as e:
+        return None, f"cannot open: {e.strerror or e}", st
+    try:
+        fst = os.fstat(fd)
+        if not stat_mod.S_ISREG(fst.st_mode):
+            return None, "not a regular file", st
+        chunks, total = [], 0
+        while total <= cap:
+            chunk = os.read(fd, min(65536, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > cap:
+            return None, f"too large (>{cap} bytes)", st
+        return b"".join(chunks), None, st
+    except OSError as e:
+        return None, f"cannot read: {e.strerror or e}", st
+    finally:
+        os.close(fd)
+
+
+def _spec_state(dir_fd: int, key: str, job_id: str | None, budget=None):
+    """``(has_spec, spec_job_id, problem)`` for ``<key>.job.json``.
+
+    The spec is what recovery re-queues, so a non-terminal checkpoint whose
+    spec is missing/corrupt/symlinked is not resumable however healthy the
+    checkpoint itself looks.  Spec contents are never returned.
+    """
+    raw, reason, _st = _read_bounded(dir_fd, key + ".job.json",
+                                     MAX_CHECKPOINT_BYTES, budget)
+    if raw is None:
+        return False, None, ("job spec missing" if reason == "missing"
+                             else f"job spec {reason}")
+    try:
+        spec = json.loads(raw)
+    except ValueError:
+        return True, None, "job spec corrupt (invalid JSON)"
+    if not isinstance(spec, dict):
+        return True, None, "job spec corrupt (not an object)"
+    spec_id = spec.get("job_id")
+    if not isinstance(spec_id, str) and isinstance(spec.get("job"), dict):
+        spec_id = spec["job"].get("id")
+    if not isinstance(spec_id, str) or not spec_id:
+        return True, None, "job spec corrupt (no job_id)"
+    if job_id is not None and spec_id != job_id:
+        return True, spec_id, "job spec job_id does not match checkpoint"
+    if checkpoint_key(spec_id) != key:
+        return True, None, "job spec job_id does not match its file"
+    return True, spec_id, None
+
+
+def _events_state(dir_fd: int, key: str):
+    """``(has_events, events_bytes, problem)``; contents are never read."""
+    try:
+        st = os.stat(key + ".events.jsonl", dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False, 0, None
+    except OSError as e:
+        return False, 0, f"events journal cannot stat: {e.strerror or e}"
+    if stat_mod.S_ISLNK(st.st_mode):
+        return True, 0, "events journal is a symlink (not followed)"
+    if not stat_mod.S_ISREG(st.st_mode):
+        return True, 0, "events journal is not a regular file"
+    return True, st.st_size, None
+
+
+def _entry(dir_fd: int, key: str, now: float, budget=None) -> dict:
+    """One inventory entry for ``<key>.json``; never raises for bad content."""
+    entry = {
+        "key": key, "job_id": None, "status": "corrupt", "verdict": "corrupt",
+        "resumable": False, "reason": None, "age_seconds": None,
+        "created_at": None, "updated_at": None, "heartbeat_at": None,
+        "steps": None, "attempt_index": None, "resume_count": None,
+        "model": None, "session_id": None, "tokens_total": None,
+        "owner_pid": None, "owner_alive": False, "child_pid": None,
+        "error": None, "has_job_spec": False, "has_events": False,
+        "events_bytes": 0, "_sort": 0.0,
+    }
+    has_events, events_bytes, events_problem = _events_state(dir_fd, key)
+    entry["has_events"], entry["events_bytes"] = has_events, events_bytes
+    raw, reason, st = _read_bounded(dir_fd, key + ".json", MAX_CHECKPOINT_BYTES, budget)
+    if st is not None:
+        entry["_sort"] = st.st_mtime
+        entry["age_seconds"] = max(0.0, now - st.st_mtime)
+    if raw is None:
+        has_spec, spec_id, _ = _spec_state(dir_fd, key, None, budget)
+        entry["has_job_spec"], entry["job_id"] = has_spec, spec_id
+        entry["status"] = ("missing" if reason == "missing" else
+                           "unread" if "budget" in reason else "corrupt")
+        entry["verdict"] = entry["status"]
+        entry["reason"] = ("checkpoint file missing" if reason == "missing"
+                           else f"checkpoint {reason}")
+        return entry
+    try:
+        data = json.loads(raw)
+        _validate_checkpoint(data, key + ".json")
+        if checkpoint_key(data["job_id"]) + ".json" != key + ".json":
+            raise CheckpointError("job_id does not match its file")
+    except (ValueError, CheckpointError) as e:
+        has_spec, spec_id, _ = _spec_state(dir_fd, key, None, budget)
+        entry["has_job_spec"], entry["job_id"] = has_spec, spec_id
+        # CheckpointError text embeds the (bounded, operator-local) detail;
+        # keep it short and single-line for both JSON and terminal output.
+        entry["reason"] = " ".join(str(e).split())[:200]
+        return entry
+
+    job_id = data["job_id"]
+    status = data["status"]
+    entry.update(job_id=job_id, status=status)
+    for field in ("created_at", "updated_at", "heartbeat_at", "steps",
+                  "attempt_index", "resume_count", "model", "session_id",
+                  "child_pid"):
+        if data.get(field) is not None:
+            entry[field] = data[field]
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict) and _is_finite_number(tokens.get("total")):
+        entry["tokens_total"] = tokens["total"]
+    if isinstance(data.get("error"), str):
+        entry["error"] = data["error"][:500]
+    stamp = data.get("updated_at") or data.get("created_at")
+    if _is_finite_number(stamp):
+        entry["_sort"] = float(stamp)
+        entry["age_seconds"] = max(0.0, now - float(stamp))
+    owner = data.get("owner")
+    owner_known = (isinstance(owner, dict)
+                   and isinstance(owner.get("pid"), int)
+                   and not isinstance(owner.get("pid"), bool)
+                   and owner["pid"] > 0)
+    if owner_known:
+        entry["owner_pid"] = owner["pid"]
+        entry["owner_alive"] = owner_alive(owner)
+    has_spec, _spec_id, spec_problem = _spec_state(dir_fd, key, job_id, budget)
+    entry["has_job_spec"] = has_spec
+
+    if status in TERMINAL_STATUSES:
+        entry["verdict"] = "terminal"
+        entry["reason"] = events_problem
+    elif spec_problem or events_problem:
+        entry["reason"] = spec_problem or events_problem
+        entry["verdict"] = "unread" if "budget" in entry["reason"] else "corrupt"
+    elif entry["owner_alive"]:
+        # Never present a live owner's job as resumable: that invites a
+        # double run of the same job.
+        entry["verdict"] = "active"
+        entry["reason"] = "owner process is alive"
+    elif not owner_known:
+        entry["verdict"] = "unknown-owner"
+        entry["reason"] = "no owner recorded; cannot prove it is dead"
+    elif status in RESUMABLE_STATUSES:
+        entry["verdict"] = "resumable"
+        entry["resumable"] = True
+    else:  # claimed/running with a provably dead owner
+        entry["verdict"] = "orphaned"
+        entry["resumable"] = True
+        entry["reason"] = "owner process is dead"
+    return entry
+
+
+def inventory(root, *, limit: int = DEFAULT_LIMIT, now: float | None = None) -> dict:
+    """Read-only inventory of every checkpoint under ``root``, newest first.
+
+    Bounded three ways: at most ``MAX_SCAN_ENTRIES`` directory entries are
+    scanned, each file read is capped at ``MAX_CHECKPOINT_BYTES``, and at
+    most ``limit`` entries are returned (``total``/``counts`` still cover
+    the whole scan; ``truncated`` says whether anything was held back).
+    A missing directory is an empty inventory, and is not created.
+    """
+    if not _is_nonneg_int(limit) or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError(f"limit must be an int in 1..{MAX_LIMIT}, got {limit!r}")
+    now = time.time() if now is None else now
+    result = {"dir": str(Path(root).expanduser()), "exists": False,
+              "total": 0, "shown": 0, "truncated": False,
+              "counts": {}, "verdict_counts": {}, "orphan_job_specs": 0,
+              "checkpoints": []}
+    dir_fd = _open_root(root)
+    if dir_fd is None:
+        return result
+    result["exists"] = True
+    try:
+        keys, spec_keys, scanned, scan_truncated = [], set(), 0, False
+        # dup: closing the scandir iterator must not close our pinned fd.
+        with os.scandir(os.dup(dir_fd)) as it:
+            for dent in it:
+                scanned += 1
+                if scanned > MAX_SCAN_ENTRIES:
+                    scan_truncated = True
+                    break
+                name = dent.name
+                if name.startswith("."):
+                    continue
+                if name.endswith(".job.json"):
+                    spec_keys.add(name[:-len(".job.json")])
+                elif name.endswith(".json"):
+                    keys.append(name[:-len(".json")])
+        budget = [MAX_INVENTORY_BYTES]
+        entries = [_entry(dir_fd, key, now, budget) for key in keys]
+    finally:
+        os.close(dir_fd)
+    entries.sort(key=lambda e: (-e["_sort"], e["key"]))
+    for e in entries:
+        result["counts"][e["status"]] = result["counts"].get(e["status"], 0) + 1
+        result["verdict_counts"][e["verdict"]] = (
+            result["verdict_counts"].get(e["verdict"], 0) + 1)
+        del e["_sort"]
+    result["total"] = len(entries)
+    result["orphan_job_specs"] = len(spec_keys - set(keys))
+    result["checkpoints"] = entries[:limit]
+    result["shown"] = len(result["checkpoints"])
+    result["truncated"] = scan_truncated or len(entries) > limit
+    return result
+
+
+def show_checkpoint(root, job_id: str, *, now: float | None = None) -> dict | None:
+    """One checkpoint's inventory entry, or None if no trace of the job.
+
+    ``job_id`` is only ever hashed into a filename (``checkpoint_key``), so
+    a hostile id cannot traverse out of the checkpoint directory.  A job
+    spec with no checkpoint returns a ``missing`` entry rather than None:
+    the job existed and its state is gone, which is not "not found".
+    Prompt/answer/spec contents are never included.
+    """
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("job_id must be a non-empty string")
+    now = time.time() if now is None else now
+    dir_fd = _open_root(root)
+    if dir_fd is None:
+        return None
+    try:
+        entry = _entry(dir_fd, checkpoint_key(job_id), now)
+    finally:
+        os.close(dir_fd)
+    del entry["_sort"]
+    if entry["status"] == "missing" and not entry["has_job_spec"]:
+        return None
+    if entry["job_id"] is None:
+        entry["job_id"] = job_id
+    return entry
+
+
+def resolve_checkpoint_dir(dir_arg=None, config_arg=None, env=None) -> Path:
+    """Where the worker pool keeps checkpoints, without creating anything.
+
+    Precedence: ``--dir``, ``MEGACOOK_CHECKPOINT_DIR``, the configured
+    ``opencode_workers.checkpoint_dir`` / ``server.state_dir`` (only when a
+    config was explicitly named or one is actually installed -- the bundled
+    template is not a config), ``MEGACOOK_STATE_DIR``, then the standard
+    ``~/.local/state/megacook/opencode-checkpoints``.  A named-but-broken
+    config is an error, never a silent guess at a different directory.
+    """
+    env = os.environ if env is None else env
+    if dir_arg:
+        return Path(dir_arg).expanduser()
+    if env.get("MEGACOOK_CHECKPOINT_DIR"):
+        return Path(env["MEGACOOK_CHECKPOINT_DIR"]).expanduser()
+    from . import config as _config  # lazy: config must not import us back
+
+    named = config_arg or env.get("MEGACOOK_CONFIG")
+    cfg_path = _config.config_path(config_arg, env=env)
+    if named or (cfg_path != _config.DEFAULT_TEMPLATE and cfg_path.exists()):
+        try:
+            cfg = _config.load(cfg_path)
+        except Exception as e:
+            raise CheckpointError(f"cannot load config {cfg_path}: {e}") from e
+        oc = cfg.get("opencode_workers") or {}
+        if oc.get("checkpoint_dir"):
+            return Path(oc["checkpoint_dir"]).expanduser()
+        return _config.state_dir(cfg) / CHECKPOINT_DIR
+    if env.get("MEGACOOK_STATE_DIR"):
+        return Path(env["MEGACOOK_STATE_DIR"]).expanduser() / CHECKPOINT_DIR
+    return Path("~/.local/state/megacook").expanduser() / CHECKPOINT_DIR
+
+
+def _clean(value) -> str:
+    """One terminal-safe line: checkpoint fields are model/worker output and
+    must not smuggle escape sequences or forged records into the listing."""
+    text = " ".join(str(value).split())
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _age_text(age) -> str:
+    if age is None:
+        return "-"
+    age = int(age)
+    if age < 60:
+        return f"{age}s"
+    if age < 3600:
+        return f"{age // 60}m"
+    if age < 86400:
+        return f"{age // 3600}h"
+    return f"{age // 86400}d"
+
+
+def main(argv=None) -> int:
+    """``list``/``show`` CLI.  Exit: 0 ok, 1 show not found, 2 usage or
+    directory/config error, 3 show found a corrupt/missing checkpoint."""
+    parser = argparse.ArgumentParser(
+        prog="python3 -m megacook.worker_checkpoint",
+        description="Read-only inventory of worker checkpoints "
+                    "(never creates, moves or deletes anything)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_list = sub.add_parser("list", help="list checkpoints, newest first")
+    p_list.add_argument("--json", action="store_true", help="print JSON")
+    p_list.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
+                        help=f"max entries shown (1..{MAX_LIMIT}, "
+                             f"default {DEFAULT_LIMIT})")
+    p_list.add_argument("--dir", help="checkpoint directory "
+                        "(default: MEGACOOK_CHECKPOINT_DIR, config, or "
+                        "~/.local/state/megacook/opencode-checkpoints)")
+    p_list.add_argument("--config", help="config file to resolve --dir from")
+    p_show = sub.add_parser("show", help="show one job's checkpoint verdict")
+    p_show.add_argument("job", help="job id")
+    p_show.add_argument("--json", action="store_true", help="print JSON")
+    p_show.add_argument("--dir", help="checkpoint directory (see list)")
+    p_show.add_argument("--config", help="config file to resolve --dir from")
+    args = parser.parse_args(argv)
+    try:
+        root = resolve_checkpoint_dir(args.dir, args.config)
+        if args.cmd == "list":
+            inv = inventory(root, limit=args.limit)
+        else:
+            entry = show_checkpoint(root, args.job)
+    except (CheckpointError, ValueError) as e:
+        print(f"error: {_clean(e)}", file=sys.stderr)
+        return 2
+    if args.cmd == "list":
+        if args.json:
+            print(json.dumps(inv, indent=2, sort_keys=True))
+            return 0
+        counts = " ".join(f"{k}={v}" for k, v in sorted(inv["counts"].items()))
+        print(f"{_clean(inv['dir'])}: {inv['total']} checkpoint(s)"
+              + (f" ({counts})" if counts else "")
+              + (f", {inv['orphan_job_specs']} orphan job spec(s)"
+                 if inv["orphan_job_specs"] else "")
+              + (f", showing {inv['shown']} (truncated)"
+                 if inv["truncated"] else ""))
+        for e in inv["checkpoints"]:
+            print(f"{_clean(e['job_id'] or e['key']):<32} "
+                  f"{e['status']:<10} {e['verdict']:<14} "
+                  f"age={_age_text(e['age_seconds']):<5} "
+                  f"resumable={'yes' if e['resumable'] else 'no'}"
+                  + (f"  {_clean(e['reason'])}" if e["reason"] else ""))
+        return 0
+    if entry is None:
+        print(f"no checkpoint for job {_clean(args.job)} in {_clean(root)}",
+              file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(entry, indent=2, sort_keys=True))
+    else:
+        for field in ("job_id", "key", "status", "verdict", "resumable",
+                      "reason", "age_seconds", "steps", "attempt_index",
+                      "resume_count", "model", "session_id", "tokens_total",
+                      "owner_pid", "owner_alive", "child_pid",
+                      "has_job_spec", "has_events", "events_bytes", "error"):
+            value = entry[field]
+            if field == "age_seconds" and value is not None:
+                value = f"{int(value)} ({_age_text(value)})"
+            print(f"{field}: {_clean(value) if value is not None else '-'}")
+    return 3 if entry["verdict"] in ("corrupt", "missing") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -229,6 +229,150 @@ def test_doctor_reports_user_unit_installation_and_activity(tmp_path, monkeypatc
         assert f"service.{unit}" in doctor.render(report)
 
 
+def test_user_unit_status_honours_absolute_xdg_config_home(tmp_path):
+    xdg = tmp_path / "xdg"
+    unit_dir = xdg / "systemd/user"
+    unit_dir.mkdir(parents=True)
+    for unit in doctor.USER_SERVICE_UNITS:
+        (unit_dir / unit).write_text("[Service]\n", encoding="utf-8")
+
+    calls = []
+
+    def systemctl(args, **kwargs):
+        calls.append((args, kwargs))
+        state = "enabled" if args[2] == "is-enabled" else "active"
+        return SimpleNamespace(returncode=0, stdout=state, stderr="")
+
+    # HOME has no units: only the absolute XDG_CONFIG_HOME can find them, and
+    # systemctl must be told about the same HOME/XDG context doctor inspected
+    # -- via an allowlisted child env, never the whole inspected environ.
+    rows = doctor._user_unit_status(
+        {"HOME": str(tmp_path / "elsewhere"),
+         "XDG_CONFIG_HOME": str(xdg),
+         "XDG_RUNTIME_DIR": "/run/user/1000",
+         "UNRELATED_VAR": "not-forwarded"},
+        which=lambda name: "/usr/bin/systemctl", run=systemctl,
+    )
+    assert rows == [
+        {"unit": unit, "installed": True, "enabled": True, "active": True,
+         "error": None}
+        for unit in doctor.USER_SERVICE_UNITS
+    ]
+    assert calls
+    for _args, kwargs in calls:
+        assert kwargs["env"]["HOME"] == str(tmp_path / "elsewhere")
+        assert kwargs["env"]["XDG_CONFIG_HOME"] == str(xdg)
+        assert kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/1000"
+        assert "UNRELATED_VAR" not in kwargs["env"]
+
+
+def test_user_unit_status_ignores_relative_xdg_config_home(tmp_path):
+    unit_dir = tmp_path / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    for unit in doctor.USER_SERVICE_UNITS:
+        (unit_dir / unit).write_text("[Service]\n", encoding="utf-8")
+
+    calls = []
+
+    def systemctl(args, **kwargs):
+        calls.append((args, kwargs))
+        state = "enabled" if args[2] == "is-enabled" else "active"
+        return SimpleNamespace(returncode=0, stdout=state, stderr="")
+
+    # A relative XDG_CONFIG_HOME is invalid per the XDG spec (systemd ignores
+    # it): fall back to $HOME/.config and do not forward the relative value.
+    rows = doctor._user_unit_status(
+        {"HOME": str(tmp_path), "XDG_CONFIG_HOME": "relative/cfg"},
+        which=lambda name: "/usr/bin/systemctl", run=systemctl,
+    )
+    assert [row["installed"] for row in rows] == [True, True]
+    assert calls
+    for _args, kwargs in calls:
+        assert "XDG_CONFIG_HOME" not in kwargs["env"]
+        assert kwargs["env"]["HOME"] == str(tmp_path)
+
+
+def test_user_unit_status_permission_error_is_unknown_not_absent(tmp_path, monkeypatch):
+    real_stat = Path.stat
+
+    def denied(self, *args, **kwargs):
+        if self.name in doctor.USER_SERVICE_UNITS:
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    rows = doctor._user_unit_status(
+        {"HOME": str(tmp_path)},
+        which=lambda name: "/usr/bin/systemctl",
+        run=lambda *a, **k: pytest.fail(
+            "systemctl must not run when installation is unknown"),
+    )
+    assert rows == [
+        {"unit": unit, "installed": None, "enabled": None, "active": None,
+         "error": "installed: PermissionError"}
+        for unit in doctor.USER_SERVICE_UNITS
+    ]
+
+
+def test_user_unit_status_hostile_env_never_crashes_or_inspects_real_home(tmp_path):
+    # Unusable explicit HOME values are unknown -- never a crash, and never
+    # a silent fallback to inspecting the real user's units.
+    for env in ({"HOME": "/tmp/bad\x00home"}, {"HOME": 123},
+                {"HOME": b"/tmp"}, {"HOME": "~nosuchuser99/x"}):
+        rows = doctor._user_unit_status(
+            env, which=lambda name: "/usr/bin/systemctl",
+            run=lambda *a, **k: pytest.fail("systemctl must not run"))
+        assert rows == [
+            {"unit": unit, "installed": None, "enabled": None, "active": None,
+             "error": "home directory unavailable"}
+            for unit in doctor.USER_SERVICE_UNITS
+        ], env
+    # Invalid XDG / allowlisted values are dropped, not coerced or forwarded.
+    unit_dir = tmp_path / ".config/systemd/user"
+    unit_dir.mkdir(parents=True)
+    for unit in doctor.USER_SERVICE_UNITS:
+        (unit_dir / unit).write_text("[Service]\n", encoding="utf-8")
+    calls = []
+
+    def systemctl(args, **kwargs):
+        calls.append(kwargs["env"])
+        state = "enabled" if args[2] == "is-enabled" else "active"
+        return SimpleNamespace(returncode=0, stdout=state, stderr="")
+
+    rows = doctor._user_unit_status(
+        {"HOME": str(tmp_path), "XDG_CONFIG_HOME": "/tmp/bad\x00xdg",
+         "PATH": "/usr/bin\x00evil", "XDG_RUNTIME_DIR": 123,
+         "DBUS_SESSION_BUS_ADDRESS": b"unix:path=/x"},
+        which=lambda name: "/usr/bin/systemctl", run=systemctl)
+    assert [row["installed"] for row in rows] == [True, True]
+    assert calls
+    for child_env in calls:
+        assert child_env["HOME"] == str(tmp_path)
+        assert "XDG_CONFIG_HOME" not in child_env
+        assert "PATH" not in child_env
+        assert "XDG_RUNTIME_DIR" not in child_env
+        assert "DBUS_SESSION_BUS_ADDRESS" not in child_env
+
+
+def test_doctor_warns_when_user_unit_installation_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        doctor, "_user_unit_status",
+        lambda env: [
+            {"unit": unit, "installed": None, "enabled": None, "active": None,
+             "error": "installed: PermissionError"}
+            for unit in doctor.USER_SERVICE_UNITS
+        ],
+    )
+    report = doctor.run_doctor(
+        config_file=str(DEFAULT_TEMPLATE), env={"HOME": str(tmp_path)},
+        env_file=str(tmp_path / "missing"), gpu_probe=_fake_gpu,
+    )
+    for unit in doctor.USER_SERVICE_UNITS:
+        row = _rows(report, f"service.{unit}")[0]
+        assert row["status"] == "warn"
+        assert "installed=unknown" in row["detail"]
+
+
 def test_invalid_config_fails_but_still_reports_parsed_providers(tmp_path):
     text = _template_text() + (
         "\n[providers.nous]\nenabled = true\n"

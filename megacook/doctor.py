@@ -77,14 +77,83 @@ def _row(name: str, status: str, detail: str) -> dict:
 
 def _user_unit_status(env=None, which=shutil.which, run=subprocess.run) -> list[dict]:
     environ = os.environ if env is None else env
-    home = Path(environ.get("HOME") or Path.home()).expanduser()
-    unit_dir = home / ".config" / "systemd" / "user"
-    systemctl = which("systemctl")
+    # systemd's user unit search path is $XDG_CONFIG_HOME/systemd/user,
+    # falling back to ~/.config/systemd/user.  The XDG spec (and systemd)
+    # ignore a relative XDG_CONFIG_HOME, so do the same here rather than
+    # resolving it against whatever directory doctor was launched from;
+    # "~" in it is likewise not expanded, matching systemd.
+    def _env_text(key):
+        # Only a NUL-free str can be a path or a subprocess env value; any
+        # other shape (int, bytes, embedded NUL) is unusable, never coerced
+        # (str(b"/usr/bin") is not a path) and never allowed to crash us.
+        value = environ.get(key)
+        return value if isinstance(value, str) and "\x00" not in value else None
+
+    xdg_config = _env_text("XDG_CONFIG_HOME")
+    config_home = (Path(xdg_config)
+                   if xdg_config and Path(xdg_config).is_absolute() else None)
+    raw_home = environ.get("HOME")
+    home = None
+    home_unavailable = False
+    if isinstance(raw_home, str) and raw_home and "\x00" not in raw_home:
+        try:
+            home = Path(raw_home).expanduser()
+        except RuntimeError:
+            # e.g. HOME=~nosuchuser/...: an explicit home we cannot resolve
+            # is unknown, not licence to inspect the real user's units.
+            home_unavailable = True
+        if home is not None and not home.is_absolute():
+            home = None  # non-absolute HOME: fall back to Path.home() below
+    elif raw_home:
+        home_unavailable = True  # present but unusable (non-str / NUL)
+    if home is None and not home_unavailable:
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+    if config_home is None and home is not None:
+        config_home = home / ".config"
+    unit_dir = config_home / "systemd" / "user" if config_home is not None else None
+    # Query the same user context we inspected: a custom HOME/XDG_CONFIG_HOME
+    # must reach systemctl too, or it reports on a different user's units.
+    # Forward an allowlist only -- never the whole inspected environ, which
+    # may carry credentials systemctl has no need to see.  A relative
+    # XDG_CONFIG_HOME ignored above is dropped, not forwarded, so systemctl
+    # falls back exactly as doctor did.
+    child_env = {key: value for key in
+                 ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+                  "DBUS_SESSION_BUS_ADDRESS", "PATH")
+                 if (value := _env_text(key)) is not None}
+    if home is not None:
+        child_env["HOME"] = str(home)
+    else:
+        child_env.pop("HOME", None)  # never forward a relative/unusable HOME
+    if xdg_config and Path(xdg_config).is_absolute():
+        child_env["XDG_CONFIG_HOME"] = xdg_config
+    else:
+        child_env.pop("XDG_CONFIG_HOME", None)
+    child_env["LC_ALL"] = "C"  # the state words parsed below are English
+    try:
+        systemctl = which("systemctl")
+    except (OSError, ValueError):
+        systemctl = None
     rows = []
     for unit in USER_SERVICE_UNITS:
-        installed = (unit_dir / unit).is_file()
-        enabled = active = False if not installed else None
         errors = []
+        if unit_dir is None:
+            installed = None
+            errors.append("home directory unavailable")
+        else:
+            try:
+                installed = stat.S_ISREG((unit_dir / unit).stat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                installed = False
+            except (OSError, ValueError) as exc:
+                # e.g. PermissionError on an untraversable unit dir: unknown,
+                # not "not installed" -- and never crash the diagnosis.
+                installed = None
+                errors.append(f"installed: {type(exc).__name__}")
+        enabled = active = False if installed is False else None
         if installed:
             if not systemctl:
                 errors.append("systemctl not found")
@@ -92,11 +161,13 @@ def _user_unit_status(env=None, which=shutil.which, run=subprocess.run) -> list[
                 for action, key in (("is-enabled", "enabled"), ("is-active", "active")):
                     try:
                         result = run([systemctl, "--user", action, unit],
-                                     capture_output=True, text=True, timeout=3, check=False)
-                    except (OSError, subprocess.TimeoutExpired) as exc:
+                                     capture_output=True, text=True, timeout=3,
+                                     check=False, env=child_env)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                         errors.append(f"{action}: {type(exc).__name__}")
                     else:
-                        value = result.stdout.strip()
+                        stdout = getattr(result, "stdout", "")
+                        value = stdout.strip() if isinstance(stdout, str) else ""
                         if key == "enabled" and value in {
                                 "enabled", "enabled-runtime", "linked", "linked-runtime"}:
                             enabled = True
@@ -786,10 +857,10 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None,
     services = _user_unit_status(base_env)
     for service in services:
         state = lambda value: "unknown" if value is None else "yes" if value else "no"
-        status = ("info" if not service["installed"] else
+        status = ("info" if service["installed"] is False else
                   "warn" if service["error"] or not service["enabled"] or not service["active"]
                   else "ok")
-        detail = (f"installed={'yes' if service['installed'] else 'no'}, "
+        detail = (f"installed={state(service['installed'])}, "
                   f"enabled={state(service['enabled'])}, active={state(service['active'])}")
         if service["error"]:
             detail += f" ({service['error']})"

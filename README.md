@@ -224,6 +224,28 @@ test suite uses the same loopback path. Systemd install, keys and Hermes wiring:
 - **No runtime dependencies.** Python 3.11+ standard library only; installation downloads
   no packages.
 
+## Ask one question (`megacook ask`)
+
+The simplest way to ask megacook one question, without curling the router or
+setting up a batch. The prompt goes to the local router as an ordinary
+chat-completions request, so the kill switch, £0/free-model wall, privacy
+and approval checks all apply exactly as they do for any other client:
+
+```bash
+megacook ask "summarise the trade-offs of X in three bullets"
+echo "what is 2+2?" | megacook ask            # prompt from stdin
+megacook ask --model auto --json "ping"       # {answer, model, ...} as JSON
+megacook ask --timeout 30 "slow question"     # seconds to wait for the router
+```
+
+`--model` defaults to `auto` (free models only), `--timeout` to the config
+timeout, and `--router-url` to the config port on `127.0.0.1` (literal
+loopback only — a non-loopback URL is a usage error). Exit codes: 0 answer
+printed, 1 router refused/unreachable (including the kill switch), 2 usage
+error. The prompt and upstream error bodies never appear in error messages.
+`python -m megacook.ask` accepts the same flags. For many records or a long
+document, use `megacook batch` below instead.
+
 ## Batch and document processing (`megacook batch`)
 
 Process many records or a long document through the local router, with

@@ -452,3 +452,36 @@ completes. Symlinks are never followed out of a document input directory,
 input files are never overwritten, output must not be inside the document
 input directory, and writing through an existing output symlink is refused.
 Prompts and upstream error bodies never appear in error messages.
+
+## megacook ask
+
+`megacook ask` asks one question through the loopback router and prints the
+answer — the one-shot counterpart to `megacook batch`, with no checkpoint or
+output file. It needs no provider keys of its own: the prompt is an ordinary
+chat-completions request to the local router, so the kill switch,
+£0/free-model wall, privacy and approval checks apply on the call.
+
+```bash
+megacook ask "summarise the trade-offs of X in three bullets"
+echo "what is 2+2?" | megacook ask            # no words, or '-', reads stdin
+megacook ask --model auto --json "ping"       # {answer, model, finish_reason, usage}
+megacook ask --timeout 30 "slow question"
+python -m megacook.ask "same flags, module entry"
+```
+
+Prompt words are joined with spaces; with no prompt words, or a lone `-`,
+the prompt is read from stdin (capped at the same size limit as batch
+prompts). Options: `--model` (default `auto`, free models only), `--json`
+(print `{answer, model, finish_reason, usage}` instead of just the answer),
+`--timeout S` (finite seconds, greater than 0 and at most one week; default
+the config timeout), `--router-url` (literal loopback `127.0.0.1`/`[::1]`
+only; default the config port on `127.0.0.1`), and `--config` (accepted
+before or after the subcommand; with `python -m megacook.ask` an explicitly
+named config that cannot be read fails closed with exit 2 and no call).
+
+Exit codes: 0 answer printed, 1 router refused/unreachable (including the
+kill switch, which is also checked locally before any call when the config
+names a kill-switch path), 2 usage error (no prompt, oversized prompt,
+non-loopback router URL, invalid `--timeout`). The prompt and upstream
+error bodies never appear in error messages; at most an identifier-shaped
+error code is shown.

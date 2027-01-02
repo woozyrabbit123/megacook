@@ -1,4 +1,4 @@
-"""One-shot `megacook ask "..."` through the loopback router.
+"""One-shot `megacook ask "..."` (or `python -m megacook.ask`) via the router.
 
 The simplest way to ask megacook one question without curling the router or
 setting up a batch: the prompt goes to the local router as an ordinary
@@ -12,6 +12,7 @@ kill switch), 2 usage error (no prompt, non-loopback router URL).
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -214,3 +215,93 @@ def run_ask(prompt_parts, *, model="auto", as_json=False, router_url=None,
         answer = result["answer"]
         sys.stdout.write(answer if answer.endswith("\n") else answer + "\n")
     return EXIT_OK
+
+
+def _timeout_arg(value):
+    """argparse type: finite seconds in (0, MAX_TIMEOUT], like cli._seconds.
+
+    Plain ``type=float`` would accept nan/inf, which never fires as a
+    socket timeout and would silently defeat the bound.
+    """
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid seconds value: {value!r}") from None
+    if not math.isfinite(seconds) or not 0 < seconds <= MAX_TIMEOUT:
+        raise argparse.ArgumentTypeError(
+            f"must be greater than 0 and at most {MAX_TIMEOUT:g} seconds, "
+            f"got {value!r}")
+    return seconds
+
+
+def main(argv=None, *, stdin=None, cfg=None):
+    """Module entry: ``python -m megacook.ask "..."``.
+
+    Same flags and exit codes as the ``megacook ask`` subcommand in
+    cli.py (which stays the primary entry point); this exists so the
+    one-shot ask also works where only the module is invoked. Returns
+    the exit code instead of raising SystemExit, except for ``--help``.
+    Config is best-effort for router port / kill-switch path / timeout,
+    except an explicitly named ``--config`` that cannot be read fails
+    closed (exit 2, no call) rather than silently dropping the
+    kill-switch path it may have carried.
+    """
+    class _Parser(argparse.ArgumentParser):
+        # main() returns an exit code; usage errors must not SystemExit
+        # out from under a caller (same pattern as batch.main).
+        def error(self, message):
+            raise argparse.ArgumentError(None, message)
+
+    parser = _Parser(
+        prog="python -m megacook.ask", allow_abbrev=False,
+        exit_on_error=False,
+        description="Ask one question through the loopback router (kill "
+                    "switch, £0/free-model wall, privacy and approval "
+                    "checks apply) and print the answer. With no prompt "
+                    "words, or a lone '-', the prompt is read from stdin. "
+                    "Exit codes: 0 answer printed, 1 router "
+                    "refused/unreachable (including the kill switch), "
+                    "2 usage error.")
+    parser.add_argument("prompt", nargs="*",
+                        help="the question (words are joined); omit or use "
+                             "'-' to read stdin")
+    parser.add_argument("--model", default="auto",
+                        help="model to request (default: auto, free "
+                             "models only)")
+    parser.add_argument("--json", action="store_true",
+                        help="print {answer, model, finish_reason, usage} "
+                             "as JSON")
+    parser.add_argument("--router-url",
+                        help="loopback router URL (default: config port "
+                             "on 127.0.0.1)")
+    parser.add_argument("--timeout", type=_timeout_arg,
+                        help="seconds to wait for the router (default: "
+                             "config timeout)")
+    parser.add_argument("--config",
+                        help="configuration file (default: XDG discovery, "
+                             "then packaged config)")
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError as e:
+        print(f"megacook: {e}", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return EXIT_USAGE
+    if cfg is None:
+        from .config import ConfigError, load
+        try:
+            cfg = load(args.config)
+        except (ConfigError, OSError, ValueError):
+            if args.config:
+                # Never echo the config error: it may quote file content.
+                print(f"megacook: cannot read config {args.config}; "
+                      "refusing", file=sys.stderr)
+                return EXIT_USAGE
+            cfg = {}
+    return run_ask(args.prompt, model=args.model, as_json=args.json,
+                   router_url=args.router_url, timeout=args.timeout,
+                   cfg=cfg, stdin=stdin)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

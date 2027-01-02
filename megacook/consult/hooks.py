@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import stat
 import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -524,3 +526,341 @@ def dispatch_hook(kind: str, *, params: dict | None = None, home: Path | str | N
     state.mark_nightly(decision["slot"], qhash)
     out.update({"ran": True, "question": entry["question"], "run": run})
     return out
+
+
+# -- offline due/overdue report ----------------------------------------------------------
+#
+# ``hooks_due_report`` answers "what is due, what is overdue, when is the next slot, and
+# how much hook state is recorded" without dispatching anything: it claims no episode,
+# sends nothing and writes nothing (a missing state home is reported, not created).
+# The output carries only kinds, statuses, counts and validated times -- never state
+# keys, refusal reasons, claim/body text or repo/head identifiers, any of which could
+# embed private text.  Nightly due-ness is decidable from state alone; the other hooks
+# need their trigger input, so without ``params`` they report ``due: None`` /
+# ``input-required`` rather than a misleading False.
+
+_DUE_REPORT_MAX_STATE_BYTES = 4 * 1024 * 1024
+_DUE_REPORT_MAX_ENTRIES = 200_000
+_DUE_REPORT_MAX_TEXT = 1_000_000
+_DUE_REPORT_MAX_EPOCH = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+_STATE_BUCKETS = ("pr_seen", "done_seen", "reset_seen", "refused", "nightly_seen")
+
+
+def _report_epoch(value) -> float | None:
+    """Validated epoch for a state timestamp, or None when it is not a sane time."""
+    if value is None or isinstance(value, bool) or isinstance(value, (dict, list)):
+        return None
+    try:
+        epoch = _parse_ts(value, name="ts")
+    except (UsageError, OverflowError, ValueError):
+        return None
+    if epoch is None or not math.isfinite(epoch):
+        return None
+    if not 0.0 <= epoch <= _DUE_REPORT_MAX_EPOCH:
+        return None
+    return epoch
+
+
+def _strict_json_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(_name):
+    raise ValueError("non-finite constant")
+
+
+def _read_state_for_report(path: Path) -> tuple[dict, bool]:
+    """Bounded, no-follow, read-only state load; (data, present).
+
+    A symlinked, non-regular (FIFO/device/dir) or oversized state file fails closed
+    instead of being followed, blocked on or slurped unbounded.  Error messages never
+    echo file content or the path.
+    """
+    empty = {"pr_seen": {}, "done_seen": {}, "reset_seen": {}, "refused": {},
+             "nightly_last": None, "nightly_seen": {}}
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return empty, False
+    except OSError:
+        raise UsageError("cannot read hook state") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise UsageError("hook state is not a regular file")
+    if info.st_size > _DUE_REPORT_MAX_STATE_BYTES:
+        raise UsageError("hook state is too large to report on")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise UsageError("cannot read hook state") from None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise UsageError("hook state is not a regular file")
+        chunks, total = [], 0
+        while total <= _DUE_REPORT_MAX_STATE_BYTES:
+            chunk = os.read(fd, min(65_536, _DUE_REPORT_MAX_STATE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        raise UsageError("cannot read hook state") from None
+    finally:
+        os.close(fd)
+    if total > _DUE_REPORT_MAX_STATE_BYTES:
+        raise UsageError("hook state is too large to report on")
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"),
+                          object_pairs_hook=_strict_json_object,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise UsageError("hook state is corrupt") from None
+    if not isinstance(data, dict):
+        raise UsageError("hook state is corrupt: expected a JSON object")
+    entries = 0
+    for bucket in _STATE_BUCKETS:
+        value = data.setdefault(bucket, {})
+        if not isinstance(value, dict):
+            raise UsageError("hook state is corrupt: a state bucket is not an object")
+        entries += len(value)
+    if entries > _DUE_REPORT_MAX_ENTRIES:
+        raise UsageError("hook state is too large to report on")
+    data.setdefault("nightly_last", None)
+    return data, True
+
+
+def _bucket_stats(bucket: dict, now_epoch: float) -> tuple[dict, int, int]:
+    """(stats, invalid_timestamps, future_timestamps) for one state bucket."""
+    last, invalid, future = None, 0, 0
+    for value in bucket.values():
+        epoch = _report_epoch(value.get("ts") if isinstance(value, dict) else value)
+        if epoch is None:
+            invalid += 1
+            continue
+        if epoch > now_epoch:
+            future += 1
+        if last is None or epoch > last:
+            last = epoch
+    return {"seen_count": len(bucket), "last_seen_at": _iso(last)}, invalid, future
+
+
+def _seconds(value: float):
+    return int(value) if float(value).is_integer() else round(value, 3)
+
+
+def _report_now(now) -> float:
+    if now is None:
+        return datetime.now(timezone.utc).timestamp()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise UsageError("now must be an epoch number")
+    try:
+        epoch = float(now)
+    except OverflowError:
+        raise UsageError("now is out of range") from None
+    if not math.isfinite(epoch) or not 0.0 <= epoch <= _DUE_REPORT_MAX_EPOCH:
+        raise UsageError("now is out of range")
+    return epoch
+
+
+def _checked_params(params) -> dict:
+    """Validate optional trigger inputs; text payloads (question/diff/evidence) are
+    refused outright so the report can never echo them."""
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise UsageError("params must be an object")
+    allowed = {"stuck": {"first_failure", "attempts", "stuck_key"},
+               "pr-review": {"repo", "pr_number", "head_sha", "state", "draft", "body"},
+               "before-done": {"claim"}}
+    for kind, sub in params.items():
+        if kind not in allowed:
+            raise UsageError("params has an unknown hook kind")
+        if not isinstance(sub, dict) or set(sub) - allowed[kind]:
+            raise UsageError(f"params for {kind} has unknown fields")
+    stuck = params.get("stuck") or {}
+    attempts = stuck.get("attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) \
+            or not 0 <= attempts <= 1_000_000_000:
+        raise UsageError("stuck attempts must be a non-negative integer")
+    if stuck.get("first_failure") is not None \
+            and _report_epoch(stuck["first_failure"]) is None:
+        raise UsageError("stuck first_failure is not a valid timestamp")
+    if stuck.get("stuck_key") is not None and (
+            not isinstance(stuck["stuck_key"], str) or len(stuck["stuck_key"]) > 512):
+        raise UsageError("stuck_key must be a short string")
+    pr = params.get("pr-review")
+    if pr is not None:
+        for field in ("repo", "head_sha"):
+            if not isinstance(pr.get(field), str) or not pr[field] \
+                    or len(pr[field]) > 512:
+                raise UsageError(f"pr-review {field} must be a short string")
+        number = pr.get("pr_number")
+        if isinstance(number, bool) or not (
+                (isinstance(number, int) and 0 <= number <= 10**12)
+                or (isinstance(number, str) and number.isdigit() and len(number) <= 20)):
+            raise UsageError("pr-review pr_number must be a non-negative integer")
+        if pr.get("state") is not None and (
+                not isinstance(pr["state"], str) or len(pr["state"]) > 32):
+            raise UsageError("pr-review state must be a short string")
+        if pr.get("draft") is not None and not isinstance(pr["draft"], bool):
+            raise UsageError("pr-review draft must be a boolean")
+        if pr.get("body") is not None and (
+                not isinstance(pr["body"], str)
+                or len(pr["body"]) > _DUE_REPORT_MAX_TEXT):
+            raise UsageError("pr-review body is too large")
+    claim = (params.get("before-done") or {}).get("claim")
+    if "before-done" in params and (
+            not isinstance(claim, str) or not claim.strip()
+            or len(claim) > _DUE_REPORT_MAX_TEXT):
+        raise UsageError("before-done claim must be non-empty text")
+    return params
+
+
+def hooks_due_report(home: Path | str | None = None, now: float | None = None, *,
+                     hour_utc: int = DEFAULT_NIGHTLY_HOUR, params: dict | None = None,
+                     state: HookState | None = None) -> dict:
+    """Offline due/overdue report over the hook state; claims/sends/writes nothing.
+
+    ``params`` optionally supplies trigger inputs (same shapes as ``dispatch_hook``
+    minus text payloads): ``stuck`` {first_failure, attempts, stuck_key},
+    ``pr-review`` {repo, pr_number, head_sha, state, draft, body} and
+    ``before-done`` {claim}.  Inputs are hashed/compared only, never echoed.
+    """
+    now_epoch = _report_now(now)
+    if isinstance(hour_utc, bool) or not isinstance(hour_utc, int):
+        raise UsageError("hour_utc must be an integer")
+    params = _checked_params(params)
+    if state is not None and not isinstance(state, HookState):
+        raise UsageError("state must be a HookState")
+    if home is not None and not isinstance(home, (str, Path)):
+        raise UsageError("home must be a path")
+    state = state or HookState(home)
+    data, present = _read_state_for_report(state.path)
+
+    stats, invalid, future = {}, 0, 0
+    for bucket in _STATE_BUCKETS:
+        stats[bucket], bad, ahead = _bucket_stats(data[bucket], now_epoch)
+        invalid += bad
+        future += ahead
+    refused = data["refused"]
+    refused_nightly = sum(1 for key in refused if key.startswith("nightly:"))
+
+    def row(bucket, status, due, next_due=None, due_since=None, overdue=None):
+        return {"status": status, "due": due, "next_due_at": _iso(next_due),
+                "due_since": _iso(due_since),
+                "overdue_seconds": None if overdue is None else _seconds(overdue),
+                **stats[bucket]}
+
+    # stuck
+    if "stuck" not in params:
+        stuck_row = row("reset_seen", "input-required", None)
+    else:
+        sub = params["stuck"]
+        first = _report_epoch(sub.get("first_failure"))
+        attempts = sub.get("attempts", 0)
+        key = stuck_episode_key(sub.get("stuck_key"), first)
+        time_due_at = None if first is None else first + DEFAULT_STUCK_MINUTES * 60
+        if key and key in data["reset_seen"]:
+            stuck_row = row("reset_seen", "already-consulted", False)
+        elif key and key in refused:
+            stuck_row = row("reset_seen", "refused", False)
+        elif attempts >= DEFAULT_FAIL_THRESHOLD or (
+                time_due_at is not None and now_epoch >= time_due_at):
+            since = time_due_at if attempts < DEFAULT_FAIL_THRESHOLD else None
+            stuck_row = row("reset_seen", "due", True,
+                            next_due=since if since is not None else now_epoch,
+                            due_since=since,
+                            overdue=None if since is None else now_epoch - since)
+        else:
+            stuck_row = row("reset_seen", "not-due", False, next_due=time_due_at)
+
+    # pr-review
+    if "pr-review" not in params:
+        pr_row = row("pr_seen", "input-required", None)
+    else:
+        sub = params["pr-review"]
+        if (sub.get("state") or "OPEN").upper() != "OPEN":
+            pr_row = row("pr_seen", "not-open", False)
+        elif sub.get("draft"):
+            pr_row = row("pr_seen", "draft", False)
+        else:
+            key = pr_key(sub["repo"], sub["pr_number"], sub["head_sha"][:12])
+            refusal = refused.get(key)
+            if key in data["pr_seen"]:
+                pr_row = row("pr_seen", "already-consulted", False)
+            elif key in refused and isinstance(refusal, dict) \
+                    and refusal.get("body_sha") and sub.get("body") is None:
+                # An edited body would retry; without the body this is undecidable.
+                pr_row = row("pr_seen", "refused-body-unknown", None)
+            elif key in refused and not (
+                    isinstance(refusal, dict) and refusal.get("body_sha")
+                    and str(refusal["body_sha"]) != _sha(sub.get("body") or "")):
+                pr_row = row("pr_seen", "refused", False)
+            else:
+                pr_row = row("pr_seen", "due", True, next_due=now_epoch)
+
+    # before-done
+    if "before-done" not in params:
+        done_row = row("done_seen", "input-required", None)
+    else:
+        key = claim_key(params["before-done"]["claim"])
+        if key in data["done_seen"]:
+            done_row = row("done_seen", "already-consulted", False)
+        elif key in refused:
+            done_row = row("done_seen", "refused", False)
+        else:
+            done_row = row("done_seen", "due", True, next_due=now_epoch)
+
+    # nightly: decidable from state alone
+    if data["nightly_last"] is not None and _report_epoch(data["nightly_last"]) is None:
+        raise UsageError("hook state is corrupt: nightly_last is not a timestamp")
+    last = _report_epoch(data["nightly_last"])
+    now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+    slot = _scheduled_today(now_dt, hour_utc)
+    if now_dt < slot:
+        slot -= timedelta(days=1)
+    upcoming = slot + timedelta(days=1)
+    if last is None or last < slot.timestamp():
+        nightly_row = row("nightly_seen", "due", True, next_due=slot.timestamp(),
+                          due_since=slot.timestamp(),
+                          overdue=now_epoch - slot.timestamp())
+    else:
+        next_due = upcoming
+        if last >= upcoming.timestamp():
+            candidate = _scheduled_today(
+                datetime.fromtimestamp(last, tz=timezone.utc), hour_utc)
+            if last >= candidate.timestamp():
+                candidate += timedelta(days=1)
+            next_due = candidate
+        nightly_row = row("nightly_seen", "not-due", False,
+                          next_due=next_due.timestamp())
+    nightly_row.update({
+        "answered_count": nightly_row.pop("seen_count"),
+        "slot_at": _iso(slot.timestamp()),
+        "upcoming_slot_at": _iso(upcoming.timestamp()),
+        "last_run_at": _iso(last),
+        "last_run_in_future": bool(last is not None and last > now_epoch),
+    })
+
+    hooks_out = {"stuck": stuck_row, "pr-review": pr_row,
+                 "before-done": done_row, "nightly": nightly_row}
+    return {
+        "generated_at": _iso(now_epoch),
+        "read_only": True,
+        "state_present": present,
+        "due": [kind for kind in KINDS if hooks_out[kind]["due"] is True],
+        "due_unknown": [kind for kind in KINDS if hooks_out[kind]["due"] is None],
+        "hooks": hooks_out,
+        "refused_count": len(refused),
+        "refused_nightly_count": refused_nightly,
+        "refused_other_count": len(refused) - refused_nightly,
+        "invalid_timestamp_count": invalid,
+        "future_timestamp_count": future,
+        "unknown_state_keys": len(set(data) - set(_STATE_BUCKETS) - {"nightly_last"}),
+    }

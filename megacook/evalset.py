@@ -39,11 +39,17 @@ Results file (one JSON object per line):
 Usage:
     python3 -m megacook.evalset validate eval/sets/nightly-v1.jsonl
     python3 -m megacook.evalset score eval/sets/nightly-v1.jsonl results.jsonl
-    python3 -m megacook.evalset list eval/sets/nightly-v1.jsonl
+    python3 -m megacook.evalset list eval/sets/nightly-v1.jsonl [--json] [--category shell]
+    python3 -m megacook.evalset show eval/sets/nightly-v1.jsonl <task-id> [--json]
+
+``list``/``show`` print only a fixed-size summary per task (id, category,
+difficulty, oracle type, prompt byte/char size, prompt SHA-256 fingerprint);
+the prompt, oracle and notes themselves are never printed.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -75,6 +81,11 @@ MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 # Hard cap on a set/results JSONL file read into memory.  The shipped
 # nightly set is ~11 KiB; 64 MiB is generous headroom, not a target.
 MAX_JSONL_BYTES = 64 * 1024 * 1024
+
+# Hard cap on rows one ``list`` call prints.  A 64 MiB set can hold hundreds
+# of thousands of tiny tasks; listing them all would flood the caller.
+# Narrow with --category or inspect one task with ``show`` instead.
+MAX_LIST_TASKS = 1000
 
 # How much of the capped oracle output a cap-failure reason may show.
 _ORACLE_TAIL_CHARS = 200
@@ -601,6 +612,40 @@ def oracle_type_counts(tasks: list[dict]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def _bounded_repr(value: str) -> str:
+    """repr() of user input, length-bounded and control-char escaped."""
+    if len(value) > 64:
+        return repr(value[:64]) + "..."
+    return repr(value)
+
+
+def task_summary(task: dict) -> dict:
+    """Fixed-size, leak-free summary of one validated task.
+
+    Only id/category/difficulty/oracle type plus the prompt's byte/char
+    size and SHA-256 fingerprint: the prompt, oracle and notes are never
+    included, so summaries are safe to log or diff between set versions.
+    """
+    prompt = task["prompt"]
+    try:
+        prompt_bytes = prompt.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # A JSON "\ud800" escape loads as a lone surrogate, which has no
+        # UTF-8 encoding (hence no byte size or fingerprint).  Fail cleanly
+        # without echoing any of the prompt.
+        raise EvalSetError(
+            f"task {task['id']}: prompt is not encodable as UTF-8") from exc
+    return {
+        "id": task["id"],
+        "category": task["category"],
+        "difficulty": task["difficulty"],
+        "oracle_type": task["oracle"]["type"],
+        "prompt_bytes": len(prompt_bytes),
+        "prompt_chars": len(prompt),
+        "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evalset", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -612,11 +657,26 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("set")
     p_score.add_argument("results")
 
-    p_list = sub.add_parser("list", help="list tasks in an eval set")
+    p_list = sub.add_parser("list", help="list task summaries in an eval set")
     p_list.add_argument("set")
+    p_list.add_argument("--json", action="store_true", dest="as_json",
+                        help="print summaries as a JSON array")
+    p_list.add_argument("--category", metavar="CATEGORY",
+                        help=f"only tasks in this category ({'|'.join(CATEGORIES)})")
+
+    p_show = sub.add_parser("show", help="show one task summary by id")
+    p_show.add_argument("set")
+    p_show.add_argument("task_id", metavar="ID")
+    p_show.add_argument("--json", action="store_true", dest="as_json",
+                        help="print the summary as a JSON object")
 
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "list" and args.category is not None \
+                and args.category not in CATEGORIES:
+            raise EvalSetError(
+                f"unknown category {_bounded_repr(args.category)}: "
+                f"expected one of {', '.join(CATEGORIES)}")
         tasks = load_set(args.set)
         if args.cmd == "validate":
             cats = sorted({t["category"] for t in tasks})
@@ -626,8 +686,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.cmd == "list":
-            for t in tasks:
-                print(f"{t['id']}\t{t['category']}\t{t['difficulty']}\t{t['oracle']['type']}")
+            selected = [t for t in tasks
+                        if args.category is None or t["category"] == args.category]
+            if len(selected) > MAX_LIST_TASKS:
+                raise EvalSetError(
+                    f"too many tasks to list: {len(selected)} > {MAX_LIST_TASKS}; "
+                    "narrow with --category or use show")
+            if args.as_json:
+                # Summarise everything before printing anything, so a bad
+                # prompt fails the whole call instead of half a listing.
+                summaries = [task_summary(t) for t in selected]
+                print(json.dumps(summaries, indent=2))
+            else:
+                # Plain list keeps its original four columns exactly, so
+                # existing consumers parsing them do not break; sizes and
+                # fingerprints are in --json list and show.
+                for t in selected:
+                    print(f"{t['id']}\t{t['category']}\t{t['difficulty']}\t{t['oracle']['type']}")
+            return 0
+        if args.cmd == "show":
+            task = next((t for t in tasks if t["id"] == args.task_id), None)
+            if task is None:
+                raise EvalSetError(
+                    f"unknown task id {_bounded_repr(args.task_id)}")
+            summary = task_summary(task)
+            if args.as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                for key, value in summary.items():
+                    print(f"{key}={value}")
             return 0
         rows = load_results(args.results)
         summary = grade_results(tasks, rows)

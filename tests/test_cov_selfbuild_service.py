@@ -112,14 +112,13 @@ def test_claim_oserror_records_event_and_refuses(tmp_path):
     assert events and events[0]["error"]
 
 
-def test_claim_timeout_records_event_and_refuses(tmp_path, monkeypatch):
+def test_claim_timeout_records_event_and_refuses(tmp_path):
     cfg = make_cfg(tmp_path)
-
-    def boom(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=args[0], timeout=60)
-
-    monkeypatch.setattr(service_mod.subprocess, "run", boom)
-    svc, store, logs, seen = make_svc(tmp_path, cfg, claim_cmd=["zc", "{id}"])
+    script = tmp_path / "claim.sh"
+    script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    script.chmod(0o755)
+    svc, store, logs, seen = make_svc(
+        tmp_path, cfg, claim_cmd=[str(script), "{id}"], claim_timeout=0.5)
     job = store.create(REQUEST, repo=cfg.repo, base="main", base_branch="main")
     assert svc._claim(job) is False
     events = [e for e in job["events"] if e["kind"] == "claim_failed"]

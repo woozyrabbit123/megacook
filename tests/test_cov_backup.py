@@ -35,6 +35,9 @@ def make_db(path):
     conn = sqlite3.connect(path)
     try:
         conn.execute("CREATE TABLE t (x INTEGER)")
+        # A stand-in quota DB must carry the core tables backup validates.
+        for _t in ("buckets", "minute_events", "cooldowns", "events", "state"):
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {_t} (x INTEGER)")
         conn.execute("INSERT INTO t VALUES (1)")
         conn.commit()
     finally:

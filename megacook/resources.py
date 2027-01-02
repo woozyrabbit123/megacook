@@ -3,7 +3,8 @@
 Used by ``install.sh`` (via :mod:`megacook.provision`) and runnable on its own::
 
     python3 -m megacook.resources            # human summary
-    python3 -m megacook.resources --json     # the same facts + plan as JSON
+    python3 -m megacook.resources --json     # facts + plan + sizing report as JSON
+    python3 -m megacook.resources --sizing-plan  # why that many workers, and +1's cost
 
 Read-only: nothing is written or called except the local probes listed below.
 Probe results are injected as arguments so every branch is testable without
@@ -240,8 +241,122 @@ def probe_apple(machine: str, run=subprocess.run) -> list:
     return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
 
 
-def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
+# PCI vendor ids for the DRM probe.  NVIDIA is deliberately absent:
+# nvidia-smi (above) is authoritative for it, name and VRAM included.
+_DRM_VENDORS = {"1002": ("amd", "AMD"), "8086": ("intel", "Intel")}
+_PCI_IDS_FILES = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
+                  "/usr/share/pci.ids")
+_DRM_ROOT = "/sys/class/drm"
+
+
+def _pci_id(text):
+    """A sysfs PCI id (``0x1002``) as four lowercase hex digits, or None."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if len(text) < 3 or len(text) > 6 or text[:2].lower() != "0x" \
+            or any(c not in "0123456789abcdefABCDEF" for c in text[2:]):
+        return None
+    return f"{int(text, 16):04x}"
+
+
+def _pci_ids_name(text, vendor_id, device_id):
+    """Marketing name for a PCI device from pci.ids text, or None."""
+    if not isinstance(text, str) or not text or not device_id \
+            or len(text) > MAX_PROBE_BYTES:
+        return None
+    in_vendor = False
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith("\t"):
+            in_vendor = line[:4].lower() == vendor_id
+        elif in_vendor and not line.startswith("\t\t") \
+                and line[1:5].lower() == device_id:
+            name = line[5:].strip()
+            if not name or len(name) > _MAX_GPU_NAME_CHARS \
+                    or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                return None
+            return name
+    return None
+
+
+def probe_drm(read=read_text, listdir=None, root=_DRM_ROOT) -> list:
+    """AMD/Intel GPUs via DRM sysfs (``/sys/class/drm/cardN/device``).
+
+    Vendor/device ids come from the ``vendor``/``device`` files, the name
+    from pci.ids when present, and dedicated VRAM from amdgpu's
+    ``mem_info_vram_total`` (bytes) where the driver exposes it -- Intel
+    integrated GPUs expose none, so their VRAM stays unknown (None) rather
+    than being guessed from shared RAM.  Anything missing or malformed
+    fails closed to no device / unknown VRAM.  Devices with known VRAM
+    sort first, so a discrete card wins over an integrated GPU for sizing.
+    """
+    def _read(path):
+        try:
+            text = read(path)
+        except (OSError, TypeError, ValueError):
+            return None
+        return text if isinstance(text, str) else None
+
+    try:
+        entries = (listdir or os.listdir)(root)
+    except (OSError, TypeError, ValueError):
+        return []
+    if not isinstance(entries, (list, tuple)) or len(entries) > 4096:
+        return []
+    cards = []
+    for entry in entries:
+        suffix = entry[4:] if isinstance(entry, str) else ""
+        if isinstance(entry, str) and entry.startswith("card") \
+                and 0 < len(suffix) <= 6 and suffix.isascii() and suffix.isdigit():
+            cards.append((int(suffix), entry))
+    if len(cards) > MAX_GPU_DEVICES:
+        return []
+    gpus = []
+    pci_ids = None
+    for _index, card in sorted(cards):
+        device_dir = f"{root}/{card}/device"
+        vendor_id = _pci_id(_read(f"{device_dir}/vendor"))
+        if vendor_id not in _DRM_VENDORS:
+            continue
+        vendor, label = _DRM_VENDORS[vendor_id]
+        device_id = _pci_id(_read(f"{device_dir}/device"))
+        if pci_ids is None:
+            pci_ids = ""
+            for path in _PCI_IDS_FILES:
+                pci_ids = _read(path) or ""
+                if pci_ids:
+                    break
+        name = _pci_ids_name(pci_ids, vendor_id, device_id) or (
+            f"{label} GPU ({vendor_id}:{device_id})" if device_id
+            else f"{label} GPU")
+        vram = None
+        vram_text = (_read(f"{device_dir}/mem_info_vram_total") or "").strip()
+        vram_bytes = int(vram_text) if 0 < len(vram_text) <= 20 \
+            and vram_text.isascii() and vram_text.isdigit() else 0
+        if vram_bytes > 0:
+            vram = vram_bytes // (1024 * 1024)
+            if not 0 < vram <= _MAX_VRAM_MB:
+                vram = None
+        gpus.append({"vendor": vendor, "name": name, "vram_mb": vram,
+                     "vram_source": "dedicated" if vram is not None
+                     or vendor == "amd" else None})
+    gpus.sort(key=lambda g: (g["vram_mb"] is None, -(g["vram_mb"] or 0)))
+    return gpus
+
+
+def probe_gpu(system, machine, which=shutil.which, run=subprocess.run,
+              read=None, listdir=None) -> dict:
+    """Best GPU for sizing: NVIDIA, else AMD/Intel via DRM, else Apple.
+
+    The DRM probe runs only when a ``read``/``listdir`` injection is given
+    (``detect`` always passes its own), so a bare legacy call stays
+    host-independent instead of reading the real sysfs behind the caller.
+    """
     gpus = probe_nvidia(which=which, run=run)
+    if not gpus and system == "Linux" and (read is not None or listdir is not None):
+        gpus = probe_drm(read=read or read_text, listdir=listdir)
     if not gpus and system == "Darwin":
         gpus = probe_apple(machine, run=run)
     if not gpus:
@@ -284,7 +399,7 @@ def detect_keys(env=None, env_file=None) -> dict:
 
 def detect(env=None, system=None, machine=None, which=shutil.which, run=subprocess.run,
            read=read_text, exists=_exists, logical=None, env_file=None,
-           darwin_memory=None) -> dict:
+           darwin_memory=None, listdir=None) -> dict:
     """Probe the machine.  Every probe is injectable; defaults read the host."""
     env = os.environ if env is None else env
     system = system or platform.system()
@@ -330,7 +445,7 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
     effective_mb = min(total_mb, cgroup_mb) if cgroup_mb else total_mb
 
     cpuinfo = parse_cpuinfo(read("/proc/cpuinfo") or "")
-    gpu = probe_gpu(system, machine, which=which, run=run)
+    gpu = probe_gpu(system, machine, which=which, run=run, read=read, listdir=listdir)
     return {
         "platform": system,
         "arch": machine,
@@ -357,7 +472,10 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
     elif vram is not None:
         vram = _figure("vram_mb", vram)
     vram = vram or None
-    if vram is None:
+    if vram is None and gpu.get("vendor"):
+        tier, params, note = None, None, ("GPU detected but usable VRAM unknown: no local model "
+                                          "tier; cloud free tiers only")
+    elif vram is None:
         tier, params, note = None, None, ("no GPU detected: cloud free tiers only; a CPU-only local "
                                           "model is too slow to size workers against")
     elif vram >= 20000:
@@ -374,6 +492,23 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
             "vram_mb": vram, "source": source, "note": note}
 
 
+def _worker_mb(ram: int) -> int:
+    return 256 if 0 < ram < 4096 else 512
+
+
+def _reserve_mb(ram: int) -> int:
+    # Reserve is 12.5% of RAM rounded to 128 MiB (half-to-even), computed in
+    # integers so a huge-but-finite RAM figure cannot overflow float.
+    blocks, rem = divmod(ram, 1024)
+    if rem > 512 or (rem == 512 and blocks % 2):
+        blocks += 1
+    return min(4096, max(384, blocks * 128))
+
+
+def _ram_cap(ram: int) -> int:
+    return max(0, (ram - _reserve_mb(ram)) // _worker_mb(ram)) if ram else 0
+
+
 def plan(facts: dict) -> dict:
     """Autoscaler numbers for these facts.  Deterministic and documented in INSTALL.md."""
     mem = facts["memory"]
@@ -387,15 +522,10 @@ def plan(facts: dict) -> dict:
         cgroup_mb = _figure("cgroup_limit_mb", cgroup_mb)
 
     # One worker per two logical CPUs, and one worker_mb of RAM each after reserve.
-    worker_mb = 256 if 0 < ram < 4096 else 512
-    # Reserve is 12.5% of RAM rounded to 128 MiB (half-to-even), computed in
-    # integers so a huge-but-finite RAM figure cannot overflow float.
-    blocks, rem = divmod(ram, 1024)
-    if rem > 512 or (rem == 512 and blocks % 2):
-        blocks += 1
-    reserve_mb = min(4096, max(384, blocks * 128))
+    worker_mb = _worker_mb(ram)
+    reserve_mb = _reserve_mb(ram)
     cpu_cap = max(1, logical // 2)
-    ram_cap = max(0, (ram - reserve_mb) // worker_mb) if ram else 0
+    ram_cap = _ram_cap(ram)
     max_workers = max(1, min(cpu_cap, ram_cap or 1, MAX_WORKERS_LIMIT))
 
     notes = []
@@ -420,6 +550,105 @@ def plan(facts: dict) -> dict:
         "has_ready_provider": bool(ready),
         "notes": notes,
     }
+
+
+def sizing_plan_report(facts: dict, pl: dict = None) -> dict:
+    """Why the plan sizes to ``max_workers``, and what one more worker needs.
+
+    ``plan()`` gives the numbers; this explains them: the binding
+    constraint (cpu, ram, both, or the hard worker limit), committed vs
+    headroom RAM (negative when the one-worker floor over-commits a tiny
+    machine -- shown, not clamped away), unused CPU threads, and the
+    exact extra RAM / logical CPUs the next worker would need.  The RAM
+    figure is searched through the real sizing rules, so crossing the
+    4096 MB worker-size threshold cannot quote extra RAM that buys
+    nothing.  A supplied ``pl`` must match ``plan(facts)`` exactly, so a
+    stale or doctored plan cannot be dressed up as this machine's report.
+    Read-only; provider key values are never included.
+    """
+    expected = plan(facts)
+    if pl is not None and pl != expected:
+        raise ValueError("supplied plan does not match plan(facts)")
+    pl = expected
+    mem = facts["memory"]
+    figures = {key: _figure(key, mem[key]) for key in ("effective_total_mb", "total_mb")
+               if mem.get(key) is not None}
+    ram = figures.get("effective_total_mb") or figures.get("total_mb") or 0
+    logical_raw = facts["cpu"].get("logical")
+    logical = 1 if logical_raw is None else max(1, _figure("logical", logical_raw))
+    cpu_cap, ram_cap = pl["caps"]["cpu"], pl["caps"]["ram"]
+    max_workers = pl["max_workers"]
+    if ram_cap == 0:
+        binding = "ram"
+    elif max_workers == MAX_WORKERS_LIMIT and cpu_cap >= MAX_WORKERS_LIMIT \
+            and ram_cap >= MAX_WORKERS_LIMIT:
+        binding = "worker_limit"
+    elif cpu_cap < ram_cap:
+        binding = "cpu"
+    elif ram_cap < cpu_cap:
+        binding = "ram"
+    else:
+        binding = "cpu+ram"
+    committed = pl["reserve_mb"] + max_workers * pl["worker_mb"]
+    target = max_workers + 1
+    # Minimal extra RAM whose own plan really reaches the target ram cap.
+    # Bounded: reserve caps at 4096 and target <= MAX_WORKERS_LIMIT + 1, so
+    # the search ends within ~21k single-MB steps even from zero RAM.
+    grown = ram
+    while _ram_cap(grown) < target:
+        grown += 1
+    additional_ram = grown - ram
+    additional_cpus = max(0, 2 * target - logical)
+    blocked = []
+    if target > MAX_WORKERS_LIMIT:
+        blocked.append("worker_limit")
+    if additional_cpus:
+        blocked.append("cpu")
+    if additional_ram:
+        blocked.append("ram")
+    return {
+        "max_workers": max_workers,
+        "binding_constraint": binding,
+        "caps": {"cpu": cpu_cap, "ram": ram_cap, "worker_limit": MAX_WORKERS_LIMIT},
+        "ram_mb": ram,
+        "worker_mb": pl["worker_mb"],
+        "reserve_mb": pl["reserve_mb"],
+        "committed_mb": committed,
+        "headroom_mb": ram - committed,
+        # Integer percent: a huge-but-finite RAM figure cannot overflow float.
+        "ram_committed_pct": committed * 100 // ram if ram else None,
+        "logical_cpus": logical,
+        "cpu_threads_unused": max(0, logical - 2 * max_workers),
+        "next_worker": {"target_workers": target, "blocked_by": blocked,
+                        "additional_ram_mb": additional_ram,
+                        "additional_logical_cpus": additional_cpus},
+        "providers_ready": list(pl["providers_ready"]),
+        "summary": (f"{max_workers} workers, bound by {binding} "
+                    f"(cpu cap {cpu_cap}, ram cap {ram_cap}, limit {MAX_WORKERS_LIMIT}); "
+                    f"{ram - committed} MB headroom after reserve + workers"),
+    }
+
+
+def format_sizing_plan(sizing: dict) -> str:
+    """Human-readable sizing-plan report (see :func:`sizing_plan_report`)."""
+    nxt = sizing["next_worker"]
+    blocked = ", ".join(nxt["blocked_by"]) or "nothing"
+    pct = sizing["ram_committed_pct"]
+    return (
+        f"sizing:  max_workers={sizing['max_workers']} "
+        f"(cpu cap {sizing['caps']['cpu']}, ram cap {sizing['caps']['ram']}, "
+        f"limit {sizing['caps']['worker_limit']})\n"
+        f"binding: {sizing['binding_constraint']}\n"
+        f"memory:  {sizing['committed_mb']} MB committed of {sizing['ram_mb']} MB"
+        + (f" ({pct}%)" if pct is not None else "")
+        + f", headroom {sizing['headroom_mb']} MB "
+        f"(reserve {sizing['reserve_mb']} MB, worker {sizing['worker_mb']} MB)\n"
+        f"cpu:     {sizing['logical_cpus']} logical, "
+        f"{sizing['cpu_threads_unused']} threads unused by the sizing rule\n"
+        f"next worker ({nxt['target_workers']}): blocked by {blocked}; needs "
+        f"+{nxt['additional_ram_mb']} MB RAM, "
+        f"+{nxt['additional_logical_cpus']} logical CPUs\n"
+    )
 
 
 def _edit_section(template_text: str, section: str, settings: dict) -> str:
@@ -505,7 +734,9 @@ def report(facts: dict, pl: dict) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m megacook.resources",
                                      description="Detect CPU/RAM/GPU/keys and print the sizing plan")
-    parser.add_argument("--json", action="store_true", help="print the facts and plan as JSON")
+    parser.add_argument("--json", action="store_true", help="print the facts, plan and sizing report as JSON")
+    parser.add_argument("--sizing-plan", action="store_true",
+                        help="print why the plan sizes as it does and what one more worker needs")
     parser.add_argument("--env-file", help="provider key file (default: MEGACOOK_ENV_FILE or ~/.config/megacook/env)")
     parser.add_argument("--env", action="store_true",
                         help="report key names from the environment only (skip the key file)")
@@ -517,7 +748,10 @@ def main(argv=None) -> int:
     facts = detect(env_file=env_file)
     pl = plan(facts)
     if args.json:
-        print(json.dumps({"facts": facts, "plan": pl}, indent=2, sort_keys=True))
+        print(json.dumps({"facts": facts, "plan": pl,
+                          "sizing": sizing_plan_report(facts, pl)}, indent=2, sort_keys=True))
+    elif args.sizing_plan:
+        print(format_sizing_plan(sizing_plan_report(facts, pl)), end="")
     else:
         print(report(facts, pl), end="")
     return 0

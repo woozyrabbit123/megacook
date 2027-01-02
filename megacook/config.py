@@ -13,10 +13,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .hooks import MAX_HOOK_TIMEOUT_SECONDS
 from .local_models import normalise_section as _normalise_local_models
 from .privacy import DEFAULT_PRIVATE_PATTERNS
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("config.toml")
+
+# System layout (--system): root-owned config probed first in discovery,
+# before any user/XDG config, so it can never be silently shadowed (and a
+# custom kill_switch_path in it never silently dropped).
+SYSTEM_CONFIG_PATH = Path("/etc/megacook/config.toml")
 
 # Built-in providers: only these documented official endpoints may receive provider credentials.
 OFFICIAL = {
@@ -181,6 +187,12 @@ def check_free(provider: str, model: dict, extra=()) -> None:
         raise ConfigError(f"{provider}: invalid model id")
     if model.get("free") is not True:
         raise ConfigError(f"{provider}/{mid}: model must be explicitly marked free = true")
+    if "paid" in model and model["paid"] is not False:
+        # A paid declaration contradicts free = true, in any form: the
+        # send-path exclusions test ``paid is True``, so a typo such as
+        # paid = "true" or paid = 1 would otherwise be treated as
+        # not-paid and routed. Only paid = false (or absent) is free.
+        raise ConfigError(f"{provider}/{mid}: model declares paid; refused under the £0 wall")
     if provider == "openrouter":
         # OpenRouter's own auto free router ("Free Models Router", 0/0 pricing,
         # 200k context) has no ":free" suffix. Exact match only - every other
@@ -736,7 +748,7 @@ def validate(cfg: dict) -> dict:
         _peer_url(h["peer_url"])
         _int(h, "interval_seconds", 1)
         _int(h, "max_skew_seconds", 1)
-        _int(h, "hook_timeout_seconds", 1)
+        _int(h, "hook_timeout_seconds", 1, int(MAX_HOOK_TIMEOUT_SECONDS))
         for key in ("miss_threshold", "down_threshold"):
             if isinstance(h.get(key), bool) or not isinstance(h.get(key), int) or h[key] < 3:
                 raise ConfigError(f"heartbeat.{key} must be an integer >= 3")
@@ -762,6 +774,9 @@ def validate(cfg: dict) -> dict:
         alert = cfg["alert"]
         _command(alert.get("hook"), "alert.hook")
         _num(alert, "timeout_seconds", 0, True)
+        if alert["timeout_seconds"] > MAX_HOOK_TIMEOUT_SECONDS:
+            raise ConfigError(
+                f"alert.timeout_seconds must be <= {MAX_HOOK_TIMEOUT_SECONDS:g}")
 
         nodes = cfg.setdefault("nodes", {})
         if not isinstance(nodes, dict):
@@ -888,9 +903,9 @@ def validate(cfg: dict) -> dict:
         _num(ow, "retry_backoff_seconds", 0)
         if not isinstance(ow["checkpoint_dir"], str):
             raise ConfigError("opencode_workers.checkpoint_dir must be a path string")
-        _int(ow, "events_max_bytes", 1024)
+        _int(ow, "events_max_bytes", 1024, 64 * 1024 * 1024)
         _int(ow, "max_concurrency", 1, 64)
-        _int(ow, "job_timeout_seconds", 1)
+        _int(ow, "job_timeout_seconds", 1, 7 * 24 * 3600)
         _int(ow, "max_attempts", 1, 10)
         _num(ow, "backoff_base_seconds", 0, True)
         _num(ow, "backoff_max_seconds", 0, True)
@@ -917,13 +932,15 @@ def validate(cfg: dict) -> dict:
     return cfg
 
 
-def _discovered_config_exists(candidate: Path) -> bool:
-    """Fail closed while probing a discovered config path.
+def _probe_discovered(candidate: Path, *, directory: bool) -> bool:
+    """Fail closed while probing a discovered config path (or its directory).
 
-    A missing path is a normal miss; anything unreadable, dangling, looping or
-    non-regular raises ConfigError instead of silently dropping a user config
-    (and with it a custom kill_switch_path). Intermediate components are
-    checked root-down so a dangling parent symlink cannot masquerade as ENOENT.
+    A missing component is a normal miss; anything unreadable, dangling,
+    looping, non-regular or blocked by a non-directory component (ENOTDIR)
+    raises ConfigError instead of silently dropping a config (and with it a
+    custom kill_switch_path) or falling through to a lower-precedence one.
+    Intermediate components are checked root-down so a dangling parent
+    symlink cannot masquerade as ENOENT.
     """
     chain = [p for p in candidate.parents if str(p) != candidate.anchor]
     chain.reverse()
@@ -931,8 +948,12 @@ def _discovered_config_exists(candidate: Path) -> bool:
     for part in chain:
         try:
             st = part.lstat()
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
             return False
+        except NotADirectoryError as e:
+            raise ConfigError(
+                f"config candidate {candidate} is blocked by a "
+                f"non-directory component: {e}") from e
         except OSError as e:
             raise ConfigError(f"cannot stat config candidate {candidate}: {e}") from e
         if stat.S_ISLNK(st.st_mode):
@@ -941,12 +962,38 @@ def _discovered_config_exists(candidate: Path) -> bool:
             except OSError as e:
                 raise ConfigError(f"cannot resolve config symlink {part}: {e}") from e
         if part == candidate:
-            if not stat.S_ISREG(st.st_mode):
+            if directory:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ConfigError(
+                        f"config candidate {candidate} is not a directory")
+            elif not stat.S_ISREG(st.st_mode):
                 raise ConfigError(f"config candidate {candidate} is not a regular file")
             return True
         if not stat.S_ISDIR(st.st_mode):
-            return False
+            raise ConfigError(
+                f"config candidate {candidate} is blocked by "
+                f"non-directory {part}")
     return False
+
+
+def _discovered_config_exists(candidate: Path) -> bool:
+    return _probe_discovered(candidate, directory=False)
+
+
+def _system_config() -> Path | None:
+    """The system-layout config, or None when there is no system layout.
+
+    Probed first and fail-closed like every candidate. A system directory
+    that exists without its config is a broken system layout: raise rather
+    than downgrading to a user/XDG config or the packaged template, which
+    would silently drop e.g. a custom kill_switch_path. Only a wholly
+    absent system directory falls through.
+    """
+    if _discovered_config_exists(SYSTEM_CONFIG_PATH):
+        return SYSTEM_CONFIG_PATH
+    if _probe_discovered(SYSTEM_CONFIG_PATH.parent, directory=True):
+        raise ConfigError(f"config file {SYSTEM_CONFIG_PATH} is missing")
+    return None
 
 
 def config_path(path=None, env=None) -> Path:
@@ -966,6 +1013,11 @@ def config_path(path=None, env=None) -> Path:
     override = environ.get("MEGACOOK_CONFIG")
     if override:
         return Path(override).expanduser()
+    # Explicit path / MEGACOOK_CONFIG above win and ignore the system
+    # layout entirely; otherwise it is probed before XDG/home.
+    system = _system_config()
+    if system is not None:
+        return system
     xdg_home = environ.get("XDG_CONFIG_HOME")
     candidates = []
     if xdg_home:

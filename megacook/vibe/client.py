@@ -8,6 +8,7 @@ writing an unvalidated spec or DAG.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import urllib.error
@@ -51,21 +52,93 @@ ROLE_PREFS = {
 }
 
 
+# Provider/model names are printed in reports and sent to the router, so they
+# must look like names: bounded, no whitespace/control characters.  A value
+# that looks like a credential pasted into the wrong config field is refused
+# outright rather than echoed or routed to.
+_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9@._:/+-]{0,199}$")
+_SECRET_LIKE_PREFIXES = (
+    "sk-", "sk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "akia", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "-----",
+)
+
+
+def _secret_like(value: str) -> bool:
+    return value.lower().startswith(_SECRET_LIKE_PREFIXES)
+
+
+def _safe_provider_name(value) -> bool:
+    return (isinstance(value, str) and bool(_PROVIDER_RE.match(value))
+            and not _secret_like(value))
+
+
+def _safe_model_id(value) -> bool:
+    return (isinstance(value, str) and bool(_MODEL_ID_RE.match(value))
+            and not _secret_like(value))
+
+
+def _safe_model_key(value) -> bool:
+    if not isinstance(value, str) or "/" not in value:
+        return False
+    provider, _, mid = value.partition("/")
+    return _safe_provider_name(provider) and _safe_model_id(mid)
+
+
+def _output_cap(model_cfg: dict) -> int:
+    """Normalised ``max_output_tokens``: absent keeps the 2048 default, a
+    present-but-malformed cap fails closed to 0 (never counts as roomy)."""
+    if "max_output_tokens" not in model_cfg:
+        return 2048
+    value = model_cfg["max_output_tokens"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    if value < 0:
+        return 0
+    # Clamp absurd caps (also keeps huge ints JSON/report friendly).
+    return min(int(value), 100_000_000)
+
+
 def available_free_models(cfg: dict) -> dict:
-    """Configured, enabled, free model keys (``provider/model-id``) with their output cap."""
+    """Configured, enabled, free model keys (``provider/model-id``) with their output cap.
+
+    Fail-closed on malformed config: a non-dict config/providers/models, a
+    non-boolean ``enabled``, ``free`` that is not exactly ``True``, or an
+    unsafe provider/model name simply yields no candidate for that entry.
+    Only the provider name, model id and output cap are ever copied out, so
+    credentials elsewhere in the config cannot leak through this mapping.
+    """
     out = {}
-    for pname, pcfg in (cfg.get("providers") or {}).items():
-        if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
+    if not isinstance(cfg, dict):
+        return out
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return out
+    for pname, pcfg in providers.items():
+        if not _safe_provider_name(pname) or not isinstance(pcfg, dict):
             continue
-        for m in pcfg.get("models") or []:
-            if not isinstance(m, dict) or not m.get("enabled", True) or m.get("free") is not True:
+        if pcfg.get("enabled", True) is not True:
+            continue
+        models = pcfg.get("models")
+        if not isinstance(models, (list, tuple)):
+            continue
+        for m in models:
+            if not isinstance(m, dict) or m.get("free") is not True:
+                continue
+            if m.get("enabled", True) is not True:
                 continue
             mid = m.get("id")
-            if isinstance(mid, str) and mid:
-                out[f"{pname}/{mid}"] = {
-                    "provider": pname, "id": mid,
-                    "max_output_tokens": m.get("max_output_tokens", 2048),
-                }
+            if not _safe_model_id(mid):
+                continue
+            key = f"{pname}/{mid}"
+            cap = _output_cap(m)
+            if key in out:
+                # Duplicate entries are ambiguous; keep the smallest cap so a
+                # later duplicate cannot inflate the model's apparent room.
+                cap = min(cap, out[key]["max_output_tokens"])
+            out[key] = {"provider": pname, "id": mid, "max_output_tokens": cap}
     return out
 
 
@@ -83,8 +156,9 @@ def stage_candidates(stage: str, cfg: dict) -> list[str]:
     other configured free model, with models whose output cap is too small for
     the stage last.  Paid or unconfigured models never appear.
     """
-    if stage not in ROLE_PREFS:
-        raise VibeError(f"unknown vibe stage: {stage}")
+    if not isinstance(stage, str) or stage not in ROLE_PREFS:
+        label = stage if _safe_provider_name(stage) else "<invalid>"
+        raise VibeError(f"unknown vibe stage: {label}")
     avail = available_free_models(cfg)
     ordered = []
 
@@ -93,7 +167,8 @@ def stage_candidates(stage: str, cfg: dict) -> list[str]:
             ordered.append(model)
 
     role_model = None
-    role_cfg = (cfg.get("roles") or {}).get(stage) or {}
+    roles = cfg.get("roles") if isinstance(cfg, dict) else None
+    role_cfg = roles.get(stage) if isinstance(roles, dict) else None
     if isinstance(role_cfg, dict) and isinstance(role_cfg.get("model"), str):
         add(role_cfg["model"])
         if role_cfg["model"] in avail:
@@ -110,6 +185,142 @@ def stage_candidates(stage: str, cfg: dict) -> list[str]:
     fit = [m for m in rest if avail[m].get("max_output_tokens", 0) >= need]
     small = [m for m in rest if avail[m].get("max_output_tokens", 0) < need]
     return head + fit + small
+
+
+def stage_candidate_report(cfg: dict) -> dict:
+    """Offline per-stage candidate report: no router call, no credentials.
+
+    For every vibe stage, the ordered free-model candidates exactly as
+    ``stage_candidates`` would try them, which of them meet the stage's
+    minimum output cap, and warnings for stages with no candidate at all, no
+    candidate with room for the stage, or a configured ``[roles.<stage>]``
+    model that will be ignored because it is not a configured free model.
+    Unlike ``stage_candidates`` this never raises on an empty stage or a
+    malformed config, so it can be shown before planning starts.  ``ok`` is
+    True when every stage has at least one candidate to attempt.  Only
+    provider/model names and output caps are copied from the config, and an
+    ignored role model is never echoed, so credentials in the config cannot
+    leak through the report.  The result is JSON-serialisable.
+    """
+    avail = available_free_models(cfg)
+    roles = cfg.get("roles") if isinstance(cfg, dict) else None
+    stages = {}
+    warnings = []
+    for stage in VIBE_ROLES:
+        need = MIN_STAGE_OUTPUT_TOKENS.get(stage, 512)
+        try:
+            candidates = stage_candidates(stage, cfg)
+        except VibeError:
+            candidates = []
+        stage_warnings = []
+        if not candidates:
+            stage_warnings.append(
+                f"{stage}: no configured free model available")
+        elif not any(avail[m]["max_output_tokens"] >= need for m in candidates):
+            stage_warnings.append(
+                f"{stage}: no candidate meets the {need}-token minimum "
+                "output cap; replies may be truncated")
+        role_cfg = roles.get(stage) if isinstance(roles, dict) else None
+        if isinstance(role_cfg, dict) and "model" in role_cfg:
+            configured = role_cfg["model"]
+            if not isinstance(configured, str) or not configured:
+                stage_warnings.append(
+                    f"{stage}: configured role model is malformed and "
+                    "will be ignored")
+            elif configured not in avail:
+                stage_warnings.append(
+                    f"{stage}: configured role model is not a configured "
+                    "free model and will be ignored")
+        details = [{
+            "rank": rank,
+            "model": model,
+            "provider": avail[model]["provider"],
+            "id": avail[model]["id"],
+            "max_output_tokens": avail[model]["max_output_tokens"],
+            "fits_min_output_tokens": avail[model]["max_output_tokens"] >= need,
+        } for rank, model in enumerate(candidates, 1)]
+        stages[stage] = {
+            "candidates": candidates,
+            "candidate_count": len(candidates),
+            "min_output_tokens": need,
+            "fitting_candidates": [d["model"] for d in details
+                                   if d["fits_min_output_tokens"]],
+            "candidate_details": details,
+            "warnings": stage_warnings,
+        }
+        warnings.extend(stage_warnings)
+    return {
+        "ok": all(stages[stage]["candidates"] for stage in VIBE_ROLES),
+        "free_model_count": len(avail),
+        "stages": stages,
+        "warnings": warnings,
+    }
+
+
+_REPORT_WARNING_RE = re.compile(
+    r"^(intake|spec|dag): (no configured free model available"
+    r"|no candidate meets the [0-9]+-token minimum output cap; "
+    r"replies may be truncated"
+    r"|configured role model is malformed and will be ignored"
+    r"|configured role model is not a configured free model and "
+    r"will be ignored)$")
+
+
+def format_stage_candidate_report(report: dict) -> str:
+    """Human-readable rendering of ``stage_candidate_report``.
+
+    Model names that do not look like ``provider/model-id`` names are
+    redacted, so a hand-built or tampered report cannot smuggle a credential
+    into terminal output through this formatter.
+    """
+    stages = report.get("stages") if isinstance(report, dict) else None
+    if not isinstance(stages, dict):
+        stages = {}
+    lines = ["vibe stage candidates (offline, free models only)"]
+    for stage in VIBE_ROLES:
+        row = stages.get(stage)
+        if not isinstance(row, dict):
+            row = {}
+        details = row.get("candidate_details")
+        if not isinstance(details, list):
+            details = []
+        count = row.get("candidate_count")
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = len(details)
+        need = row.get("min_output_tokens")
+        if not isinstance(need, int) or isinstance(need, bool):
+            need = MIN_STAGE_OUTPUT_TOKENS.get(stage, 512)
+        lines.append(f"{stage}: {count} candidate(s), "
+                     f"minimum output {need} tokens")
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            model = detail.get("model")
+            shown = model if _safe_model_key(model) else "<redacted>"
+            rank = detail.get("rank")
+            if not isinstance(rank, int) or isinstance(rank, bool):
+                rank = "?"
+            cap = detail.get("max_output_tokens")
+            if not isinstance(cap, int) or isinstance(cap, bool):
+                cap = 0
+            fit = ("fits" if detail.get("fits_min_output_tokens") is True
+                   else "below minimum")
+            lines.append(f"  {rank}. {shown} "
+                         f"(max_output_tokens={cap}, {fit})")
+        stage_warnings = row.get("warnings")
+        if isinstance(stage_warnings, list):
+            for warning in stage_warnings:
+                if not isinstance(warning, str) or not warning:
+                    continue
+                # Only the warning shapes stage_candidate_report generates
+                # are echoed; anything else is redacted rather than printed.
+                if _REPORT_WARNING_RE.match(warning):
+                    lines.append(f"  WARNING: {warning}")
+                else:
+                    lines.append(f"  WARNING: {stage}: (warning redacted)")
+        if not details and not stage_warnings:
+            lines.append(f"  WARNING: {stage}: no configured free model available")
+    return "\n".join(lines)
 
 
 class RouterClient:

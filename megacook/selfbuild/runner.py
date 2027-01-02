@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .checkpoint import CheckpointError, JobStore, atomic_write_text, job_title
+from .checkpoint import STAGES, TERMINAL_STATUSES, CheckpointError, JobStore, atomic_write_text, job_title
 from .sandbox import SANDBOX_PATH, bwrap_argv, masked_paths, sandbox_available
 from .worker import WorkerError
 
@@ -841,6 +841,337 @@ def open_pr(job: dict, store: JobStore, cfg: BuildConfig) -> str | None:
     store.event(job, "done", pr_url=url)
     _say(cfg, f"{job['id']} PR {url}")
     return url
+
+
+# --------------------------------------------------------------------------- plan
+# ``run_job(dry_run=True)`` still creates a worktree, runs the worker and the
+# gates, and writes checkpoints -- it only stops before commit/push/PR.  The
+# plan below is the missing preflight: a pure, offline preview of what a job
+# *would* do.  It runs no git/worker/test/gate command, reads no environment
+# values, and writes nothing (not even test_env's scratch dir).  The prompt
+# and request are withheld -- size and SHA-256 only -- environment is shown
+# as names only, and secret-looking command arguments are redacted.  Hostile
+# or malformed jobs fail closed: ``valid`` is False, ``steps`` is empty, and
+# blocker messages name the field, never echo its value.
+
+_PLAN_JOB_ID_RE = re.compile(r"sb-[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_PLAN_SENSITIVE_RE = re.compile(
+    r"(key|token|secret|passw|auth|credential|private|cookie|session)", re.I)
+_PLAN_SECRET_TOKEN_RE = re.compile(
+    r"^(sk-|ghp_|gho_|github_pat_|xox[bap]-|AKIA[0-9A-Z]{16})")
+_PLAN_SANDBOX_ENV = ["PATH", "HOME", "TMPDIR", "LANG"]
+_PLAN_MAX_REQUEST = 100_000      # worker.MAX_PROMPT_CHARS
+_PLAN_MAX_CMD = 4096
+_PLAN_MAX_ARGV = 64
+
+
+def _plan_ref_ok(ref) -> bool:
+    """A git ref that cannot be read as a flag, a path escape or a range."""
+    if not isinstance(ref, str) or not 1 <= len(ref) <= 200:
+        return False
+    if ref[0] in "-/." or ref[-1] in "/." or ref.endswith(".lock"):
+        return False
+    if any(c in ref for c in " ~^:?*[\\") or ".." in ref or "//" in ref \
+            or "@{" in ref or any(ord(c) < 32 for c in ref):
+        return False
+    return all(not part.startswith(".") and not part.endswith(".lock")
+               for part in ref.split("/"))
+
+
+def _plan_path(value) -> str | None:
+    if isinstance(value, Path):
+        value = str(value)
+    if not isinstance(value, str) or not 1 <= len(value) <= 4096:
+        return None
+    if any(ord(c) < 32 for c in value):
+        return None
+    return value
+
+
+def _plan_redact_argv(argv) -> list:
+    out, redact_next = [], False
+    for token in argv:
+        token = str(token)
+        if redact_next:
+            out.append("<redacted>")
+            redact_next = False
+            continue
+        name, eq, _ = token.partition("=")
+        if eq and _PLAN_SENSITIVE_RE.search(name):
+            out.append(f"{name}=<redacted>")       # --token=val / password=val
+            continue
+        if eq and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name.isupper():
+            out.append(f"{name}=<redacted>")       # env assignment: value withheld
+            continue
+        if ":" in token and _PLAN_SENSITIVE_RE.search(token.split(":", 1)[0]):
+            out.append(token.split(":", 1)[0] + ": <redacted>")  # Authorization: ...
+            continue
+        if token.startswith("-") and _PLAN_SENSITIVE_RE.search(token):
+            out.append(token)
+            redact_next = True
+            continue
+        if token.lower() in ("bearer", "basic"):
+            out.append(token)
+            redact_next = True
+            continue
+        token = re.sub(r"(://)[^/@\s]+@", r"\1<redacted>@", token)
+        if _PLAN_SECRET_TOKEN_RE.match(token):
+            token = "<redacted>"
+        out.append(token)
+    return out
+
+
+def _plan_int(value, lo, hi) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and lo <= value <= hi
+
+
+def runner_plan(job, cfg, *, work_root=None, jobs_dir=None) -> dict:
+    """Offline dry-run plan for *job* under *cfg*: steps, no execution.
+
+    Pure: no subprocess, no filesystem access, no environment reads, and the
+    job dict is not mutated.  ``work_root``/``jobs_dir`` only pin the paths
+    the real run would use (defaults come from ``cfg.work_root`` and a
+    ``<jobs>`` placeholder).  A plan with ``valid`` False has no steps.
+    """
+    blockers: list[str] = []
+    plan = {"dry_run": True, "executes": False, "writes": False,
+            "valid": False, "blockers": blockers, "job_id": None,
+            "stage": None, "status": None, "branch": None, "base": None,
+            "base_branch": None, "repo": None, "worktree": None,
+            "rounds_done": None, "max_rounds": None, "rounds_remaining": None,
+            "prompt": None, "steps": []}
+    if not isinstance(cfg, BuildConfig):
+        blockers.append("config is not a BuildConfig")
+        return plan
+    if not isinstance(job, dict) or len(job) > 64:
+        blockers.append("job is not an object with a bounded field count")
+        return plan
+    for field in ("changed_files", "attempts", "events"):
+        value = job.get(field)
+        if value is not None and (not isinstance(value, list) or len(value) > 1000):
+            blockers.append(f"job {field} is not a bounded list")
+
+    job_id = job.get("id")
+    if isinstance(job_id, str) and _PLAN_JOB_ID_RE.fullmatch(job_id):
+        plan["job_id"] = job_id
+    else:
+        blockers.append("job id is missing or not a safe sb-* id")
+    stage, status = job.get("stage"), job.get("status", "active")
+    if stage in STAGES:
+        plan["stage"] = stage
+    else:
+        blockers.append("job stage is missing or unknown")
+    if status == "active" or status in TERMINAL_STATUSES:
+        plan["status"] = status
+    else:
+        blockers.append("job status is unknown")
+    branch = job.get("branch")
+    if _plan_ref_ok(branch) and branch not in ("main", "master", cfg.base_branch):
+        plan["branch"] = branch
+    else:
+        blockers.append("job branch is missing, unsafe or protected")
+    request = job.get("request")
+    if not isinstance(request, str) or not request.strip() \
+            or len(request) > _PLAN_MAX_REQUEST:
+        blockers.append("job request is missing, empty or oversized")
+        request = None
+    tail = job.get("last_failure_tail")
+    if tail is not None and (not isinstance(tail, str)
+                             or len(tail) > _PLAN_MAX_REQUEST):
+        blockers.append("job last_failure_tail is malformed or oversized")
+        tail = None
+
+    repo = _plan_path(cfg.repo)
+    if repo is None:
+        blockers.append("config repo is not a usable path")
+    plan["repo"] = repo
+    if job.get("repo") is not None and _plan_path(job["repo"]) != repo:
+        blockers.append("job repo does not match the configured repo")
+    for field, value in (("base", cfg.base), ("base_branch", cfg.base_branch)):
+        if _plan_ref_ok(value):
+            plan[field] = value
+        else:
+            blockers.append(f"config {field} is not a safe git ref")
+        if stage not in (None, "queued") and job.get(field) is not None \
+                and job[field] != value:
+            blockers.append(f"job {field} does not match the configuration")
+    if not _plan_int(cfg.max_rounds, 1, 100) \
+            or not _plan_int(cfg.stuck_after, 1, 100):
+        blockers.append("config round limits are out of range")
+    if not isinstance(cfg.test_timeout, (int, float)) \
+            or isinstance(cfg.test_timeout, bool) \
+            or not 0 < cfg.test_timeout <= 86_400:
+        blockers.append("config test_timeout is out of range")
+    if not _plan_int(cfg.max_artifact_chars, 1, 10_000_000):
+        blockers.append("config max_artifact_chars is out of range")
+    rounds = job.get("rounds", 0)
+    max_rounds = cfg.max_rounds if job.get("max_rounds") is None else job["max_rounds"]
+    if not _plan_int(rounds, 0, 100) or not _plan_int(max_rounds, 1, 100):
+        blockers.append("job rounds/max_rounds are out of range")
+    else:
+        plan["rounds_done"] = rounds
+        plan["max_rounds"] = max_rounds
+        plan["rounds_remaining"] = max(0, max_rounds - rounds)
+        if stage in ("queued", "prepared") and rounds >= max_rounds:
+            blockers.append("no worker rounds remain for this job")
+
+    root = _plan_path(work_root if work_root is not None else cfg.work_root) \
+        if (work_root is not None or cfg.work_root is not None) else None
+    if (work_root is not None or cfg.work_root is not None) and root is None:
+        blockers.append("work_root is not a usable path")
+    jobs = _plan_path(jobs_dir) if jobs_dir is not None else "<jobs>"
+    if jobs_dir is not None and jobs is None:
+        blockers.append("jobs_dir is not a usable path")
+        jobs = "<jobs>"
+    worktree = f"{root}/{job_id}" if root and plan["job_id"] else \
+        (f"<worktrees>/{job_id}" if plan["job_id"] else None)
+    recorded = job.get("worktree")
+    if recorded is not None:
+        recorded = _plan_path(recorded)
+        if recorded is None or ".." in Path(recorded).parts \
+                or (root is not None and recorded != worktree):
+            blockers.append("job worktree escapes the configured work root")
+        elif root is None:
+            worktree = recorded
+    plan["worktree"] = worktree
+
+    test_argv = None
+    if not isinstance(cfg.test_cmd, str) or len(cfg.test_cmd) > _PLAN_MAX_CMD:
+        blockers.append("config test_cmd is missing or oversized")
+    else:
+        try:
+            test_argv = shlex.split(cfg.test_cmd)
+        except ValueError:
+            blockers.append("config test_cmd does not parse")
+        if test_argv is not None and not 1 <= len(test_argv) <= _PLAN_MAX_ARGV:
+            blockers.append("config test_cmd has too many arguments")
+            test_argv = None
+    gates = cfg.gates
+    if not isinstance(gates, (tuple, list)) or len(gates) > 16 \
+            or any(g not in ("tests", "gitleaks", "secgate") for g in gates) \
+            or len(set(gates)) != len(gates):
+        blockers.append("config gates contain an unknown or duplicate gate")
+        gates = ()
+    if not isinstance(cfg.fork_remote, str) \
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", cfg.fork_remote):
+        blockers.append("config fork_remote is not a plain remote name")
+    if cfg.pr_repo is not None and (not isinstance(cfg.pr_repo, str)
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}",
+                                cfg.pr_repo)
+            or not isinstance(cfg.fork_owner, str)
+            or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", cfg.fork_owner)):
+        blockers.append("config pr_repo/fork_owner are not plain owner/name values")
+    for field in ("gitleaks_bin", "gh_bin"):
+        value = getattr(cfg, field)
+        if _plan_path(value) is None or any(c.isspace() for c in str(value)):
+            blockers.append(f"config {field} is not a usable path")
+
+    if request is not None and isinstance(cfg.test_cmd, str) \
+            and len(cfg.test_cmd) <= _PLAN_MAX_CMD \
+            and plan["rounds_done"] is not None:
+        prompt = build_prompt({"request": request},
+                              min(rounds + 1, max_rounds), tail, cfg.test_cmd)
+        try:
+            encoded = prompt.encode("utf-8")
+        except UnicodeEncodeError:
+            blockers.append("worker prompt is not encodable text")
+            encoded = b""
+        plan["prompt"] = {
+            "withheld": True, "round": min(rounds + 1, max_rounds),
+            "chars": len(prompt), "bytes": len(encoded),
+            "sha256": hashlib.sha256(encoded).hexdigest() if encoded else None,
+        }
+        if len(prompt) > _PLAN_MAX_REQUEST:
+            blockers.append("worker prompt exceeds the worker size limit")
+
+    if blockers:
+        return plan
+    plan["valid"] = True
+    if status in TERMINAL_STATUSES or stage == "done":
+        return plan
+
+    wt, patch = worktree, f"{jobs}/{job_id}.diff"
+    steps = []
+    order = STAGES.index(stage)
+    if order <= STAGES.index("queued"):
+        steps.append({
+            "name": "prepare_worktree", "env": "inherited", "env_names": [],
+            "argv": ["git", "-C", repo, "worktree", "add", "-b", branch, wt,
+                     cfg.base],
+            "note": "reuses the worktree/branch instead if either exists; "
+                    "refuses a protected branch"})
+    if order <= STAGES.index("prepared"):
+        steps.append({
+            "name": "worker_rounds", "workdir": wt, "env": "sandbox-clean",
+            "env_names": list(_PLAN_SANDBOX_ENV), "prompt": plan["prompt"],
+            "max_rounds": plan["rounds_remaining"],
+            "stuck_after": cfg.stuck_after,
+            "note": "bwrap sandbox required, fail closed; prompt withheld"})
+    if order <= STAGES.index("built"):
+        for gate in gates:
+            if gate == "tests":
+                steps.append({
+                    "name": "gate:tests", "workdir": wt, "env": "sandbox-clean",
+                    "env_names": _PLAN_SANDBOX_ENV + ["PYTHONDONTWRITEBYTECODE"],
+                    "argv": _plan_redact_argv(test_argv),
+                    "timeout_seconds": cfg.test_timeout,
+                    "note": "bwrap sandbox required, fail closed"})
+            elif gate == "gitleaks":
+                steps.append({
+                    "name": "gate:gitleaks", "workdir": wt,
+                    "env": "sandbox-clean", "env_names": list(_PLAN_SANDBOX_ENV),
+                    "argv": _plan_redact_argv(
+                        [cfg.gitleaks_bin, "detect", "--source", wt,
+                         "--no-git", "--exit-code", "1"]),
+                    "allow_missing": bool(cfg.allow_missing_gates)})
+            else:
+                template = cfg.secgate_cmd or default_secgate_cmd()
+                if not isinstance(template, (tuple, list)) \
+                        or not 1 <= len(template) <= _PLAN_MAX_ARGV \
+                        or any(not isinstance(p, str) or len(p) > _PLAN_MAX_CMD
+                               for p in template):
+                    plan["valid"] = False
+                    blockers.append("config secgate_cmd is malformed or oversized")
+                    return plan
+                argv = [p.replace("{patch}", patch) for p in template]
+                if not any("{patch}" in p for p in template):
+                    argv.append(patch)
+                steps.append({
+                    "name": "gate:secgate", "workdir": wt,
+                    "env": "sandbox-clean", "env_names": list(_PLAN_SANDBOX_ENV),
+                    "argv": _plan_redact_argv(argv), "patch": patch,
+                    "timeout_seconds": 420,
+                    "max_artifact_chars": cfg.max_artifact_chars,
+                    "allow_missing": bool(cfg.allow_missing_gates),
+                    "note": "staged diff only; oversize or hidden-content "
+                            "trees block, never truncate"})
+    if order <= STAGES.index("gated"):
+        steps.append({
+            "name": "commit", "env": "inherited", "env_names": [],
+            "argv": ["git", "-C", wt, "commit", "-m", "<message withheld>"],
+            "note": "stages all files first; refuses if the staged tree "
+                    "differs from the security-gate scanned tree"
+                    + ("" if cfg.pr_repo else
+                       "; no PR repo configured, so no push or PR follows")})
+    if cfg.pr_repo and order <= STAGES.index("committed"):
+        steps.append({
+            "name": "push", "env": "inherited", "env_names": [],
+            "network": True,
+            "argv": ["git", "-C", wt, "push", "-u", cfg.fork_remote,
+                     f"HEAD:refs/heads/{branch}"]})
+    if cfg.pr_repo and order <= STAGES.index("pushed"):
+        argv = [cfg.gh_bin, "pr", "create", "--repo", cfg.pr_repo,
+                "--base", cfg.base_branch, "--head", f"{cfg.fork_owner}:{branch}",
+                "--title", "<title withheld>",
+                "--body-file", f"{jobs}/{job_id}.pr.md"]
+        if cfg.pr_draft:
+            argv.append("--draft")
+        steps.append({"name": "open_pr", "env": "inherited", "env_names": [],
+                      "network": True, "argv": _plan_redact_argv(argv),
+                      "note": "reuses an existing PR for the branch if one exists"})
+    plan["steps"] = steps
+    return plan
 
 
 # --------------------------------------------------------------------------- driver

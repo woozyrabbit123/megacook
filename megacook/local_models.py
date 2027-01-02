@@ -21,15 +21,32 @@ Safety rules (fail closed):
   Ollama loopback ports, with short timeouts, no redirects and no proxy.
   It prints a proposed config snippet and never rewrites the config or
   downloads a model.
+- The opt-in lifecycle below (``start_server``/``stop_server``/
+  ``server_status``) can start an already-installed llama.cpp/Ollama binary
+  itself, pinned to a literal loopback address, with pidfile/state under a
+  caller-chosen state directory. It never downloads a model (Ollama is only
+  ever ``serve``; llama.cpp needs an existing local model file), never
+  spends, and fails closed: an unhealthy or exiting server is killed and
+  its state removed, and ``stop_server`` never signals a pid whose
+  recorded /proc start-time does not match (pid reuse).
 """
 from __future__ import annotations
 
+import fcntl
 import ipaddress
+import math
 import json
+import os
 import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 # Standard loopback OpenAI-compatible bases: Ollama, then llama.cpp.
 STANDARD_ENDPOINTS = (
@@ -272,3 +289,415 @@ def proposed_snippet(results) -> str:
     lines.append("# Add \"local\" to security.private_providers only if this lane")
     lines.append("# may receive private requests.")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Opt-in local server lifecycle: detect / start / stop / status / health.
+# ---------------------------------------------------------------------------
+
+class LocalServerError(RuntimeError):
+    """The local model server could not be started/stopped safely."""
+
+
+# engine -> (binary name, default port, state-file stem)
+_ENGINES = {
+    "ollama": ("ollama", 11434, "ollama"),
+    "llama.cpp": ("llama-server", 8080, "llama-cpp"),
+}
+_ENGINE_ALIASES = {"llama-cpp": "llama.cpp", "llama-server": "llama.cpp",
+                   "llamacpp": "llama.cpp"}
+
+
+def _engine(engine) -> str:
+    if not isinstance(engine, str):
+        raise LocalServerError(
+            f"unknown local engine {engine!r}; use 'ollama' or 'llama.cpp'")
+    name = _ENGINE_ALIASES.get(engine, engine)
+    if name not in _ENGINES:
+        raise LocalServerError(
+            f"unknown local engine {engine!r}; use 'ollama' or 'llama.cpp'")
+    return name
+
+
+def _timeout(value, name: str, maximum: float) -> float:
+    """A finite, bounded, positive timeout; NaN/inf/huge values fail closed.
+
+    Without this, ``health_timeout=float('nan')`` makes every deadline
+    comparison False and the health loop never times out.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LocalServerError(f"{name} must be a positive number")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise LocalServerError(f"{name} must be a positive number") from None
+    if not math.isfinite(seconds) or not 0 < seconds <= maximum:
+        raise LocalServerError(
+            f"{name} must be between 0 and {maximum:g} seconds")
+    return seconds
+
+
+def detect_binaries(path=None) -> dict:
+    """Installed local-server binaries: ``{engine: path or None}``.
+
+    Detection only looks on ``path`` (default: ``$PATH``); it runs nothing,
+    installs nothing and downloads nothing.
+    """
+    return {engine: shutil.which(binary, path=path)
+            for engine, (binary, _port, _stem) in _ENGINES.items()}
+
+
+def _state_paths(engine: str, state_dir) -> tuple[Path, Path, Path, Path]:
+    stem = _ENGINES[engine][2]
+    base = Path(state_dir)
+    return (base / f"local-model-{stem}.json",
+            base / f"local-model-{stem}.pid",
+            base / f"local-model-{stem}.log",
+            base / f"local-model-{stem}.lock")
+
+
+def _proc_starttime(pid: int):
+    """``/proc/<pid>`` start-time token, or None when unreadable/dead/zombie."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rest = raw.rpartition(")")[2].split()
+    if len(rest) < 20 or rest[0] == "Z":
+        return None
+    return rest[19]  # field 22 overall; rest[0] is field 3 (state)
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    return _proc_starttime(pid) is not None
+
+
+def _read_state(engine: str, state_dir):
+    statefile, _pidfile, _log, _lock = _state_paths(engine, state_dir)
+    if not statefile.is_file():
+        return None
+    try:
+        state = json.loads(statefile.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise LocalServerError(f"corrupt local server state {statefile}: {e}") from e
+    if not isinstance(state, dict) or state.get("engine") != engine \
+            or not isinstance(state.get("pid"), int) \
+            or isinstance(state.get("pid"), bool) or state["pid"] <= 1:
+        raise LocalServerError(f"corrupt local server state {statefile}")
+    try:
+        validate_endpoint(state.get("endpoint"))
+    except ValueError as e:
+        raise LocalServerError(f"corrupt local server state {statefile}: {e}") from e
+    return state
+
+
+def _identity_matches(state: dict) -> bool:
+    """True only when the recorded pid is alive and is the process we started."""
+    recorded = state.get("proc_starttime")
+    current = _proc_starttime(state["pid"])
+    return current is not None and recorded is not None \
+        and str(recorded) == current
+
+
+def _remove_state(engine: str, state_dir) -> None:
+    statefile, pidfile, _log, _lock = _state_paths(engine, state_dir)
+    for p in (statefile, pidfile):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def _write_state(engine: str, state_dir, state: dict) -> None:
+    statefile, pidfile, _log, _lock = _state_paths(engine, state_dir)
+    for path, text in ((statefile, json.dumps(state, indent=2) + "\n"),
+                       (pidfile, f"{state['pid']}\n")):
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+class _EngineLock:
+    """Serialise start/stop transitions for one engine (Linux flock)."""
+
+    def __init__(self, engine: str, state_dir):
+        self._path = _state_paths(engine, state_dir)[3]
+        self._fh = None
+
+    def __enter__(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # O_NOFOLLOW: a planted symlink must not redirect the lock
+            # (or, below, the log) onto an unrelated file.
+            fd = os.open(self._path,
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as e:
+            raise LocalServerError(
+                f"cannot open local server lock {self._path}: {e}") from e
+        self._fh = os.fdopen(fd, "a+", encoding="utf-8")
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._fh.close()
+        self._fh = None
+        return False
+
+
+def server_status(engine, *, state_dir, probe: bool = True) -> dict:
+    """Status of a megacook-started local server; never starts/kills anything.
+
+    ``running`` is True only when the recorded pid is alive and its /proc
+    start-time matches the state file (a reused pid reports not running).
+    With ``probe``, ``healthy``/``models`` come from the loopback /models
+    endpoint via :func:`discover`.
+    """
+    engine = _engine(engine)
+    state = _read_state(engine, state_dir)
+    if state is None:
+        return {"engine": engine, "running": False, "healthy": False,
+                "pid": None, "endpoint": None, "models": []}
+    running = _identity_matches(state)
+    models: list = []
+    healthy = False
+    if running and probe:
+        found = discover([state["endpoint"]], timeout=1.0)
+        if found:
+            healthy = True
+            models = found[0]["models"]
+    return {"engine": engine, "running": running, "healthy": healthy,
+            "pid": state["pid"] if running else None,
+            "endpoint": state["endpoint"], "models": models,
+            "model": state.get("model"), "binary": state.get("binary"),
+            "started_at": state.get("started_at")}
+
+
+def _reap(pid: int) -> None:
+    """Reap the server if it is this process's child (no zombie left)."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def _terminate(pid: int, timeout: float, expected_starttime=None) -> bool:
+    """SIGTERM then SIGKILL our process group; True when the pid is gone.
+
+    Identity is re-checked immediately before each signal: if the pid
+    died and was reused since the caller's check, the new process is
+    never signalled and the original counts as gone.
+    """
+    for sig, wait in ((signal.SIGTERM, timeout), (signal.SIGKILL, 5.0)):
+        current = _proc_starttime(pid)
+        if current is None:
+            _reap(pid)
+            return True
+        if expected_starttime is not None \
+                and str(expected_starttime) != current:
+            return True  # reused pid: not ours, do not signal it
+        try:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return _proc_starttime(pid) is None
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            current = _proc_starttime(pid)
+            if current is None:
+                _reap(pid)
+                return True
+            if expected_starttime is not None \
+                    and str(expected_starttime) != current:
+                return True
+            time.sleep(0.05)
+    current = _proc_starttime(pid)
+    return current is None or (expected_starttime is not None
+                               and str(expected_starttime) != current)
+
+
+def stop_server(engine, *, state_dir, timeout: float = 10.0) -> dict:
+    """Stop a megacook-started local server; idempotent.
+
+    A dead or pid-reused state file is cleaned without signalling anything.
+    """
+    engine = _engine(engine)
+    timeout = _timeout(timeout, "timeout", 300.0)
+    with _EngineLock(engine, state_dir):
+        state = _read_state(engine, state_dir)
+        if state is None:
+            return {"engine": engine, "stopped": False, "reason": "not running"}
+        if not _identity_matches(state):
+            _remove_state(engine, state_dir)
+            return {"engine": engine, "stopped": False,
+                    "reason": "stale state cleaned; recorded pid not signalled"}
+        if not _terminate(state["pid"], timeout, state.get("proc_starttime")):
+            raise LocalServerError(
+                f"{engine} server pid {state['pid']} did not stop; state kept")
+        _remove_state(engine, state_dir)
+        return {"engine": engine, "stopped": True, "pid": state["pid"],
+                "endpoint": state["endpoint"]}
+
+
+def start_server(engine, *, state_dir, host: str = "127.0.0.1", port=None,
+                 model=None, model_path=None, binary=None,
+                 health_timeout: float = 30.0) -> dict:
+    """Start an installed local model server on loopback; return its status.
+
+    Opt-in and fail closed. ``ollama`` runs ``ollama serve`` with
+    ``OLLAMA_HOST`` pinned to the loopback endpoint (never ``pull``/``run``,
+    so nothing downloads; a named ``model`` must already be present
+    locally). ``llama.cpp`` runs ``llama-server -m <model_path>`` and
+    ``model_path`` must be an existing local file. The server must answer
+    ``/models`` within ``health_timeout`` seconds or it is killed and no
+    state is left behind.
+    """
+    engine = _engine(engine)
+    binary_name, default_port, _stem = _ENGINES[engine]
+    if port is None:
+        port = default_port
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise LocalServerError(f"port must be an integer 1-65535, got {port!r}")
+    if not isinstance(host, str) or not host:
+        raise LocalServerError("host must be a literal loopback IP")
+    hostport = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    try:
+        endpoint = validate_endpoint(f"http://{hostport}/v1")
+    except ValueError as e:
+        raise LocalServerError(str(e)) from e
+    health_timeout = _timeout(health_timeout, "health_timeout", 3600.0)
+    if model is not None:
+        try:
+            model = validate_model_id(model)
+        except ValueError as e:
+            raise LocalServerError(str(e)) from e
+
+    argv: list[str]
+    env = dict(os.environ)
+    if engine == "ollama":
+        if model_path is not None:
+            raise LocalServerError("ollama takes model=, not model_path=")
+        argv = ["serve"]  # never pull/run: those can download a model
+        env["OLLAMA_HOST"] = hostport
+        env["OLLAMA_NO_CLOUD"] = "1"
+    else:
+        if not model_path or not isinstance(model_path, str) \
+                or "://" in model_path:
+            raise LocalServerError(
+                "llama.cpp needs model_path= to an existing local model file; "
+                "megacook never downloads models")
+        model_file = Path(model_path).expanduser()
+        if not model_file.is_file():
+            raise LocalServerError(f"model file not found: {model_path}")
+        argv = ["-m", str(model_file.resolve()), "--host", host,
+                "--port", str(port)]
+        if model:
+            argv += ["--alias", model]
+
+    if binary is not None:
+        if not isinstance(binary, (str, os.PathLike)):
+            raise LocalServerError(
+                f"binary not found or not executable: {binary!r}")
+        exe = Path(binary).expanduser()
+        if not exe.is_file() or not os.access(exe, os.X_OK):
+            raise LocalServerError(f"binary not found or not executable: {binary}")
+        exe_path = str(exe.resolve())
+    else:
+        exe_path = shutil.which(binary_name)
+        if not exe_path:
+            raise LocalServerError(
+                f"{binary_name} not found on PATH; install {engine} yourself "
+                "first (megacook never downloads binaries or models)")
+
+    with _EngineLock(engine, state_dir):
+        existing = _read_state(engine, state_dir)
+        if existing is not None:
+            if _identity_matches(existing):
+                raise LocalServerError(
+                    f"{engine} server already running (pid {existing['pid']}, "
+                    f"{existing['endpoint']}); stop it first")
+            _remove_state(engine, state_dir)  # stale: dead or reused pid
+
+        if discover([endpoint], timeout=1.0):
+            # Something already answers /models there. Never adopt a
+            # foreign server as ours (its health/models would be
+            # attributed to the pid we are about to record).
+            raise LocalServerError(
+                f"a server already answers at {endpoint}; refusing to "
+                "start over it")
+        _statefile, _pidfile, logfile, _lock = _state_paths(engine, state_dir)
+        logfile.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            log_fd = os.open(
+                logfile,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                0o600)
+        except OSError as e:
+            raise LocalServerError(
+                f"cannot open local server log {logfile}: {e}") from e
+        os.fchmod(log_fd, 0o600)
+        try:
+            proc = subprocess.Popen(
+                [exe_path, *argv], stdin=subprocess.DEVNULL,
+                stdout=log_fd, stderr=subprocess.STDOUT,
+                start_new_session=True, env=env, close_fds=True)
+        except OSError as e:
+            raise LocalServerError(f"could not start {exe_path}: {e}") from e
+        finally:
+            os.close(log_fd)
+
+        state = {"engine": engine, "pid": proc.pid,
+                 "proc_starttime": _proc_starttime(proc.pid),
+                 "endpoint": endpoint, "host": host, "port": port,
+                 "binary": exe_path, "model": model,
+                 "model_path": str(Path(model_path).expanduser().resolve())
+                 if model_path else None,
+                 "log": str(logfile), "started_at": time.time()}
+        try:
+            _write_state(engine, state_dir, state)
+            deadline = time.monotonic() + float(health_timeout)
+            while True:
+                if proc.poll() is not None:
+                    raise LocalServerError(
+                        f"{engine} server exited with code {proc.returncode} "
+                        f"before becoming healthy; see {logfile}")
+                found = discover([endpoint], timeout=1.0)
+                if found and proc.poll() is not None:
+                    raise LocalServerError(
+                        f"{engine} server exited with code {proc.returncode} "
+                        f"before becoming healthy; see {logfile}")
+                if found:
+                    if model and engine == "ollama" \
+                            and model not in found[0]["models"]:
+                        raise LocalServerError(
+                            f"ollama model {model!r} is not present locally "
+                            f"({found[0]['models'] or 'no models'}); megacook "
+                            "never downloads models")
+                    break
+                if time.monotonic() >= deadline:
+                    raise LocalServerError(
+                        f"{engine} server did not become healthy at {endpoint} "
+                        f"within {health_timeout}s; see {logfile}")
+                time.sleep(0.1)
+        except BaseException:
+            _terminate(proc.pid, 5.0, state.get("proc_starttime"))
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            _remove_state(engine, state_dir)
+            raise
+    return server_status(engine, state_dir=state_dir)

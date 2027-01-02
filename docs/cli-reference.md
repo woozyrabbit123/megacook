@@ -272,12 +272,25 @@ megacook opencode run "summarise this repo" --workdir ~/project --json
 
 ## megacook backup
 
-`megacook backup` writes a rotated backup of the quota database and config. It
-takes no arguments. Use `megacook verify` to restore the newest snapshot to a
-temporary directory and check it, and `megacook restore` for a real restore.
+`megacook backup` writes a rotated backup of the quota database and config.
+`megacook backup --list` instead lists the valid snapshots newest first —
+name, creation time, age, size, manifest presence and path, with the newest
+marked `latest` — without writing anything, so you can inspect what a
+restore would pick before running one. Only snapshots that pass the same
+validity check restore and verify use (intact quota database, private regular
+members, manifest verified when present) are listed, each marked valid;
+corrupt, partial, tampered or stray entries are counted as skipped and never
+listed as valid. Snapshot config contents are never printed. `--json` (only
+with `--list`) prints the same listing as JSON, including `count`,
+`skipped_count` and per-snapshot `age_seconds`/`size_bytes`. Listing exits 0
+even when no valid backup exists yet. Use `megacook verify` to restore the
+newest snapshot to a temporary directory and check it, and
+`megacook restore` for a real restore.
 
 ```bash
 megacook backup
+megacook backup --list
+megacook backup --list --json
 ```
 
 ## megacook router

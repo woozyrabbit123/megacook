@@ -570,6 +570,43 @@ def _batch_command(args):
     return 0 if summary.get("status") == "complete" else 1
 
 
+def _safe_cli_text(value) -> str:
+    """Escape control characters so a planted directory name cannot forge
+    extra output lines or inject terminal escapes into a listing."""
+    return "".join(ch if ch.isprintable() else f"\\x{ord(ch):02x}"
+                   for ch in str(value))
+
+
+def _format_age(seconds) -> str:
+    seconds = max(0, int(seconds))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d{hours}h"
+    if hours:
+        return f"{hours}h{minutes}m"
+    if minutes:
+        return f"{minutes}m{secs}s"
+    return f"{secs}s"
+
+
+def _print_backup_list(report) -> None:
+    rows = report["backups"]
+    if not rows:
+        print(f"no valid backups in {_safe_cli_text(report['backup_dir'])}")
+    for row in rows:
+        latest = " latest" if row["latest"] else ""
+        print(f"{_safe_cli_text(row['name'])} valid{latest} "
+              f"created={row['created_at']} age={_format_age(row['age_seconds'])} "
+              f"size={row['size_bytes']} bytes "
+              f"manifest={'yes' if row['manifest'] else 'no'} "
+              f"{_safe_cli_text(row['path'])}")
+    if report["skipped_count"]:
+        print(f"skipped {report['skipped_count']} invalid/partial/stray "
+              "entries (not listed as valid)")
+
+
 def _local_command(args):
     """`megacook local discover`: probe loopback only, print, never write."""
     from .local_models import STANDARD_ENDPOINTS, discover, proposed_snippet
@@ -668,7 +705,18 @@ def main(argv=None):
     sub.add_parser("health", help="check local router, autoscaler and quota health")
     hb = sub.add_parser("heartbeat", help="publish and check the peer heartbeat")
     hb.add_argument("--once", action="store_true", help="run one cycle")
-    sub.add_parser("backup", help="write a rotated backup of the quota database and config")
+    backup_cmd = sub.add_parser(
+        "backup",
+        help="write a rotated backup of the quota database and config, "
+             "or list valid snapshots with --list")
+    backup_cmd.add_argument(
+        "--list", action="store_true",
+        help="list valid backup snapshots newest first (age, size, "
+             "validity) without writing a backup; corrupt or partial "
+             "snapshots are counted as skipped, never listed as valid")
+    backup_cmd.add_argument(
+        "--json", action="store_true",
+        help="with --list, print the snapshot listing as JSON")
     restore = sub.add_parser("restore", help="restore the quota database and config from a backup")
     restore.add_argument("--from", dest="restore_from", help="backup snapshot directory")
     restore.add_argument("--latest", action="store_true", help="restore the newest snapshot")
@@ -1021,6 +1069,19 @@ def main(argv=None):
             raise_alert(cfg, key, f"{args.unit} entered the failed state ({args.reason})")
             return 0
         if args.command == "backup":
+            if args.json and not args.list:
+                print("megacook: backup --json requires --list "
+                      "(bare `megacook backup` writes a snapshot)",
+                      file=sys.stderr)
+                return 2
+            if args.list:
+                from .backup import backup_report
+                report = backup_report(cfg)
+                if args.json:
+                    print(json.dumps(report, indent=2))
+                else:
+                    _print_backup_list(report)
+                return 0
             from .backup import backup
             snap = backup(cfg, config_path(args.config))
             print(snap)

@@ -100,6 +100,123 @@ def prefix_cache_key(model, system_prompt, memory="", tools=None, *,
     return digest.hexdigest()
 
 
+def _hash_text(value):
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _hash_tools(tools):
+    if tools is None:
+        return _hash_text("")
+    if not isinstance(tools, list):
+        raise ValueError("tools must be a list or None")
+    try:
+        blob = json.dumps(tools, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode(
+                              "utf-8", "surrogatepass")
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("tools must be JSON-serialisable") from None
+    if len(blob) > MAX_PREFIX_BYTES:
+        raise ValueError("tools exceeds prefix size bound")
+    return hashlib.sha256(blob).hexdigest()
+
+
+@dataclass(frozen=True)
+class PrefixKey:
+    """Cookie router lock key (v=1): hashes only, never raw content.
+
+    Frozen and hashable, so it can key dicts/locks directly. Build it
+    with :meth:`from_raw`; the raw system prompt, memory and tools are
+    hashed in and never stored or echoed.
+    """
+    model: str
+    system_hash: str
+    tools_hash: str
+    tokenizer: str = ""
+    memory_hash: str = ""
+    context_version: str = ""
+    compaction_version: str = ""
+    route: str = ""
+    repo_id: str = ""
+    v: int = 1
+
+    def __post_init__(self):
+        if self.v != 1 or isinstance(self.v, bool):
+            raise ValueError("PrefixKey v must be 1")
+        for name in ("system_hash", "tools_hash", "memory_hash"):
+            value = getattr(self, name)
+            if name == "memory_hash" and value == "":
+                continue
+            if not isinstance(value, str) or len(value) != 64:
+                raise ValueError(f"{name} must be a sha256 hex digest")
+            try:
+                int(value, 16)
+            except ValueError:
+                raise ValueError(
+                    f"{name} must be a sha256 hex digest") from None
+        _check_text("model", self.model)
+        for name in ("tokenizer", "context_version", "compaction_version",
+                     "route", "repo_id"):
+            value = getattr(self, name)
+            _check_text(name, value, allow_empty=True)
+            if len(value) > MAX_MODEL_CHARS:
+                raise ValueError(f"{name} exceeds length bound")
+        if len(self.model) > MAX_MODEL_CHARS:
+            raise ValueError("model exceeds length bound")
+
+    @classmethod
+    def from_hashes(cls, model, system_hash, tools_hash, *,
+                    tokenizer="", tokenizer_version=None, memory_hash="",
+                    context_version="", compaction_version="", route="",
+                    repo_id=""):
+        """Build from precomputed hashes (router never hands raw text)."""
+        if tokenizer_version is not None:
+            if tokenizer and tokenizer != tokenizer_version:
+                raise ValueError("tokenizer and tokenizer_version differ")
+            tokenizer = tokenizer_version
+        return cls(model=model, system_hash=system_hash,
+                   tools_hash=tools_hash, tokenizer=tokenizer,
+                   memory_hash=memory_hash, context_version=context_version,
+                   compaction_version=compaction_version, route=route,
+                   repo_id=repo_id)
+
+    @classmethod
+    def from_raw(cls, model, system_prompt, memory="", tools=None, *,
+                 tokenizer="", tokenizer_version=None, context_version="",
+                 compaction_version="", route="", repo_id=""):
+        """Build from raw inputs; only their hashes are kept."""
+        _check_text("model", model)
+        _check_text("system_prompt", system_prompt, allow_empty=True)
+        _check_text("memory", memory, allow_empty=True)
+        if tokenizer_version is not None:
+            if tokenizer and tokenizer != tokenizer_version:
+                raise ValueError("tokenizer and tokenizer_version differ")
+            tokenizer = tokenizer_version
+        return cls(system_hash=_hash_text(system_prompt),
+                   tools_hash=_hash_tools(tools),
+                   memory_hash=_hash_text(memory), model=model,
+                   tokenizer=tokenizer, context_version=context_version,
+                   compaction_version=compaction_version, route=route,
+                   repo_id=repo_id)
+
+    @property
+    def tokenizer_version(self):
+        return self.tokenizer
+
+    def digest(self) -> str:
+        """Stable pool-internal digest over every field, length-prefixed."""
+        digest = hashlib.sha256()
+        digest.update(b"megacook-prefix-key-v1")
+        for field in (str(self.v), self.system_hash, self.tools_hash,
+                      self.memory_hash, self.model, self.tokenizer,
+                      self.context_version, self.compaction_version,
+                      self.route, self.repo_id):
+            blob = field.encode("utf-8", "surrogatepass")
+            digest.update(len(blob).to_bytes(8, "big"))
+            digest.update(blob)
+        return digest.hexdigest()
+
+
+
 class WarmPoolRefused(RuntimeError):
     """Work refused (kill switch on / pool shut down). Fail closed."""
 
@@ -111,24 +228,24 @@ class Lease:
     ``worker`` is the warm worker; on a cold fallback the caller builds
     its own worker when ``try_checkout`` returns ``None``.
     """
-    key: str
+    key: object  # str digest or PrefixKey, as checked out
     worker: object
     token: str
     _pool: object = None
+    _digest: str = ""
 
-    def release(self) -> bool:
+    def release(self, ok=True) -> bool:
         if self._pool is None:
             return False
-        ok = self._pool.checkin(self.key, self.token)
-        if ok:
-            self._pool = None
-        return ok
+        done = self._pool.release(self, ok=ok)
+        return done
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.release()
+    def __exit__(self, exc_type, *exc):
+        # Dirty on exception: invalidate, never check a failed worker in.
+        self.release(ok=exc_type is None)
         return False
 
 
@@ -168,7 +285,7 @@ class WarmPool:
         self._shutdown = False
         self._entries: "OrderedDict[str, _Entry]" = OrderedDict()
         self._stats = {"hits": 0, "misses": 0, "evictions": 0,
-                       "refused_kill_switch": 0, "refused_leased": 0}
+                       "refused_kill_switch": 0, "refused_leased": 0, "invalidated": 0}
 
     def _killed(self) -> bool:
         try:
@@ -178,12 +295,16 @@ class WarmPool:
 
     @staticmethod
     def _check_key(key):
+        """Normalise a str digest or PrefixKey to the internal digest."""
+        if isinstance(key, PrefixKey):
+            return key.digest()
         if not isinstance(key, str) or len(key) != 64:
             raise ValueError("key must be a prefix_cache_key digest")
         try:
             int(key, 16)
         except ValueError:
             raise ValueError("key must be a prefix_cache_key digest") from None
+        return key
 
     def _evict_idle_locked(self, now):
         stale = [k for k, e in self._entries.items()
@@ -200,7 +321,7 @@ class WarmPool:
         the pool is full of leased workers. Evicts LRU idle workers to
         make room.
         """
-        self._check_key(key)
+        key = self._check_key(key)
         if worker is None:
             raise ValueError("worker must not be None")
         if self._killed():
@@ -232,7 +353,7 @@ class WarmPool:
         Returns ``(worker, lease_token)`` or ``None`` on miss, while the
         worker is already leased, or while the kill switch is on.
         """
-        self._check_key(key)
+        key = self._check_key(key)
         if self._killed():
             with self._lock:
                 self._stats["refused_kill_switch"] += 1
@@ -255,7 +376,7 @@ class WarmPool:
 
     def checkin(self, key, lease_token) -> bool:
         """Return a leased worker. Only the exact lease token is accepted."""
-        self._check_key(key)
+        key = self._check_key(key)
         if not isinstance(lease_token, str) or not lease_token:
             return False
         with self._lock:
@@ -272,7 +393,7 @@ class WarmPool:
 
     def drop(self, key) -> bool:
         """Remove an idle worker (e.g. it died). Leased workers stay."""
-        self._check_key(key)
+        key = self._check_key(key)
         with self._lock:
             entry = self._entries.get(key)
             if entry is None or entry.lease is not None:
@@ -289,7 +410,8 @@ class WarmPool:
         to be returned; never blocks past the deadline, never queues
         unboundedly. Kill switch on (or unreadable) returns ``None``.
         """
-        self._check_key(key)
+        original_key = key
+        key = self._check_key(key)
         if isinstance(deadline_ms, bool) \
                 or not isinstance(deadline_ms, (int, float)) \
                 or not 0 <= deadline_ms <= 60_000:
@@ -309,8 +431,8 @@ class WarmPool:
                     entry.last_used = now
                     self._entries.move_to_end(key)
                     self._stats["hits"] += 1
-                    return Lease(key=key, worker=entry.worker,
-                                 token=entry.lease, _pool=self)
+                    return Lease(key=original_key, worker=entry.worker,
+                                 token=entry.lease, _pool=self, _digest=key)
                 remaining = end - now
                 if remaining <= 0 or entry is None:
                     # Cold fallback immediately on a miss; only a leased
@@ -364,6 +486,46 @@ class WarmPool:
                          if e.lease is not None)
             return {"workers": len(self._entries), "leased": leased,
                     "max_workers": self._max, **self._stats}
+
+    # --- Cookie router compatibility aliases ---
+    def warm(self, key, worker) -> bool:
+        """Alias for register(): offer a warm worker for ``key``."""
+        return self.register(key, worker)
+
+    def stats(self) -> dict:
+        """Alias for snapshot()."""
+        return self.snapshot()
+
+    def close(self, wait=True):
+        """Alias for shutdown()."""
+        self.shutdown(wait=wait)
+
+    def release(self, lease, ok=True) -> bool:
+        """Return a Lease. ``ok=False`` = dirty worker: evict, never reuse.
+
+        Only the exact lease token is honoured; a stale or foreign lease
+        changes nothing and returns False.
+        """
+        if not isinstance(ok, bool):
+            raise ValueError("ok must be a bool")
+        if not isinstance(lease, Lease) or lease._pool is not self:
+            return False
+        key = lease._digest or self._check_key(lease.key)
+        if ok:
+            done = self.checkin(key, lease.token)
+        else:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is None or entry.lease is None or \
+                        not secrets.compare_digest(entry.lease, lease.token):
+                    return False
+                del self._entries[key]
+                self._stats["invalidated"] += 1
+                self._cond.notify_all()
+            done = True
+        if done:
+            lease._pool = None
+        return done
 
 
 def _message_bytes(message) -> int:

@@ -239,3 +239,120 @@ def test_submit_future_executor_contract():
         killed.submit(lambda: 1).result(timeout=5)
     with pytest.raises(ValueError):
         pool.submit("not callable")
+
+
+def test_prefix_key_from_raw_equality_hash_stability():
+    from dataclasses import FrozenInstanceError
+    from megacook.warm_pool import PrefixKey
+    kw = dict(tokenizer="tok1", context_version="ctx1",
+              compaction_version="c1", route="fast", repo_id="megacook")
+    a = PrefixKey.from_raw("m", "sys", "mem", [{"name": "t"}], **kw)
+    b = PrefixKey.from_raw("m", "sys", "mem", [{"name": "t"}], **kw)
+    assert a == b and hash(a) == hash(b) and a.digest() == b.digest()
+    assert a.v == 1 and a.tokenizer_version == "tok1"
+    assert {a: 1}[b] == 1  # usable as dict/lock key
+    for change in (dict(system_prompt="other"), dict(memory="other"),
+                   dict(tools=[{"name": "u"}]), dict(model="m2")):
+        args = dict(model="m", system_prompt="sys", memory="mem",
+                    tools=[{"name": "t"}])
+        args.update(change)
+        assert PrefixKey.from_raw(**args, **kw) != a
+    for field in ("tokenizer", "context_version", "compaction_version",
+                  "route", "repo_id"):
+        other = dict(kw, **{field: "changed"})
+        assert PrefixKey.from_raw("m", "sys", "mem", [{"name": "t"}],
+                                  **other) != a
+    with pytest.raises(FrozenInstanceError):
+        a.model = "x"
+    with pytest.raises(ValueError):
+        PrefixKey(system_hash="nope", tools_hash=a.tools_hash,
+                  memory_hash=a.memory_hash, model="m")
+    with pytest.raises(ValueError):
+        PrefixKey.from_raw("m", "s", tokenizer="a", tokenizer_version="b")
+
+
+def test_prefix_key_never_echoes_secrets():
+    from megacook.warm_pool import PrefixKey
+    secret = "sk-SECRET-do-not-echo"
+    k = PrefixKey.from_raw("m", f"sys {secret}", f"mem {secret}",
+                           [{"name": secret}])
+    blob = repr(k) + str(k) + k.digest()
+    assert secret not in blob
+    pool = WarmPool()
+    assert pool.warm(k, "w1")
+    assert secret not in repr(pool.stats())
+    lease = pool.try_checkout(k)
+    assert lease is not None and lease.key == k and lease.worker == "w1"
+    assert secret not in repr(lease.key)
+
+
+def test_warm_stats_close_aliases_and_dirty_release():
+    from megacook.warm_pool import PrefixKey, WarmPoolRefused
+    pool = WarmPool(max_workers=2)
+    k = PrefixKey.from_raw("m", "sys", "mem")
+    assert pool.warm(k, "dirty-worker")
+    assert pool.stats()["workers"] == 1
+    lease = pool.try_checkout(k)
+    assert lease.worker == "dirty-worker"
+    assert pool.release(lease, ok=False)  # dirty: evicted, never reused
+    assert pool.stats()["workers"] == 0
+    assert pool.stats()["invalidated"] == 1
+    assert pool.try_checkout(k) is None  # cold fallback, not the dirty one
+    assert not pool.release(lease, ok=False)  # stale lease: no-op
+    # clean release still reuses
+    assert pool.warm(k, "clean-worker")
+    lease2 = pool.try_checkout(k)
+    assert pool.release(lease2, ok=True)
+    lease3 = pool.try_checkout(k)
+    assert lease3.worker == "clean-worker"
+    assert lease3.release(ok=False)  # Lease.release honours ok too
+    assert pool.try_checkout(k) is None
+    pool.close()
+    with pytest.raises(WarmPoolRefused):
+        pool.submit(lambda: 1).result(timeout=5)
+
+
+def test_release_rejects_foreign_lease():
+    pool, other = WarmPool(), WarmPool()
+    k = key()
+    pool.register(k, "w1")
+    lease = pool.try_checkout(k)
+    assert not other.release(lease, ok=False)
+    assert pool.try_checkout(k) is None  # still leased, untouched
+    assert lease.release()
+    with pytest.raises(ValueError):
+        pool.release(lease, ok="yes")
+
+
+def test_prefix_key_from_hashes_router_never_hands_raw():
+    from megacook.warm_pool import PrefixKey
+    import hashlib
+    sh = hashlib.sha256(b"system").hexdigest()
+    th = hashlib.sha256(b"tools").hexdigest()
+    k = PrefixKey.from_hashes("m", sh, th, tokenizer_version="tok1",
+                              context_version="ctx1", compaction_version="c1",
+                              route="fast", repo_id="megacook")
+    assert k.v == 1 and k.system_hash == sh and k.tools_hash == th
+    assert k == PrefixKey(model="m", system_hash=sh, tools_hash=th,
+                          tokenizer="tok1", context_version="ctx1",
+                          compaction_version="c1", route="fast",
+                          repo_id="megacook")
+    pool = WarmPool()
+    assert pool.warm(k, "w1")
+    assert pool.try_checkout(k).worker == "w1"
+
+
+def test_lease_exit_exception_invalidates_and_close_idempotent():
+    pool = WarmPool()
+    k = key()
+    pool.warm(k, "w1")
+    with pytest.raises(RuntimeError):
+        with pool.try_checkout(k):
+            raise RuntimeError("boom")
+    assert pool.try_checkout(k) is None  # dirty worker dropped
+    assert pool.stats()["invalidated"] == 1
+    pool.warm(k, "w2")
+    with pool.try_checkout(k) as lease:
+        assert lease.worker == "w2"
+    assert pool.try_checkout(k) is not None  # clean exit checks in
+    pool.close(); pool.close()  # idempotent

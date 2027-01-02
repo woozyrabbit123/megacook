@@ -39,7 +39,7 @@ def _report(**over):
             {"name": "GROQ_API_KEY", "state": "present", "source": "environment"}]}],
         "services": [{"unit": "megacook-autoscaler.service", "installed": True,
                       "enabled": True, "active": True, "error": None}],
-        "env": {"env_file": "/home/u/.config/megacook/env"},
+        "env": {"env_file": "~/u/.config/megacook/env"},
         "zero_cost": {"paid_key_names_present": []},
     }
     report.update(over)
@@ -152,7 +152,7 @@ def test_config_keyfile_and_service_findings():
     plan = doctor_fix.plan_fixes(report)
     kinds = _kinds(plan)
     assert ("config-change", "config.toml") in kinds
-    assert ("chmod", "/home/u/.config/megacook/env") in kinds
+    assert ("chmod", "~/u/.config/megacook/env") in kinds
     unit_step = next(s for s in plan["steps"] if s["kind"] == "provision-unit")
     assert unit_step["unit"] in provision.UNITS
     assert "systemctl --user enable --now" in unit_step["action"]

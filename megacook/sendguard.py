@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass
 from email.header import decode_header
@@ -140,17 +141,81 @@ class KeyStore:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        os.chmod(self.path, 0o600)
+        os.close(self._open_store())
         with self._db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS sent_keys (
                 key TEXT PRIMARY KEY, reserved_at REAL NOT NULL)""")
 
+    def _open_store(self):
+        """Open the store fd, refusing a planted link or non-regular file.
+
+        Mirrors private_fs.open_private_lock: O_NOFOLLOW plus an fstat
+        regular-file / st_nlink == 1 check before fchmod, failing closed.
+        Following a symlink (or opening a hardlink/FIFO) would chmod and
+        write sent_keys into a foreign file and split the at-most-once
+        state across inodes, defeating duplicate-send refusal.
+        """
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.path, flags, 0o600)
+        except OSError as e:
+            raise SendGuardError(
+                f"refusing sendguard store at {self.path}: {e.strerror or e}"
+            ) from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SendGuardError(
+                    f"refusing sendguard store at {self.path}: "
+                    "not a private regular file"
+                )
+            os.fchmod(fd, 0o600)
+        except OSError as e:
+            os.close(fd)
+            raise SendGuardError(
+                f"refusing sendguard store at {self.path}: {e.strerror or e}"
+            ) from None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        db.execute("BEGIN IMMEDIATE")
-        return _Txn(db)
+        # sqlite3 reopens by name, so validate first and then confirm the
+        # path still names the same inode before BEGIN: a path swapped for
+        # a link after construction (or mid-open) is refused, not followed.
+        # The validation fd must stay open for the whole transaction:
+        # closing any fd for a file releases the process's POSIX fcntl
+        # locks on it, including sqlite's, so closing it after BEGIN
+        # IMMEDIATE would let concurrent reservers run unserialised and
+        # silently lose reported wins. _Txn closes it after db.close();
+        # the except below closes it (after db.close()) on error paths.
+        fd = self._open_store()
+        try:
+            db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            try:
+                info = os.fstat(fd)
+                try:
+                    entry = os.lstat(self.path)
+                except OSError as e:
+                    raise SendGuardError(
+                        f"refusing sendguard store at {self.path}: "
+                        f"{e.strerror or e}"
+                    ) from None
+                if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 \
+                        or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino):
+                    raise SendGuardError(
+                        f"refusing sendguard store at {self.path}: "
+                        "not a private regular file"
+                    )
+                db.execute("BEGIN IMMEDIATE")
+            except BaseException:
+                db.close()
+                raise
+        except BaseException:
+            os.close(fd)
+            raise
+        return _Txn(db, fd)
 
     def reserve(self, key: str) -> None:
         with self._db() as db:
@@ -191,8 +256,12 @@ def reserve_external_send(store_path, idempotency_key, kill_switch_path=None) ->
 
 
 class _Txn:
-    def __init__(self, db):
+    def __init__(self, db, fd=None):
         self.db = db
+        # Validation fd for the store file; kept open until after
+        # db.close() so closing it cannot drop sqlite's POSIX locks
+        # mid-transaction (see KeyStore._db).
+        self.fd = fd
 
     def __enter__(self):
         return self.db
@@ -204,7 +273,12 @@ class _Txn:
             elif self.db.in_transaction:
                 self.db.execute("ROLLBACK")
         finally:
-            self.db.close()
+            try:
+                self.db.close()
+            finally:
+                if self.fd is not None:
+                    fd, self.fd = self.fd, None
+                    os.close(fd)
         return False
 
 

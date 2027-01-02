@@ -260,6 +260,86 @@ def cmd_check(args) -> int:
     return EXIT_REFUSED if bad else EXIT_OK
 
 
+# -- nightly queue (read-only) --------------------------------------------------
+# The nightly hook consumes <home>/nightly-queue.jsonl, but nothing could list
+# what was queued (or spot a corrupt line) without running the hook.
+# queue_report() is read-only: it creates nothing, sends nothing, counts
+# corrupt lines instead of dying on the first one, and by default shows only
+# item/key names plus question length -- full question text needs --full.
+def queue_report(queue_path, *, limit=50, full=False) -> dict:
+    path = Path(queue_path).expanduser()
+    out = {"queue": str(path), "exists": path.is_file(), "entries": [],
+           "total": 0, "corrupt": 0, "truncated": False,
+           "creates_nothing": True, "sends_nothing": True}
+    if not out["exists"]:
+        return out
+    limit = max(0, min(int(limit), 1000))
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(4_000_001)
+        if len(raw) > 4_000_000:
+            out["truncated"] = True
+            raw = raw[:4_000_000]
+            # Drop the partial tail line: counting it would report a
+            # phantom corrupt entry (exit refused) for a valid queue.
+            raw = raw.rsplit(b"\n", 1)[0] if b"\n" in raw else b""
+        # Strict per-line UTF-8: the hook opens the queue as UTF-8 and
+        # dies on bad bytes, so errors="replace" would call such a line
+        # valid here while the nightly run crashes on it.
+        lines = raw.splitlines()
+    except OSError as exc:
+        raise UsageError(f"cannot read queue {path}: {exc}") from None
+    for lineno, raw_line in enumerate(lines, 1):
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            out["corrupt"] += 1
+            continue
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        try:
+            row = json.loads(text)
+        except ValueError:
+            out["corrupt"] += 1
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("question"), str) \
+                or not row["question"].strip():
+            out["corrupt"] += 1
+            continue
+        out["total"] += 1
+        if len(out["entries"]) >= limit:
+            out["truncated"] = True
+            continue
+        entry = {"line": lineno, "item": row.get("item") if isinstance(row.get("item"), str) else None,
+                 "keys": sorted(str(k) for k in row),
+                 "question_chars": len(row["question"])}
+        if full:
+            entry["question"] = row["question"]
+        out["entries"].append(entry)
+    return out
+
+
+def cmd_queue(args) -> int:
+    home = Path(args.home).expanduser() if args.home else state_home()
+    path = Path(args.queue).expanduser() if args.queue else home / "nightly-queue.jsonl"
+    out = queue_report(path, limit=args.limit, full=args.full)
+    if args.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        print(f"queue {out['queue']}: {out['total']} queued, {out['corrupt']} corrupt"
+              + ("" if out["exists"] else " (missing)"))
+        def clean(text):  # queue text is untrusted: no terminal escapes
+            return "".join(c if c.isprintable() else "?" for c in str(text))
+        for e in out["entries"]:
+            print(f"  line {e['line']}: item={clean(e['item']) if e['item'] else '-'} "
+                  f"question={e['question_chars']} chars "
+                  f"keys={','.join(clean(k) for k in e['keys'])}")
+            if args.full:
+                print(f"    {clean(e['question'])}")
+    return EXIT_REFUSED if out["corrupt"] else EXIT_OK
+
+
 # -- parser ------------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -364,6 +444,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("files", nargs="+")
     p.add_argument("--max-chars", type=int, default=MAX_PACK_CHARS)
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("queue", help="list the nightly queue read-only (sends/creates nothing)")
+    p.add_argument("--queue", help="JSONL queue (default <home>/nightly-queue.jsonl)")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--full", action="store_true", help="show full question text")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_queue)
 
     return parser
 

@@ -731,3 +731,61 @@ def test_worker_rejects_non_positive_llm_timeout():
             RemoteQueueWorker(client, node="laptop", worker_id="laptop-1",
                               llm_url="http://127.0.0.1:1/v1", llm_timeout=bad)
     assert issubclass(LlmWallClockTimeout, QueueError)
+
+
+def test_llm_wall_clock_timeout_wins_on_clean_eof_after_deadline(monkeypatch):
+    # On Python 3.11, shutting down the socket on deadline expiry surfaces as
+    # clean EOF from read1(); with a declared Content-Length this used to be
+    # reported as "llm response truncated" instead of the wall-clock timeout.
+    import megacook.remote_queue as rq
+
+    state = {}
+
+    class _Timer:
+        def __init__(self, _delay, fn):
+            state["expire"] = fn
+        def daemon(self, _v):
+            pass
+        def start(self):
+            pass
+        def cancel(self):
+            pass
+
+    class _Headers:
+        def get_all(self, name):
+            return ["1000"] if name.lower() == "content-length" else None
+
+    class _Resp:
+        headers = _Headers()
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+        def read1(self, _n):
+            return b""
+
+    class _Sock:
+        def settimeout(self, _left):
+            state["expire"]()
+        def shutdown(self, _how):
+            pass
+
+    class _Opener:
+        def open(self, _req, timeout=None):
+            live_ref[0].append(_Sock())
+            return _Resp()
+
+    sockets = []
+    live_ref = []
+    monkeypatch.setattr(rq.threading, "Timer", _Timer)
+    worker = object.__new__(rq.RemoteQueueWorker)
+    worker.llm_timeout = 0.12
+    worker.llm_token = ""
+    worker.llm_url = "http://127.0.0.1:1"
+    def _fake_opener(live):
+        live_ref.append(live)
+        live.extend(sockets)
+        return _Opener()
+    monkeypatch.setattr(worker, "_deadline_opener", _fake_opener)
+    with pytest.raises(rq.LlmWallClockTimeout):
+        worker._chat({"prompt": "hello", "model": "auto"})

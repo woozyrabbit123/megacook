@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -21,6 +24,15 @@ class BackupError(RuntimeError):
 
 SYSTEMD_MARKERS = ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET")
 TABLES = ("buckets", "minute_events", "cooldowns", "events", "state")
+# A snapshot is exactly its two manifest members.  SQLite sidecars are not
+# covered by SHA256SUMS, yet a normal sqlite open would apply a planted
+# -wal/-journal to the verified main file, so their presence refuses the
+# snapshot outright and snapshot reads use immutable connections that can
+# neither apply nor create them.
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_MANIFEST_MEMBERS = ("megacook.sqlite3", "config.toml")
+_MANIFEST_LINE = re.compile(r"^([0-9a-f]{64})  (megacook\.sqlite3|config\.toml)$")
+_MAX_MANIFEST_BYTES = 4096
 
 
 def _owned_by(path: Path, uid: int) -> bool:
@@ -79,11 +91,51 @@ def backup_dir(cfg) -> Path:
 
 
 def _regular_file(path: Path) -> bool:
-    return path.exists() and not path.is_symlink() and path.is_file()
+    """A private regular file: not a symlink, FIFO, device or hardlink.
+
+    A hardlink bypasses every symlink refusal (a config hardlinked to the
+    env file copies the secret into the snapshot; a member hardlinked to a
+    live file is not the snapshot's own bytes), so nlink must be exactly 1,
+    as in private_fs/crashlog.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _refuse_sidecars(db: Path, what: str = "backup database") -> None:
+    for suffix in _SIDECAR_SUFFIXES:
+        if os.path.lexists(f"{db}{suffix}"):
+            raise BackupError(
+                f"{what} sidecar {db}{suffix} is present; refusing bytes "
+                "that are not covered by the snapshot manifest")
+
+
+def _connect_immutable(path: Path) -> sqlite3.Connection:
+    """Read-only snapshot connection: applies no WAL, creates no sidecars."""
+    uri = Path(path).resolve().as_uri() + "?mode=ro&immutable=1"
+    return sqlite3.connect(uri, uri=True, timeout=30)
 
 
 def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # O_NONBLOCK: a FIFO swapped in after the caller's regular-file check
+    # must fail the fstat below, not hang the open forever.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupError(f"backup member {path} is not a private regular file")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
+    finally:
+        os.close(fd)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -172,20 +224,60 @@ def _write_manifest(snap: Path) -> None:
     _write_file_atomic(snap / "SHA256SUMS", "\n".join(lines) + "\n")
 
 
-def _check_manifest(snap: Path) -> None:
-    manifest = snap / "SHA256SUMS"
-    if not _regular_file(manifest):
-        raise BackupError("backup manifest is missing")
+def _read_manifest(manifest: Path) -> dict:
+    """Parse SHA256SUMS strictly: exactly the two member lines, nothing else.
+
+    Duplicate, garbage, extra-member, CRLF, non-ASCII or oversized manifests
+    fail closed with BackupError instead of being silently skipped (or, for
+    non-UTF-8 bytes, crashing list_backups with a raw UnicodeDecodeError).
+    """
+    fd = os.open(manifest, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size > _MAX_MANIFEST_BYTES):
+            raise BackupError("backup manifest is malformed")
+        raw = b""
+        while len(raw) <= _MAX_MANIFEST_BYTES:
+            chunk = os.read(fd, _MAX_MANIFEST_BYTES + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_MANIFEST_BYTES:
+        raise BackupError("backup manifest is malformed")
+    if not raw:
+        return {}
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise BackupError("backup manifest is malformed") from None
+    if "\r" in text or not text.endswith("\n"):
+        raise BackupError("backup manifest is malformed")
     expected = {}
-    for line in manifest.read_text().splitlines():
-        digest, _, name = line.partition("  ")
-        if digest and name:
-            expected[name] = digest
-    for name in ("megacook.sqlite3", "config.toml"):
-        path = snap / name
-        if not _regular_file(path):
+    for line in text[:-1].split("\n"):
+        match = _MANIFEST_LINE.match(line)
+        if not match or match.group(2) in expected:
+            raise BackupError("backup manifest is malformed")
+        expected[match.group(2)] = match.group(1)
+    return expected
+
+
+def _check_manifest(snap: Path) -> None:
+    _refuse_sidecars(snap / "megacook.sqlite3")
+    manifest = snap / "SHA256SUMS"
+    if not os.path.lexists(manifest):
+        raise BackupError("backup manifest is missing")
+    if not _regular_file(manifest):
+        raise BackupError("backup manifest is malformed")
+    for name in _MANIFEST_MEMBERS:
+        if not _regular_file(snap / name):
             raise BackupError(f"backup member {name} is missing or a symlink")
-        if expected.get(name) != _digest(path):
+    expected = _read_manifest(manifest)
+    for name in _MANIFEST_MEMBERS:
+        if expected.get(name) != _digest(snap / name):
             raise BackupError(f"backup member {name} failed integrity check")
 
 
@@ -222,15 +314,18 @@ def _is_good_snapshot(path: Path) -> bool:
     if not _regular_file(db) or db.stat().st_size <= 0 or not _regular_file(cfg):
         return False
     try:
-        conn = sqlite3.connect(db, timeout=5)
+        _refuse_sidecars(db)
+        conn = _connect_immutable(db)
         try:
             _check_db_contents(conn, db)
         finally:
             conn.close()
-        if (path / "SHA256SUMS").exists():
+        # lexists, not exists: a broken-symlink manifest is a planted
+        # manifest, not a legacy manifest-less snapshot.
+        if os.path.lexists(path / "SHA256SUMS"):
             _check_manifest(path)
         return True
-    except (BackupError, OSError, sqlite3.Error):
+    except (BackupError, OSError, sqlite3.Error, ValueError):
         return False
 
 
@@ -364,14 +459,20 @@ def backup(cfg, config_file=None, clock=time.time) -> Path:
         # last good snapshot in favour of a useless one.
         _open_checked(partial / "megacook.sqlite3").close()
         marker = state / MARKER
-        if marker.exists() and not marker.is_symlink():
+        if os.path.lexists(marker) and not marker.is_symlink():
+            if not _regular_file(marker):
+                raise BackupError(
+                    "refusing to back up a non-regular quota marker "
+                    "(hardlink, FIFO or directory)")
             _copy_file_atomic(marker, partial / MARKER)
         src_cfg = Path(config_file) if config_file else config_path()
         dest_cfg = partial / "config.toml"
-        if src_cfg.is_symlink():
-            # Never follow a config symlink onto the env file or any secret.
+        if src_cfg.is_symlink() or (src_cfg.is_file()
+                                    and not _regular_file(src_cfg)):
+            # Never follow a config symlink -- or copy a config hardlinked
+            # to the env file -- onto any secret.
             _write_file_atomic(
-                dest_cfg, "# backup refused to follow a config symlink\n")
+                dest_cfg, "# backup refused to follow a config symlink/hardlink\n")
         elif not src_cfg.is_file():
             raise BackupError(f"configuration file {src_cfg} is missing")
         else:
@@ -421,9 +522,10 @@ def _publish_snapshot(partial: Path, root: Path, stamp: str, clock) -> Path:
 
 
 def _open_checked(path: Path) -> sqlite3.Connection:
-    if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+    if not _regular_file(path) or path.stat().st_size <= 0:
         raise BackupError(f"backup database {path} is missing, empty or a symlink")
-    db = sqlite3.connect(path, timeout=30)
+    _refuse_sidecars(path)
+    db = _connect_immutable(path)
     try:
         _check_db_contents(db, path)
     except BaseException:
@@ -433,11 +535,35 @@ def _open_checked(path: Path) -> sqlite3.Connection:
 
 
 def table_rows(path: Path) -> dict:
-    db = sqlite3.connect(path)
+    _refuse_sidecars(Path(path))
+    if not _regular_file(Path(path)):
+        # _connect_immutable resolves the path, so without this a symlinked
+        # (or hardlinked/FIFO) database would be read from outside the
+        # snapshot the manifest vouched for.
+        raise BackupError(
+            f"backup database {path} is missing or not a private regular file")
     try:
-        names = [r[0] for r in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-        return {name: list(db.execute(f"SELECT * FROM {name} ORDER BY rowid")) for name in names}
+        db = _connect_immutable(Path(path))
+    except sqlite3.Error as e:
+        raise BackupError(f"backup database is unreadable: {e}") from e
+    try:
+        tables = list(db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"))
+        rows = {}
+        for name, sql in tables:
+            # Quote the identifier: a planted table name must not break (or
+            # bend) the query, and WITHOUT ROWID tables have no rowid.
+            quoted = '"' + str(name).replace('"', '""') + '"'
+            if sql and re.search(r"\)\s*WITHOUT\s+ROWID\s*$", sql, re.IGNORECASE):
+                rows[name] = sorted(db.execute(f"SELECT * FROM {quoted}"),
+                                    key=repr)
+            else:
+                rows[name] = list(db.execute(
+                    f"SELECT * FROM {quoted} ORDER BY rowid"))
+        return rows
+    except sqlite3.Error as e:
+        raise BackupError(f"backup database is unreadable: {e}") from e
     finally:
         db.close()
 
@@ -452,7 +578,7 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     src_cfg = snap / "config.toml"
     if src_db.is_symlink() or src_cfg.is_symlink():
         raise BackupError("restore refused: backup member is a symlink")
-    if (snap / "SHA256SUMS").exists() or state_dest is None:
+    if os.path.lexists(snap / "SHA256SUMS") or state_dest is None:
         _check_manifest(snap)
     db = _open_checked(src_db)
     db.close()
@@ -463,6 +589,10 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
         raise BackupError("restore refused: destination is the backup snapshot itself")
     if config_dest is not None and _resolve(config_dest) == _resolve(src_cfg):
         raise BackupError("restore refused: config destination is the backup config itself")
+    # A stale destination WAL/journal would be applied to the restored
+    # main file on next open, resurrecting pre-restore quota counters and
+    # defeating the rollback.  Refuse before touching any destination.
+    _refuse_sidecars(state / "megacook.sqlite3", "restore destination")
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
     live = state / "megacook.sqlite3"
@@ -476,6 +606,10 @@ def _restore_files(cfg, snap, config_dest=None, state_dest=None) -> Path:
     # database (itself temp-sibling + os.replace), and only then publish the
     # staged files: a failure mid-DB-, marker- or config-copy leaves every
     # pre-existing destination byte-identical.
+    if (os.path.lexists(marker_src) and not marker_src.is_symlink()
+            and not _regular_file(marker_src)):
+        raise BackupError(
+            "restore refused: backup marker is not a private regular file")
     staged: list[tuple[Path, Path]] = []
     try:
         if marker_src.exists() and not marker_src.is_symlink():
@@ -579,3 +713,101 @@ def verify(cfg, snap=None, dest_dir=None) -> dict:
     finally:
         if cleanup:
             shutil.rmtree(dest, ignore_errors=True)
+
+
+def _snapshot_size(snap: Path) -> int:
+    total = 0
+    for name in ("megacook.sqlite3", "config.toml", "SHA256SUMS", MARKER):
+        path = snap / name
+        if _regular_file(path):
+            try:
+                total += path.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def backup_status(cfg, limit=20, now=None) -> dict:
+    """Read-only inventory of good backup snapshots, newest first.
+
+    Only snapshots that pass the same integrity/manifest checks as
+    list_backups are counted, so a corrupt or partial directory is never
+    presented as a usable backup. Nothing is written or restored.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise BackupError("backup list limit must be an integer between 1 and 1000")
+    now = time.time() if now is None else now
+    snaps = list_backups(cfg)
+    entries = []
+    for snap in reversed(snaps[-limit:]):
+        match = _SNAPSHOT_NAME.match(snap.name)
+        if match:
+            mtime = datetime.strptime(
+                match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+        else:
+            try:
+                mtime = snap.stat().st_mtime
+            except OSError:
+                mtime = now
+        entries.append({
+            "name": snap.name,
+            "path": str(snap),
+            "age_seconds": max(0, int(now - mtime)),
+            "size_bytes": _snapshot_size(snap),
+            "has_manifest": _regular_file(snap / "SHA256SUMS"),
+        })
+    return {
+        "dir": str(backup_dir(cfg)),
+        "keep": cfg["backup"].get("keep"),
+        "count": len(snaps),
+        "newest": snaps[-1].name if snaps else None,
+        "oldest": snaps[0].name if snaps else None,
+        "snapshots": entries,
+    }
+
+
+def render_backup_status(status: dict) -> str:
+    if not status["count"]:
+        return f"no backups in {status['dir']} (keep={status['keep']})"
+    lines = [f"{status['count']} backup(s) in {status['dir']} (keep={status['keep']}), newest first:"]
+    for entry in status["snapshots"]:
+        manifest = "manifest" if entry["has_manifest"] else "no-manifest"
+        lines.append(
+            f"  {entry['name']}  age={entry['age_seconds']}s  "
+            f"size={entry['size_bytes']}B  {manifest}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python3 -m megacook.backup",
+        description="Inspect megacook backup snapshots (read-only).")
+    sub = ap.add_subparsers(dest="command", required=True)
+    listing = sub.add_parser("list", help="list good backup snapshots, newest first")
+    listing.add_argument("--config", default=None, help="config.toml path")
+    listing.add_argument("--dir", default=None,
+                         help="backups directory (skips config loading)")
+    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--json", action="store_true", help="print JSON")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.dir:
+            cfg = {"backup": {"dir": args.dir, "keep": None}}
+        else:
+            from .config import load
+            cfg = load(args.config)
+        status = backup_status(cfg, limit=args.limit)
+    except (BackupError, OSError, ValueError) as exc:
+        print(f"backup: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(status, indent=1, sort_keys=True))
+    else:
+        print(render_backup_status(status))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1639,6 +1639,111 @@ def snapshot(directory=None):
     }
 
 
+
+# ------------------------------------------------------------------ claims report
+MAX_CLAIMS_BYTES = 4 * 1024 * 1024
+
+def _claim_field(value, limit):
+    # Str only: str() of a planted dict/list field would repr nested
+    # material (e.g. a sig) into the report. _one_line alone leaves
+    # ESC/other control chars, so strip C0/C1/DEL for terminal safety.
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", _one_line(value, limit))
+
+def claims_report(d, *, holder=None, status=None, open_only=False,
+                  limit=50, now=None):
+    """Read-only claims list/report; brief only shows 4 open items truncated.
+
+    Never creates the directory or lock, never returns key/sig material
+    (only signed=True/False), fields capped and terminal-safe. Corrupt
+    lines are counted, not presented. Only the last MAX_CLAIMS_BYTES
+    are read; ``truncated`` says when totals cover that tail only.
+    """
+    if status is not None and status not in ("claimed", "done", "released"):
+        raise Usage(f"unknown claim status {status!r}", 2)
+    if isinstance(limit, bool):
+        raise Usage(f"invalid claims limit {limit!r}", 2)
+    try:
+        limit = max(1, min(int(limit), 500))
+    except (TypeError, ValueError, OverflowError):
+        raise Usage(f"invalid claims limit {limit!r}", 2) from None
+    now = now or _now()
+    claims, corrupt, truncated = [], 0, False
+    path = _path(d, "claims.jsonl")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:  # symlink (ELOOP), permission, not-a-directory...
+        raise Usage(f"claims.jsonl unreadable: {exc.strerror or exc}", 2) from None
+    if fd is not None:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise Usage("claims.jsonl is not a regular file", 2)
+            start = max(0, info.st_size - MAX_CLAIMS_BYTES)
+            truncated = bool(start)
+            raw = os.pread(fd, info.st_size - start, start)
+        except OSError as exc:
+            raise Usage(f"claims.jsonl unreadable: {exc.strerror or exc}",
+                        2) from None
+        finally:
+            os.close(fd)
+        lines = raw.decode("utf-8", "replace").splitlines()
+        if start:
+            lines = lines[1:]  # first line may be cut mid-record
+            corrupt += 1
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                corrupt += 1
+                continue
+            if not isinstance(entry, dict) or not isinstance(entry.get("item"), str):
+                corrupt += 1
+                continue
+            claims.append(entry)
+    counts = {}
+    for entry in claims:
+        key = entry.get("status") if entry.get("status") in (
+            "claimed", "done", "released") else "other"
+        counts[key] = counts.get(key, 0) + 1
+    open_items = _open_claims(claims, now)
+    rows = open_items if open_only else list(reversed(claims))
+    if holder:
+        rows = [r for r in rows if r.get("bot") == holder]
+    if status:
+        rows = [r for r in rows if r.get("status") == status]
+    shown = [{
+        "ts": _claim_field(r.get("ts"), 32), "bot": _claim_field(r.get("bot"), 32),
+        "item": _claim_field(r.get("item"), 160),
+        "status": _claim_field(r.get("status"), 16),
+        "note": _claim_field(r.get("note"), 200),
+        "signed": bool(r.get("sig")),
+    } for r in rows[:limit]]
+    return {"counts": counts, "total": len(claims), "open": len(open_items),
+            "corrupt_lines": corrupt, "matched": len(rows),
+            "truncated": truncated, "claims": shown}
+
+def cmd_claims(d, holder=None, status=None, open_only=False, limit=50,
+               as_json=False):
+    result = claims_report(d, holder=holder, status=status,
+                           open_only=open_only, limit=limit)
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("claims total=%d open=%d corrupt=%d counts=%s%s" % (
+            result["total"], result["open"], result["corrupt_lines"],
+            result["counts"], " truncated=tail-only" if result["truncated"] else ""))
+        for row in result["claims"]:
+            print("  %s %-8s %-9s %s %s" % (row["ts"], row["bot"],
+                  row["status"], row["item"], row["note"]))
+    return 0
+
 # ---------------------------------------------------------------- CLI
 
 def _build_parser():
@@ -1727,6 +1832,12 @@ def _build_parser():
     ap.add_argument("--on-behalf", action="store_true",
                     help="also require the token when appending a claim")
 
+    cl = sub.add_parser("claims", help="list/report claims (read-only)")
+    cl.add_argument("--holder", default=None, help="only this bot")
+    cl.add_argument("--status", choices=("claimed", "done", "released"))
+    cl.add_argument("--open-only", action="store_true")
+    cl.add_argument("--limit", type=int, default=50)
+    cl.add_argument("--json", action="store_true", dest="as_json")
     sub.add_parser("brief", help="print the 15-line summary")
     return p
 
@@ -1797,6 +1908,10 @@ def main(argv=None):
         if args.cmd == "append-signed":
             return cmd_append_signed(d, args.entry, on_behalf=args.on_behalf,
                                      bot_arg=args.bot)
+        if args.cmd == "claims":
+            return cmd_claims(d, holder=args.holder, status=args.status,
+                              open_only=args.open_only, limit=args.limit,
+                              as_json=args.as_json)
         if args.cmd == "brief":
             return cmd_brief(d, bot_arg=args.bot)
     except Usage as e:

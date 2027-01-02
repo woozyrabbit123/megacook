@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 import unicodedata
 from pathlib import Path
 
 from .sendguard import kill_switch_active
 
 PRIVATE_VALUES = {"private", "1", "true", "yes"}
+# The denylist is re-read on the request path, so its file is bounded like
+# alerts.json/crash.log: a term list larger than this is corrupt or planted,
+# and buffering it whole on every request would OOM the privacy gate.
+MAX_DENYLIST_BYTES = 1024 * 1024
 # System-wide kill switch: honoured whatever security.kill_switch_path says, so an
 # administrator can stop a user-layout router (kill switch at ~/.config/megacook).
 SYSTEM_KILL_SWITCH = "/etc/megacook/kill-switch"
@@ -451,18 +457,98 @@ def header_map(headers) -> dict:
     return {}
 
 
-def load_denylist(cfg) -> list[str]:
-    sec = cfg.get("security") or {}
-    terms = []
-    for item in sec.get("redact_denylist") or []:
-        if isinstance(item, str) and item:
-            terms.append(item)
-    path = sec.get("redact_denylist_file") or ""
-    if path:
+def _read_denylist_file(path: str) -> str:
+    """Denylist file text, refusing links, non-regular files and oversize.
+
+    Every failure is an ``OSError``: the callers on the request path
+    (``content_private``, the router) already treat that as "denylist
+    unreadable, stay private", so a non-UTF-8, planted or huge file fails
+    closed instead of crashing the privacy gate with a raw
+    ``UnicodeDecodeError`` or being buffered whole on every request.
+    """
+    try:
         p = Path(path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"denylist file {p} is missing")
-        for line in p.read_text(encoding="utf-8").splitlines():
+    except (OSError, RuntimeError, ValueError) as e:
+        raise OSError(errno.EINVAL, f"denylist file {path!r} is not a usable path") from e
+    try:
+        # O_NOFOLLOW: a planted symlink is refused, never followed to a
+        # file that was not the one checked. O_NONBLOCK: opening a FIFO
+        # cannot hang the request path before the fstat refusal below.
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise FileNotFoundError(f"denylist file {p} is missing") from None
+    except (OSError, ValueError) as e:
+        # ValueError covers an embedded NUL byte in the path.
+        raise OSError(getattr(e, "errno", None) or errno.EINVAL,
+                      f"denylist file {p} cannot be opened safely") from e
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL,
+                          f"denylist file {p} is not a private regular file")
+        if info.st_size > MAX_DENYLIST_BYTES:
+            raise OSError(errno.EFBIG,
+                          f"denylist file {p} is {info.st_size} bytes, over "
+                          f"the {MAX_DENYLIST_BYTES}-byte cap")
+        chunks = []
+        remaining = MAX_DENYLIST_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_DENYLIST_BYTES:
+        # Grew between fstat and read; the size check is not the bound.
+        raise OSError(errno.EFBIG,
+                      f"denylist file {p} exceeds the {MAX_DENYLIST_BYTES}-byte cap")
+    try:
+        # utf-8-sig: a BOM (several editors' default) must not corrupt the
+        # first term/comment; identical to utf-8 for BOM-less files and
+        # still strict on invalid bytes.
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise OSError(errno.EINVAL,
+                      f"denylist file {p} is not valid UTF-8") from e
+
+
+def load_denylist(cfg) -> list[str]:
+    """Inline + file denylist terms, longest first; ``OSError`` on any doubt.
+
+    A malformed shape must fail closed the same way an unreadable file
+    does, never crash raw (``AttributeError``/``TypeError`` escaping the
+    callers' ``OSError`` guards) or silently drop/char-split terms.
+    """
+    if not isinstance(cfg, dict):
+        raise OSError(errno.EINVAL, "denylist config is not a table")
+    sec = cfg.get("security")
+    if sec is None:
+        sec = {}
+    if not isinstance(sec, dict):
+        raise OSError(errno.EINVAL, "security config is not a table")
+    inline = sec.get("redact_denylist")
+    if inline is None:
+        inline = []
+    if not isinstance(inline, (list, tuple)):
+        raise OSError(errno.EINVAL, "security.redact_denylist must be an array of strings")
+    terms = []
+    for item in inline:
+        if not isinstance(item, str):
+            raise OSError(errno.EINVAL,
+                          "security.redact_denylist must be an array of strings")
+        if item:
+            terms.append(item)
+    path = sec.get("redact_denylist_file")
+    if path is None:
+        path = ""
+    if not isinstance(path, str):
+        raise OSError(errno.EINVAL, "security.redact_denylist_file must be a string")
+    if path:
+        for line in _read_denylist_file(path).splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
                 terms.append(line)
@@ -601,7 +687,11 @@ def redaction_patterns(custom) -> list[str]:
 
 
 def content_private(body, cfg) -> bool:
-    sec = cfg.get("security") or {}
+    if not isinstance(cfg, dict):
+        return True  # malformed config: fail closed, never crash raw
+    sec = cfg.get("security")
+    if not isinstance(sec, dict):
+        sec = {}
     if non_text_content_private(body):
         return True
     # Every outbound part counts, not just messages and tools: a value in stop,
@@ -1131,3 +1221,70 @@ def kill_switch_on(cfg) -> bool:
     # whatever security.kill_switch_path points at (e.g. the user-layout path
     # ~/.config/megacook/kill-switch), by creating /etc/megacook/kill-switch.
     return kill_switch_active(SYSTEM_KILL_SWITCH)
+
+
+# ------------------------------------------------------------------ offline preview
+MAX_PREVIEW_CHARS = 200_000
+
+def preview_redaction(text, terms=()):
+    """What the outbound guard would do to *text*, without sending anything.
+
+    Returns the private/local-only verdicts and the redacted text exactly as
+    redact_text+redaction_patterns would mask it. The original text is never
+    echoed back beyond the redacted form.
+    """
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    if len(text) > MAX_PREVIEW_CHARS:
+        raise ValueError("text too large for preview (max %d chars)" % MAX_PREVIEW_CHARS)
+    clean_terms = [t for t in (terms or ()) if isinstance(t, str) and t]
+    cfg = {"security": {"redact_denylist": clean_terms}}
+    body = {"messages": [{"role": "user", "content": text}]}
+    patterns = redaction_patterns(None)
+    redacted = redact_patterns(redact_text(text, clean_terms), patterns)
+    return {
+        "private": bool(content_private(body, cfg)),
+        "local_only": bool(local_only_private(body, cfg)),
+        "redacted": redacted,
+        "redactions": redacted.count("[REDACTED]"),
+        "changed": redacted != text,
+        "chars": len(text),
+    }
+
+def main(argv=None):
+    """python3 -m megacook.privacy [--term T]... [--file F] [--json] [TEXT...]
+
+    Exit 1 when the text classifies private, 0 when it does not, 2 on error.
+    """
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook privacy-preview",
+        description="Offline: show how text would be classified and redacted")
+    parser.add_argument("text", nargs="*", help="text to preview (default: stdin)")
+    parser.add_argument("--term", action="append", default=[],
+                        help="extra denylist term to redact (repeatable)")
+    parser.add_argument("--file", help="read text from this file instead")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.file:
+            text = Path(args.file).expanduser().read_text(encoding="utf-8")
+        elif args.text:
+            text = " ".join(args.text)
+        else:
+            text = sys.stdin.read(MAX_PREVIEW_CHARS + 1)
+        result = preview_redaction(text, terms=args.term)
+    except (OSError, ValueError) as exc:
+        print("privacy-preview: %s" % exc, file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["redacted"])
+        print("private=%s local_only=%s redactions=%d" % (
+            result["private"], result["local_only"], result["redactions"]),
+            file=sys.stderr)
+    return 1 if result["private"] else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -154,6 +154,39 @@ def default_vision_targets(router_url: str = DEFAULT_ROUTER_URL,
     return targets
 
 
+def targets_report(router_url: str = DEFAULT_ROUTER_URL,
+                   env_file=DEFAULT_ENV_FILE, *,
+                   allow_direct_gemini: bool = False,
+                   kill_switch_path=None) -> dict:
+    """Offline visual-review plan: sanitized targets, sends nothing.
+
+    ``default_vision_targets`` embeds an Authorization header for the
+    direct-Gemini target; this report strips headers entirely and shows
+    only name/via/model/host, the kill-switch state, the direct-Gemini
+    refusal verdict, and credential env names present/absent (no values).
+    """
+    from urllib.parse import urlsplit
+    targets = []
+    for target in default_vision_targets(
+            router_url, env_file, allow_direct_gemini=allow_direct_gemini,
+            kill_switch_path=kill_switch_path):
+        targets.append({
+            "name": target.get("name"),
+            "via": target.get("via"),
+            "model": target.get("model"),
+            "host": urlsplit(str(target.get("url") or "")).hostname,
+        })
+    return {
+        "targets": targets,
+        "kill_switch_on": _kill_switch_on(kill_switch_path),
+        "direct_gemini_refusal": _direct_gemini_refusal(
+            allow_direct_gemini=allow_direct_gemini,
+            kill_switch_path=kill_switch_path),
+        "env": {"GEMINI_API_KEY": "present" if _secret("GEMINI_API_KEY", env_file)
+                else "absent"},
+    }
+
+
 # ---------------------------------------------------------------------------
 # Model calls
 # ---------------------------------------------------------------------------

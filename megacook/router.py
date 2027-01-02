@@ -14,7 +14,7 @@ import urllib.request
 
 from .cache import (
     Inflight, ResponseCache, cache_key, cache_opt_out, completion_to_events,
-    continuation_suffix, events_to_completion, stream_text_and_flags,
+    continuation_suffix, dumps_utf8, events_to_completion, stream_text_and_flags,
 )
 from .context import (
     MAX_TOKEN_COUNT, compact_messages, estimate_message_tokens,
@@ -37,7 +37,7 @@ from .structured import (
     model_lacks, previous_content, repair_work, required_capabilities,
     validate_completion,
 )
-from .config import load as load_config, provider_allowed, state_dir
+from .config import ENV_NAME, load as load_config, provider_allowed, state_dir
 from .store import PRIORITIES, model_key
 from .opencode_workers import DeadLetterError, dead_letter_path, read_dead_letter
 from .untrusted import wrap_tool_messages
@@ -465,7 +465,7 @@ def event_usage(event):
 def task_hash(body):
     """Stable hash of a client request for repeated-call detection (ignores stream fields)."""
     probe = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
-    encoded = json.dumps(probe, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    encoded = dumps_utf8(probe, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
@@ -534,9 +534,9 @@ def prefix_fingerprint(body):
         else:
             break
     tools = body.get("tools") if isinstance(body.get("tools"), list) else []
-    raw = json.dumps({"system": head, "tools": tools}, ensure_ascii=False)
-    canonical = json.dumps({"system": head, "tools": tools}, sort_keys=True,
-                           ensure_ascii=False, separators=(",", ":"))
+    raw = dumps_utf8({"system": head, "tools": tools})
+    canonical = dumps_utf8({"system": head, "tools": tools}, sort_keys=True,
+                           separators=(",", ":"))
     text = json.dumps(head, ensure_ascii=False)
     volatile = []
     if TIMESTAMP_RE.search(text):
@@ -545,8 +545,8 @@ def prefix_fingerprint(body):
         volatile.append("system_uuid")
     names = [(t.get("function", {}).get("name") if isinstance(t.get("function"), dict) else None)
              if isinstance(t, dict) else None for t in tools]
-    return {"hash": hashlib.sha256(raw.encode()).hexdigest()[:24],
-            "canonical": hashlib.sha256(canonical.encode()).hexdigest()[:24],
+    return {"hash": hashlib.sha256(raw).hexdigest()[:24],
+            "canonical": hashlib.sha256(canonical).hexdigest()[:24],
             "tool_names": names, "volatile": volatile}
 
 
@@ -836,9 +836,9 @@ class ManagedStream:
         suffix = continuation_suffix(text, cont_text)
         suffix_events = []
         if suffix:
-            suffix_events.append(b"data: " + json.dumps({"choices": [{
+            suffix_events.append(b"data: " + dumps_utf8({"choices": [{
                 "index": 0, "delta": {"content": suffix},
-                "finish_reason": "stop"}]}, ensure_ascii=False).encode() + b"\n\n")
+                "finish_reason": "stop"}]}) + b"\n\n")
         usage = None
         for event in cont_events:
             obj, _ = parse_sse_obj(event)
@@ -1391,7 +1391,7 @@ class Router:
             output = max(output, min(floor, cap))
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = output
-        encoded = json.dumps(payload, ensure_ascii=False).encode()
+        encoded = dumps_utf8(payload)
         if m.get("max_request_bytes") and len(encoded) > m["max_request_bytes"]:
             return None
         neurons = 0
@@ -2883,9 +2883,9 @@ def opencode_session_id(body, session=None, task_id=None) -> str:
         return task_id
     messages = body.get("messages") if isinstance(body, dict) else None
     head = messages[0] if isinstance(messages, list) and messages and isinstance(messages[0], dict) else {}
-    seed = json.dumps({"role": head.get("role"), "content": head.get("content")},
-                      ensure_ascii=False, sort_keys=True, default=str)
-    return "megacook-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+    seed = dumps_utf8({"role": head.get("role"), "content": head.get("content")},
+                      sort_keys=True, default=str)
+    return "megacook-" + hashlib.sha256(seed).hexdigest()[:24]
 
 
 class RoutedModelError(UpstreamError):
@@ -2971,3 +2971,99 @@ def remaining_capacity(cfg, store, env=None):
             factor = min(1.0, a["pacing_minutes"] * 60.0 / seconds_left)
         pools.append({"provider": provider, "remaining": int(remaining), "pacing_factor": factor})
     return pools
+
+
+# -- offline model inventory ----------------------------------------------------
+# Router.models()/list_models() need a Store (and constructing a Router loads
+# the persistent cache), and they silently drop every unusable lane, so
+# "why is model X not listed?" had no offline answer. offline_models()
+# explains every configured provider/model from config + env presence only:
+# no Store, no cache, no network, and no credential value is ever returned
+# (env var names and a present/absent boolean only).
+def offline_models(cfg, env=None) -> dict:
+    cfg = cfg if isinstance(cfg, dict) else {}
+    providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    env = {} if env is None else env
+    rows, usable = [], 0
+    for name in sorted(providers, key=str):
+        p = providers[name] if isinstance(providers[name], dict) else {}
+        allowed = provider_allowed(str(name), providers)
+        anonymous = p.get("anonymous") is True
+        # Mirror credentials() exactly, or "usable" here disagrees with
+        # Router.models(): cloudflare also needs a valid account id, and a
+        # key containing CR/LF is rejected there. Only echo a value that is
+        # actually an env var name -- a secret pasted into api_key_env by
+        # mistake must never be printed back as "credential_env".
+        def _env_name(value):
+            return value if isinstance(value, str) and ENV_NAME.fullmatch(value) else None
+
+        env_name = _env_name(p.get("api_key_env"))
+        account_env = _env_name(p.get("account_id_env"))
+        key = str(env.get(env_name) or "").strip() if env_name else ""
+        credential_present = anonymous or bool(
+            key and "\r" not in key and "\n" not in key)
+        # credentials() checks the cloudflare account before the anonymous
+        # sentinel, so even an anonymous cloudflare lane needs a valid
+        # account id to be listed by Router.models().
+        if credential_present and str(name) == "cloudflare":
+            account = str(env.get(account_env) or "").strip() if account_env else ""
+            credential_present = bool(re.fullmatch(r"[A-Za-z0-9_-]+", account))
+        models = p.get("models") if isinstance(p.get("models"), list) else []
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            reasons = []
+            if not p.get("enabled", True):
+                reasons.append("provider-disabled")
+            if not m.get("enabled", True):
+                reasons.append("model-disabled")
+            if not allowed:
+                reasons.append("provider-not-on-free-allowlist")
+            if m.get("paid") is True:
+                reasons.append("paid")
+            if m.get("free") is not True:
+                reasons.append("not-marked-free")
+            else:
+                try:
+                    check_free(str(name), m, extra=providers)
+                except Exception:  # ConfigError: not an allowlisted free id
+                    if allowed:
+                        reasons.append("not-an-allowlisted-free-model")
+            if not credential_present:
+                reasons.append("credential-env-missing")
+            ok = not reasons
+            usable += int(ok)
+            rows.append({
+                "provider": str(name), "model": m.get("id"),
+                "key": f"{name}/{m.get('id')}", "usable": ok,
+                "reasons": reasons, "anonymous": anonymous,
+                "credential_env": env_name,
+                "account_id_env": account_env if str(name) == "cloudflare" else None,
+                "credential_present": credential_present,
+                "training": m.get("training") is True,
+                "free": m.get("free") is True,
+            })
+    return {"models": rows, "configured": len(rows), "usable": usable,
+            "aliases": ["auto"], "network_used": False, "spends_nothing": True}
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.router models [--config PATH]`` (offline)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.router")
+    sub = parser.add_subparsers(dest="command", required=True)
+    md = sub.add_parser("models", help="offline model inventory with exclusion reasons")
+    md.add_argument("--config", default=None)
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except Exception as exc:
+        print(f"router models: {exc}")
+        return 2
+    print(json.dumps(offline_models(cfg, env_with_file()), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

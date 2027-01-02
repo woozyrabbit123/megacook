@@ -460,3 +460,100 @@ def deliver_and_read(tab, prompt: str, marker: str, end_marker: str | None = Non
     result = read_answer(tab, marker, end_marker, timeout=answer_timeout, poll=poll,
                          sleep=sleep, clock=clock)
     return {**submitted, **result}
+
+
+# -- offline extraction preview ---------------------------------------------------
+# Operators debugging a stuck consult previously had to attach to a live tab (or
+# re-send) to learn what the reader would extract.  preview_extraction answers
+# that from captured conversation text alone: pure, no tab, no sends, no writes.
+
+PREVIEW_MAX_INPUT_CHARS = 200_000
+PREVIEW_MAX_EXCERPT_CHARS = 8_000
+PREVIEW_DEFAULT_EXCERPT_CHARS = 2_000
+_PREVIEW_MAX_MARKER_CHARS = 1_024
+_PREVIEW_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+
+
+def _preview_result(status: str, **overrides) -> dict:
+    base = {"status": status, "slice_found": False, "slice_via": None,
+            "looks_like_answer": False, "labels_present": [],
+            "labels_missing": list(_LABELS), "has_confidence": False,
+            "done_signal": False, "raw_chars": 0, "scanned_chars": 0,
+            "input_truncated": False, "cleaned_chars": 0, "line_count": 0,
+            "excerpt": "", "excerpt_truncated": False}
+    base.update(overrides)
+    return base
+
+
+def preview_extraction(body, marker: str | None = None,
+                       end_marker: str | None = None, *,
+                       max_chars: int = PREVIEW_DEFAULT_EXCERPT_CHARS) -> dict:
+    """Preview what :func:`read_answer` would extract from captured text, offline.
+
+    ``body`` is conversation text with composer text already subtracted (the
+    same text ``slice_js`` sees).  Slicing mirrors ``slice_js`` precedence
+    exactly -- end marker, then ``MECHANISM:``, then marker -- so the preview
+    cannot promise an extraction the live reader would not make.  The result
+    never echoes the prompt before the slice or the marker/end-marker strings
+    themselves (an answer quoting them gets ``[marker]``), strips terminal and
+    bidi control characters from the excerpt, and is bounded: input is scanned
+    from the tail (latest answer wins, matching ``lastIndexOf``) and the
+    excerpt is capped.  Non-string input or an oversized marker fails closed
+    as ``invalid-input`` rather than raising into an operator loop.
+    """
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise TypeError("max_chars must be an int")
+    max_chars = max(0, min(max_chars, PREVIEW_MAX_EXCERPT_CHARS))
+    for m in (marker, end_marker):
+        if m is not None and (not isinstance(m, str)
+                              or len(m) > _PREVIEW_MAX_MARKER_CHARS):
+            return _preview_result("invalid-input")
+    if not isinstance(body, str):
+        return _preview_result("invalid-input")
+    if not body:
+        return _preview_result("empty")
+    raw_chars = len(body)
+    scanned = body[-PREVIEW_MAX_INPUT_CHARS:]
+    input_truncated = len(scanned) < raw_chars
+
+    # Mirror slice_js: end marker first, then MECHANISM:, then the marker.
+    # Empty markers are treated as absent -- "" would match everywhere and
+    # leak the whole body (prompt included) into the excerpt.
+    sliced: str | None = None
+    via: str | None = None
+    if end_marker:
+        j = scanned.rfind(end_marker)
+        if j >= 0:
+            sliced, via = scanned[j + len(end_marker):], "end-marker"
+    if sliced is None:
+        mi = scanned.rfind("MECHANISM:")
+        if mi >= 0:
+            sliced, via = scanned[mi:], "mechanism"
+    if sliced is None and marker:
+        i = scanned.rfind(marker)
+        if i >= 0:
+            sliced, via = scanned[i + len(marker):], "marker"
+    if sliced is None:
+        return _preview_result("no-slice", raw_chars=raw_chars,
+                               scanned_chars=len(scanned),
+                               input_truncated=input_truncated)
+
+    cleaned = clean_answer(sliced)
+    for m in (marker, end_marker):
+        if m:
+            cleaned = cleaned.replace(m, "[marker]")
+    cleaned = _PREVIEW_CONTROL_RE.sub("", cleaned)
+    looks = _looks_like_answer(cleaned)
+    present = [lab for lab in _LABELS if lab in cleaned]
+    return _preview_result(
+        "would-answer" if looks else "would-wait",
+        slice_found=True, slice_via=via, looks_like_answer=looks,
+        labels_present=present,
+        labels_missing=[lab for lab in _LABELS if lab not in present],
+        has_confidence="CONFIDENCE" in cleaned.upper(),
+        done_signal=bool(_DONE_SIGNAL_RE.search(sliced)),
+        raw_chars=raw_chars, scanned_chars=len(scanned),
+        input_truncated=input_truncated, cleaned_chars=len(cleaned),
+        line_count=cleaned.count("\n") + 1 if cleaned else 0,
+        excerpt=cleaned[:max_chars],
+        excerpt_truncated=len(cleaned) > max_chars)

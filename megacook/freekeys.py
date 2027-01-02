@@ -201,5 +201,48 @@ def render_install_hint(stream=None, dry_run: bool = False, no_start: bool = Fal
     return tuple(render_guide().splitlines())
 
 
+
+def export_guide(fmt: str = "json") -> str:
+    """Export the free-key guide as json/markdown/env-template.
+
+    Names and constant signup URLs only -- never a key value. The env
+    template has empty values, ready to paste into the key file.
+    """
+    validate_guide()
+    if fmt == "json":
+        import json
+        return json.dumps([{
+            "provider": item.provider, "env": item.env,
+            "account_env": item.account_env or None,
+            "label": item.label, "signup": item.signup,
+        } for item in FREE_KEY_GUIDE], indent=2)
+    if fmt == "markdown":
+        lines = ["| Provider | Env var | Signup |", "| --- | --- | --- |"]
+        for item in FREE_KEY_GUIDE:
+            env = item.env if not item.account_env else f"{item.env} + {item.account_env}"
+            label = item.label.replace("|", "\\|")
+            lines.append(f"| {item.provider} | `{env}` | [{label}]({item.signup}) |")
+        return "\n".join(lines)
+    if fmt == "env":
+        lines = ["# megacook free keys: fill in values, keep this file private (0600)"]
+        for item in FREE_KEY_GUIDE:
+            lines.append(f"# {item.label} - {item.signup}")
+            lines.append(f"{item.env}=")
+            if item.account_env:
+                lines.append(f"{item.account_env}=")
+        return "\n".join(lines)
+    raise ValueError(f"unknown export format {fmt!r}; want json, markdown or env")
+
+def main(argv=None) -> int:
+    """python3 -m megacook.freekeys [--format text|json|markdown|env]"""
+    import argparse
+    parser = argparse.ArgumentParser(prog="megacook freekeys",
+        description="Offline free-key guide (names only, no values)")
+    parser.add_argument("--format", default="text",
+                        choices=("text", "json", "markdown", "env"))
+    args = parser.parse_args(argv)
+    print(render_guide() if args.format == "text" else export_guide(args.format))
+    return 0
+
 if __name__ == "__main__":
-    print(render_guide())
+    raise SystemExit(main())

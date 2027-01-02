@@ -425,3 +425,88 @@ def daily_line(rows: list[dict] | None = None,
         best = "; ".join(str(x) for x in best)
     return (f"jarvis-consult: {info['consults']} consults, {info['hits']} verified hits; "
             f"best win: {best or 'none'}; per-chatbot hit rate: {per}")
+
+
+def pending_outcomes(rows: list[dict] | None = None,
+                     path: Path | str | None = None, *,
+                     now: float | None = None,
+                     older_than_days: float = 7.0,
+                     limit: int = 50) -> dict:
+    """Consults still awaiting an outcome, oldest first: the follow-up queue.
+
+    A consult is recorded ``unresolved`` and only leaves that state when
+    ``record_outcome`` verifies/rejects it, so unresolved rows are work
+    owed -- but nothing listed them, and hit rates silently treat a stale
+    unresolved consult the same as yesterday's.  This reports pending
+    counts by age bucket and per surface, plus the oldest ``limit`` rows
+    (id/item/surfaces only; question and note text are never echoed).
+    Rows whose timestamp does not parse are counted separately, never
+    guessed at; future timestamps are counted, not aged negative.
+    Read-only: rows are validated exactly as for hit_rates/summary.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= 1000:
+        raise UsageError("pending limit must be an integer in 1..1000")
+    if isinstance(older_than_days, bool) \
+            or not isinstance(older_than_days, (int, float)) \
+            or not math.isfinite(float(older_than_days)) \
+            or not 0 <= float(older_than_days) <= 3650:
+        raise UsageError("older_than_days must be a finite number in 0..3650")
+    stamp = _timestamp(now)
+    validated = _validated_rows(rows, path)
+    buckets = {"under_1d": 0, "1_to_7d": 0, "7_to_30d": 0, "over_30d": 0,
+               "future": 0, "bad_timestamp": 0}
+    per_surface: dict[str, int] = {}
+    pending: list[dict] = []
+    stale = 0
+    for row in validated:
+        if row["result"] != "unresolved":
+            continue
+        for surface in row["surfaces"]:
+            name = surface["name"][:80]
+            per_surface[name] = per_surface.get(name, 0) + 1
+        try:
+            when = datetime.strptime(
+                row["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc).timestamp()
+        except (ValueError, OverflowError, OSError):
+            buckets["bad_timestamp"] += 1
+            age_days = None
+        else:
+            age_days = (stamp - when) / 86400.0
+            if age_days < 0:
+                buckets["future"] += 1
+            elif age_days < 1:
+                buckets["under_1d"] += 1
+            elif age_days < 7:
+                buckets["1_to_7d"] += 1
+            elif age_days < 30:
+                buckets["7_to_30d"] += 1
+            else:
+                buckets["over_30d"] += 1
+            if age_days >= float(older_than_days):
+                stale += 1
+        pending.append({
+            "id": "".join(c if c.isprintable() else "?"
+                          for c in row["id"])[:80],
+            "item": "".join(c if c.isprintable() else "?"
+                            for c in row["item"])[:120],
+            "ts": row["ts"] if age_days is not None else None,
+            "age_days": round(age_days, 2) if age_days is not None else None,
+            "surfaces": [s["name"][:80] for s in row["surfaces"]],
+            "rounds": row["rounds"],
+            "_sort": age_days if age_days is not None else -1e18,
+        })
+    pending.sort(key=lambda r: (-r["_sort"], r["id"]))
+    listed = [{k: v for k, v in row.items() if k != "_sort"}
+              for row in pending[:limit]]
+    return {
+        "pending": len(pending),
+        "stale": stale,
+        "older_than_days": float(older_than_days),
+        "buckets": buckets,
+        "per_surface": dict(sorted(per_surface.items(),
+                                   key=lambda kv: (-kv[1], kv[0]))),
+        "oldest": listed,
+        "truncated": len(pending) > limit,
+    }

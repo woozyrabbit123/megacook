@@ -415,3 +415,138 @@ def render_dag_md(tasks: list[dict], waves: list[list[str]]) -> str:
         lines.append(f"| {t['id']} | {title} | {files} | {deps} | `{t['test']}` | {acc} | "
                      f"{'yes' if t.get('hard') else 'no'} |")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Schedule analysis
+# ---------------------------------------------------------------------------
+
+_MAX_SCHEDULE_TASKS = 2000
+
+
+def schedule_report(tasks: list[dict], limit: int = 20) -> dict:
+    """Why a build takes as many waves as it does, and what to split first.
+
+    ``parallel_waves`` gives the partition; this explains it: the critical
+    path (longest dependency chain, so no schedule can beat it), each
+    task's dependency depth vs its actual wave (the difference is delay
+    caused purely by file conflicts), the widest wave, bottleneck tasks
+    ranked by transitive dependents (delaying one delays all of those),
+    and exact-file hotspots shared by several tasks.  Pure and read-only;
+    malformed input (duplicate/unknown/self dependencies, cycles, absurd
+    sizes) raises ``VibeError`` instead of producing a plausible report.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= 1000:
+        raise VibeError("schedule report limit must be an integer in 1..1000")
+    if not isinstance(tasks, list) or not tasks \
+            or len(tasks) > _MAX_SCHEDULE_TASKS:
+        raise VibeError(
+            f"schedule report needs 1..{_MAX_SCHEDULE_TASKS} tasks")
+    by_id: dict[str, dict] = {}
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise VibeError("schedule report tasks must be objects")
+        tid = task.get("id")
+        if not isinstance(tid, str) or not TASK_ID_RE.match(tid):
+            raise VibeError("schedule report task id is invalid")
+        if tid in by_id:
+            raise VibeError(f"duplicate task id {tid}")
+        deps = task.get("depends_on") or []
+        files = task.get("files") or []
+        if not isinstance(deps, list) or not isinstance(files, list) \
+                or len(deps) > _MAX_SCHEDULE_TASKS or len(files) > 1000 \
+                or not all(isinstance(d, str) for d in deps) \
+                or not all(isinstance(f, str) and len(f) <= 512 for f in files):
+            raise VibeError(f"task {tid}: depends_on/files are malformed")
+        if tid in deps:
+            raise VibeError(f"task {tid} depends on itself")
+        by_id[tid] = {"id": tid, "depends_on": sorted(set(deps)),
+                      "files": list(dict.fromkeys(files))}
+    for tid, task in by_id.items():
+        unknown = [d for d in task["depends_on"] if d not in by_id]
+        if unknown:
+            raise VibeError(f"task {tid} depends on unknown task(s)")
+    clean = [by_id[tid] for tid in sorted(by_id)]
+    waves = parallel_waves(clean)  # raises VibeError on a cycle
+    wave_of = {tid: i for i, wave in enumerate(waves) for tid in wave}
+
+    # Dependency depth + critical path (ties break on smallest id).
+    depth: dict[str, int] = {}
+    predecessor: dict[str, str | None] = {}
+
+    # Iterative in wave order (dependencies sit in earlier waves): a deep
+    # chain must not hit the recursion limit.
+    for wave in waves:
+        for tid in wave:
+            deps = by_id[tid]["depends_on"]
+            if deps:
+                best = min(deps, key=lambda d: (-depth[d], d))
+                depth[tid] = depth[best] + 1
+                predecessor[tid] = best
+            else:
+                depth[tid] = 1
+                predecessor[tid] = None
+    end = min(by_id, key=lambda t: (-depth[t], t))
+    critical_path = []
+    cursor: str | None = end
+    while cursor is not None:
+        critical_path.append(cursor)
+        cursor = predecessor[cursor]
+    critical_path.reverse()
+
+    # Transitive dependents via bitsets over the sorted id index.
+    index = {tid: i for i, tid in enumerate(sorted(by_id))}
+    children: dict[str, list[str]] = {tid: [] for tid in by_id}
+    for tid, task in by_id.items():
+        for dep in task["depends_on"]:
+            children[dep].append(tid)
+    dependents: dict[str, int] = {}
+
+    for wave in reversed(waves):
+        for tid in wave:
+            bits = 0
+            for child in children[tid]:
+                bits |= (1 << index[child]) | dependents[child]
+            dependents[tid] = bits
+    bottlenecks = sorted(
+        ({"id": tid, "transitive_dependents": dependents[tid].bit_count(),
+          "depth": depth[tid], "wave": wave_of[tid] + 1}
+         for tid in by_id),
+        key=lambda r: (-r["transitive_dependents"], -r["depth"], r["id"]),
+    )[:limit]
+
+    file_tasks: dict[str, list[str]] = {}
+    for tid in sorted(by_id):
+        for path in by_id[tid]["files"]:
+            file_tasks.setdefault(path, []).append(tid)
+    hotspots = sorted(
+        ({"file": path, "tasks": tids} for path, tids in file_tasks.items()
+         if len(tids) > 1),
+        key=lambda r: (-len(r["tasks"]), r["file"]),
+    )[:limit]
+
+    delayed = sorted(
+        ({"id": tid, "depth": depth[tid], "wave": wave_of[tid] + 1,
+          "conflict_delay_waves": wave_of[tid] - (depth[tid] - 1)}
+         for tid in by_id if wave_of[tid] > depth[tid] - 1),
+        key=lambda r: (-r["conflict_delay_waves"], r["id"]),
+    )[:limit]
+    return {
+        "tasks": len(by_id),
+        "waves": len(waves),
+        "wave_sizes": [len(wave) for wave in waves],
+        "max_parallelism": max(len(wave) for wave in waves),
+        "critical_path": critical_path,
+        "critical_path_length": len(critical_path),
+        "conflict_delayed": delayed,
+        "bottlenecks": bottlenecks,
+        "file_hotspots": hotspots,
+        "summary": (
+            f"{len(by_id)} tasks in {len(waves)} waves "
+            f"(max {max(len(wave) for wave in waves)} parallel); "
+            f"critical path {len(critical_path)}: "
+            + " -> ".join(critical_path)
+            + (f"; {len(delayed)} task(s) delayed by file conflicts"
+               if delayed else "; no file-conflict delay")),
+    }

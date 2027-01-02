@@ -41,6 +41,7 @@ import os
 import re
 import shutil
 import stat
+import stat as _stat
 import subprocess
 import tempfile
 import threading
@@ -523,6 +524,232 @@ def build_status(plan_dir) -> dict:
         "report": str(plan / REPORT_NAME) if (plan / REPORT_NAME).is_file() else None,
         "updated_at": (state or {}).get("updated_at"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Acceptance gate
+# ---------------------------------------------------------------------------
+# A status view says what a build *claims*; the gate decides whether a saved
+# build may be promoted.  It re-verifies build-report.json and
+# build-state.json against the current spec/DAG and fails closed on any
+# inconsistency (stale spec, missing/extra checks or tasks, a check marked
+# ok whose test rc is non-zero, truthy-but-not-True flags, duplicate JSON
+# keys, symlinked or oversized artifacts, branch/commit disagreement).
+# It never echoes report payloads (statements, test output) into the verdict.
+
+_GATE_MAX_BYTES = 5 * 1024 * 1024
+_GATE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_GATE_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def _gate_id(value) -> str:
+    return value if isinstance(value, str) and _GATE_ID_RE.match(value) else "<invalid id>"
+
+
+def _gate_json(path: Path, name: str, reasons: list[str]) -> dict | None:
+    """Load a gate artifact: regular file only, no symlink, bounded, no dup keys."""
+    try:
+        # O_NONBLOCK: a planted FIFO must not hang the gate.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        reasons.append(f"{name} is missing")
+        return None
+    except OSError as e:
+        # ELOOP from O_NOFOLLOW: the artifact is a symlink.
+        reasons.append(f"{name} is a symlink; refusing to follow it"
+                       if path.is_symlink() else f"{name} is unreadable: {e.strerror or e}")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > _GATE_MAX_BYTES:
+            reasons.append(f"{name} is too large or not a regular file")
+            return None
+        chunks, remaining = [], _GATE_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as e:
+        reasons.append(f"{name} is unreadable: {e.strerror or e}")
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > _GATE_MAX_BYTES:
+        reasons.append(f"{name} is too large")
+        return None
+
+    def no_dups(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dups)
+    except (ValueError, UnicodeDecodeError) as e:
+        reasons.append(f"{name} is unreadable JSON: {str(e)[:200]}")
+        return None
+    if not isinstance(data, dict):
+        reasons.append(f"{name} must be a JSON object")
+        return None
+    return data
+
+
+def _gate_tasks(rows, task_ids: list[str], source: str, reasons: list[str]) -> list[str]:
+    """Task ids (from the DAG) not shown completed in ``rows``; records reasons."""
+    if not isinstance(rows, dict):
+        reasons.append(f"{source}: tasks must be an object")
+        return list(task_ids)
+    extras = sorted(set(rows) - set(task_ids))
+    for extra in extras[:20]:  # bounded: a crafted artifact may name 100k
+        reasons.append(f"{source}: unknown task {_gate_id(extra)}")
+    if len(extras) > 20:
+        reasons.append(f"{source}: {len(extras) - 20} more unknown tasks")
+    incomplete = []
+    for tid in task_ids:
+        row = rows.get(tid)
+        if not isinstance(row, dict) or row.get("status") != "completed":
+            incomplete.append(tid)
+            reasons.append(f"{source}: task {tid} is not completed")
+    return incomplete
+
+
+def acceptance_gate(plan_dir) -> dict:
+    """Fail-closed pass/fail verdict for promoting a saved vibe build.
+
+    Returns ``ok``/``verdict`` plus bounded ``reasons``; never raises for a
+    bad plan/report/state -- every problem becomes a reason.  ``ok`` is True
+    only when the plan still validates, report and state both say "passed"
+    and agree on branch/base commit, every DAG task is completed in both,
+    and every acceptance check in the current spec is present with its exact
+    statement and mapped tests, each test ``ok is True`` with ``rc == 0``.
+    """
+    plan = Path(plan_dir).expanduser()
+    reasons: list[str] = []
+    gate = {"ok": False, "verdict": "fail", "plan_dir": str(plan), "title": None,
+            "branch": None, "integration_commit": None,
+            "checks": {"total": 0, "passed": 0, "failed": []},
+            "tasks": {"total": 0, "completed": 0, "incomplete": []},
+            "reasons": reasons}
+    try:
+        spec, tasks, waves = load_plan(plan)
+    except Exception as e:  # invalid plan: a reason, not a crash
+        reasons.append("invalid vibe plan: " + "".join(
+            c if c.isprintable() else "?" for c in str(e))[:300])
+        return gate
+    title = spec.get("title")
+    gate["title"] = "".join(c for c in title if c.isprintable())[:200] \
+        if isinstance(title, str) else None
+    task_ids = [t["id"] for t in tasks]
+    checks_spec = {ac["id"]: ac for ac in spec.get("acceptance") or []}
+    gate["tasks"]["total"] = len(task_ids)
+    gate["checks"]["total"] = len(checks_spec)
+    if not task_ids or not checks_spec:
+        reasons.append("plan has no tasks or no acceptance checks")
+
+    report = _gate_json(plan / REPORT_NAME, REPORT_NAME, reasons)
+    state = _gate_json(plan / STATE_NAME, STATE_NAME, reasons)
+    if report is None:
+        gate["tasks"]["incomplete"] = list(task_ids)
+        gate["checks"]["failed"] = sorted(checks_spec)
+        return gate
+
+    if report.get("status") != "passed":
+        reasons.append(f"{REPORT_NAME}: status is not 'passed'")
+    branch = report.get("branch")
+    if not isinstance(branch, str) or len(branch) > 255 \
+            or branch in ("main", "master") \
+            or not _valid_branch(branch):
+        reasons.append(f"{REPORT_NAME}: branch is missing, protected or invalid")
+    else:
+        gate["branch"] = branch
+    for field in ("base_commit", "integration_commit"):
+        value = report.get(field)
+        if not isinstance(value, str) or not _GATE_SHA_RE.match(value):
+            reasons.append(f"{REPORT_NAME}: {field} is not a commit id")
+        elif field == "integration_commit":
+            gate["integration_commit"] = value
+    finished = report.get("finished_at")
+    try:
+        parsed = datetime.fromisoformat(finished) if isinstance(finished, str) else None
+        if parsed is None or parsed.tzinfo is None:
+            raise ValueError
+    except ValueError:
+        reasons.append(f"{REPORT_NAME}: finished_at is not an aware ISO timestamp")
+    if report.get("waves") != waves:
+        reasons.append(f"{REPORT_NAME}: waves differ from the current DAG")
+
+    incomplete = _gate_tasks(report.get("tasks"), task_ids, REPORT_NAME, reasons)
+    gate["tasks"]["incomplete"] = incomplete
+    gate["tasks"]["completed"] = len(task_ids) - len(incomplete)
+
+    acceptance = report.get("acceptance")
+    failed: list[str] = []
+    if not isinstance(acceptance, dict):
+        reasons.append(f"{REPORT_NAME}: acceptance must be an object")
+        failed = sorted(checks_spec)
+    else:
+        extras = sorted(set(acceptance) - set(checks_spec))
+        for extra in extras[:20]:
+            reasons.append(f"{REPORT_NAME}: unknown acceptance check {_gate_id(extra)}")
+            failed.append(_gate_id(extra))
+        if len(extras) > 20:
+            reasons.append(f"{REPORT_NAME}: {len(extras) - 20} more "
+                           "unknown acceptance checks")
+            failed.append("<invalid id>")
+        for ac_id, ac in checks_spec.items():
+            row = acceptance.get(ac_id)
+            ok = isinstance(row, dict) and row.get("ok") is True \
+                and row.get("statement") == ac.get("statement")
+            tests = row.get("tests") if isinstance(row, dict) else None
+            # A check mapping to zero tests passes vacuously in the build
+            # (all() of nothing); the gate requires actual test evidence.
+            if not ac.get("tests") or not isinstance(tests, dict) \
+                    or set(tests) != set(ac.get("tests") or []):
+                ok = False
+            else:
+                for test_id in ac.get("tests") or []:
+                    trow = tests.get(test_id)
+                    if not isinstance(trow, dict) or trow.get("ok") is not True \
+                            or type(trow.get("rc")) is not int or trow.get("rc") != 0:
+                        ok = False
+            if not ok:
+                failed.append(ac_id)
+                reasons.append(f"{REPORT_NAME}: acceptance check {ac_id} "
+                               "has not passed against the current spec")
+    gate["checks"]["failed"] = failed
+    gate["checks"]["passed"] = len(checks_spec) - len(
+        [f for f in failed if f in checks_spec])
+
+    if state is not None:
+        if state.get("status") != "passed":
+            reasons.append(f"{STATE_NAME}: status is not 'passed'")
+        if state.get("branch") != report.get("branch"):
+            reasons.append(f"{STATE_NAME}: branch disagrees with {REPORT_NAME}")
+        if state.get("base_commit") != report.get("base_commit"):
+            reasons.append(f"{STATE_NAME}: base_commit disagrees with {REPORT_NAME}")
+        _gate_tasks(state.get("tasks"), task_ids, STATE_NAME, reasons)
+
+    gate["reasons"] = list(dict.fromkeys(
+        "".join(c if c.isprintable() else "?" for c in r)[:300]
+        for r in reasons))[:50]
+    gate["ok"] = not gate["reasons"]
+    gate["verdict"] = "pass" if gate["ok"] else "fail"
+    return gate
+
+
+def require_acceptance_gate(plan_dir) -> dict:
+    """The gate as a check: return the verdict, or raise ``VibeBuildError``."""
+    gate = acceptance_gate(plan_dir)
+    if not gate["ok"]:
+        raise VibeBuildError("vibe acceptance gate failed: "
+                             + "; ".join(gate["reasons"][:8]))
+    return gate
 
 
 # ---------------------------------------------------------------------------

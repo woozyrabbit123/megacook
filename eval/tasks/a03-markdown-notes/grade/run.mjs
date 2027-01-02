@@ -20,6 +20,18 @@ const out = {
 
 const BODY_ONE = "# Hello\n\nThis is **bold**\n\n- one\n- two";
 
+// Spec: other non-blank lines as <p>, consecutive `- item` lines as
+// <ul><li>, "with HTML escaped". The payload is inert (it only sets a
+// window flag) but a candidate that injects the raw body via innerHTML
+// would create live img/script/b elements and run the onerror handler.
+const BODY_HOSTILE = [
+  "Plain <b>raw</b> & simple",
+  '<img src=x onerror="window.__a03Pwned=1">',
+  "<script>window.__a03Pwned=2</script>",
+  "- alpha",
+  "- beta",
+].join("\n");
+
 let app = null;
 try {
   app = await launchApp(workdir, { artifactsDir, taskId: TASK });
@@ -36,6 +48,53 @@ try {
         assert(/<h1[^>]*>.*Hello.*<\/h1>/is.test(h), `heading not rendered: ${h}`);
         assert(/<strong>bold<\/strong>/.test(h), `bold not rendered: ${h}`);
         assert((h.match(/<li>/gi) || []).length >= 2, `list items not rendered: ${h}`);
+      },
+    },
+    {
+      id: `${TASK}-preview-escapes-html-and-wraps-p-ul`,
+      fn: async () => {
+        try {
+          await fill(app, "note-body", BODY_HOSTILE);
+          const h = await html(app, "preview");
+          assert(h !== null, "preview element missing");
+          // User HTML is escaped, not stripped and not live.
+          assert(h.includes("&lt;img"), `img tag not escaped in preview: ${h}`);
+          assert(h.includes("&lt;b&gt;raw&lt;/b&gt;"), `raw <b> not escaped in preview: ${h}`);
+          assert(h.includes("&lt;script&gt;"), `script tag not escaped in preview: ${h}`);
+          assert(h.includes("&amp;"), `ampersand not escaped in preview: ${h}`);
+          const live = await app.eval(`(() => {
+            const p = document.querySelector('[data-testid="preview"]');
+            if (!p) return null;
+            return {
+              img: p.querySelectorAll("img").length,
+              script: p.querySelectorAll("script").length,
+              b: p.querySelectorAll("b").length,
+              pText: Array.from(p.querySelectorAll("p")).map((el) => el.textContent),
+              ulItems: Array.from(p.querySelectorAll("ul > li")).map((el) => el.textContent.trim()),
+            };
+          })()`);
+          assert(live !== null, "preview element missing");
+          assert(
+            live.img === 0 && live.script === 0 && live.b === 0,
+            `live HTML injected into preview: ${JSON.stringify(live)}`,
+          );
+          assert(
+            live.pText.some((t) => t.includes("Plain <b>raw</b> & simple")),
+            `plain line not rendered as <p>: ${h}`,
+          );
+          assert(
+            live.ulItems.length >= 2 && live.ulItems[0] === "alpha" && live.ulItems[1] === "beta",
+            `list items not inside <ul>: ${h}`,
+          );
+          const pwned = await app.eval(
+            "new Promise((r) => setTimeout(() => r(window.__a03Pwned || 0), 200))",
+          );
+          assert(pwned === 0, "injected onerror handler executed in preview");
+        } finally {
+          // Restore the editor state the save/select cases depend on, even
+          // when this case fails, so a bad candidate fails only this case.
+          await fill(app, "note-body", BODY_ONE).catch(() => {});
+        }
       },
     },
     {

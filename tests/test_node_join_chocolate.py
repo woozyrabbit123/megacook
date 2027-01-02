@@ -382,7 +382,7 @@ def test_gatherer_passes_names_only_shim_to_doctor():
         node_name="laptop-1",
         env_names={"MEGACOOK_NODE_JOIN_TOKEN", "MEGACOOK_HEARTBEAT_SECRET",
                    "GROQ_API_KEY", "HOME"},
-        env_passthrough={"HOME": "/home/tester"},
+        env_passthrough={"HOME": "~/tester"},
         config=good_config(),
         env_file_names=set(),
         doctor_fn=fake_doctor,
@@ -391,7 +391,7 @@ def test_gatherer_passes_names_only_shim_to_doctor():
     )
     assert report["ready"] is True
     assert seen["env"]["MEGACOOK_NODE_JOIN_TOKEN"] == "present"
-    assert seen["env"]["HOME"] == "/home/tester"
+    assert seen["env"]["HOME"] == "~/tester"
     assert SECRET not in json.dumps(seen)
 
 

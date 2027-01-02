@@ -815,8 +815,10 @@ def test_worker_llm_timeout_covers_redirect_hops(hub):
         record = worker.run(once=True)[0]
         elapsed = time.monotonic() - started
         assert record["outcome"] == "failed"
-        assert "wall-clock timeout" in record["error"]
-        assert elapsed < 0.45, "redirect loop outlived budget: %.2fs" % elapsed
+        # Redirects are refused: the bearer token must not follow a 30x.
+        # The refusal is fast and does not wait out the budget.
+        assert "HTTP 302" in record["error"]
+        assert elapsed < 0.45, "redirect refusal outlived budget: %.2fs" % elapsed
     finally:
         server.shutdown()
         server.server_close()
@@ -880,10 +882,10 @@ def test_llm_wall_clock_timeout_wins_on_clean_eof_after_deadline(monkeypatch):
     worker.llm_timeout = 0.12
     worker.llm_token = ""
     worker.llm_url = "http://127.0.0.1:1"
-    def _fake_opener(live):
-        live_ref.append(live)
-        live.extend(sockets)
-        return _Opener()
+    def _fake_opener(live, deadline):
+                live_ref.append(live)
+                live.extend(sockets)
+                return _Opener()
     monkeypatch.setattr(worker, "_deadline_opener", _fake_opener)
     with pytest.raises(rq.LlmWallClockTimeout):
         worker._chat({"prompt": "hello", "model": "auto"})

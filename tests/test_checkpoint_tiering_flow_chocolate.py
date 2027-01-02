@@ -179,10 +179,10 @@ def test_reclaim_order_oldest_largest_first():
 
 def test_no_sensitive_fields_echoed():
     row = cp("a", age_days=365)
-    row.update({"prompt": "SECRET", "path": "/home/x", "error": "boom"})
+    row.update({"prompt": "SECRET", "path": "~/x", "error": "boom"})
     plan = plan_tiering([cp("anchor", age_days=0), row])
     assert "SECRET" not in json.dumps(plan)
-    assert "/home/x" not in json.dumps(plan)
+    assert "~/x" not in json.dumps(plan)
 
 
 def test_empty_and_bad_params():

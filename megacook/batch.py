@@ -18,16 +18,25 @@ Safety properties:
 - symlinks are never followed out of a document input directory, input files
   are never overwritten, and an existing output symlink is never written
   through;
-- prompts and upstream error bodies never appear in error messages.
+- prompts and upstream error bodies never appear in error messages;
+- finished JSONL results can be exported to Markdown/CSV for humans
+  (``export_batch_results`` / ``python -m megacook.batch export ...``):
+  streamed with bounded line/row limits, format-escaped, private (0600),
+  and never written through a symlink or over an existing file unless
+  overwrite is explicit.
 """
 from __future__ import annotations
 
+import argparse
+import csv
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -1167,28 +1176,6 @@ def run_document(source, task, out_path, client, *, state_dir=None, target_langu
         lock.close()
 
 
-def resume_batch(state_dir, client, **kwargs) -> dict:
-    """Resume whatever kind of batch a checkpoint describes."""
-    manifest = load_manifest(state_dir)
-    required = {"run": ("input", "prompt_file", "out"),
-                "document": ("source", "task", "out")}.get(manifest.get("kind"), ())
-    if required and not all(isinstance(manifest.get(field), str) and manifest[field]
-                            for field in required):
-        raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
-                         "missing resume identity")
-    if manifest.get("kind") == "run":
-        return run_records(manifest["input"], manifest["prompt_file"], manifest["out"],
-                           client, state_dir=state_dir, **kwargs)
-    if manifest.get("kind") == "document":
-        kwargs.setdefault("chunk_chars", manifest.get("chunk_chars", DEFAULT_CHUNK_CHARS))
-        kwargs.setdefault("reduce_group", manifest.get("reduce_group", DEFAULT_REDUCE_GROUP))
-        return run_document(manifest["source"], manifest["task"], manifest["out"], client,
-                            state_dir=state_dir,
-                            target_language=manifest.get("target_language"), **kwargs)
-    raise BatchError("checkpoint does not describe a resumable batch")
-
-
-
 def _plan_display_id(key, kind) -> str:
     """Operator-facing id for an order entry (which is a results key).
 
@@ -1288,25 +1275,446 @@ def resume_plan(state_dir, limit=100) -> dict:
                             else "inspect-checkpoint")}
 
 
+def resume_batch(state_dir, client, **kwargs) -> dict:
+    """Resume whatever kind of batch a checkpoint describes."""
+    manifest = load_manifest(state_dir)
+    required = {"run": ("input", "prompt_file", "out"),
+                "document": ("source", "task", "out")}.get(manifest.get("kind"), ())
+    if required and not all(isinstance(manifest.get(field), str) and manifest[field]
+                            for field in required):
+        raise BatchError(f"batch checkpoint in {state_dir} is unreadable/corrupt: "
+                         "missing resume identity")
+    if manifest.get("kind") == "run":
+        return run_records(manifest["input"], manifest["prompt_file"], manifest["out"],
+                           client, state_dir=state_dir, **kwargs)
+    if manifest.get("kind") == "document":
+        kwargs.setdefault("chunk_chars", manifest.get("chunk_chars", DEFAULT_CHUNK_CHARS))
+        kwargs.setdefault("reduce_group", manifest.get("reduce_group", DEFAULT_REDUCE_GROUP))
+        return run_document(manifest["source"], manifest["task"], manifest["out"], client,
+                            state_dir=state_dir,
+                            target_language=manifest.get("target_language"), **kwargs)
+    raise BatchError("checkpoint does not describe a resumable batch")
+
+
+# ---------------------------------------------------------------------------
+# Export finished JSONL results to Markdown / CSV for humans
+# ---------------------------------------------------------------------------
+
+EXPORT_FORMATS = ("markdown", "csv")
+_EXPORT_SUFFIX_FORMATS = {".md": "markdown", ".markdown": "markdown", ".csv": "csv"}
+DEFAULT_EXPORT_MAX_ROWS = 100_000
+DEFAULT_EXPORT_MAX_LINE_BYTES = 4 * 1024 * 1024
+# Hard caps: a caller may raise the defaults explicitly, but may not
+# remove the bound altogether and unbound memory or the row count.
+MAX_EXPORT_ROWS = MAX_CALLS_CAP
+MAX_EXPORT_LINE_BYTES = MAX_INPUT_BYTES
+_EXPORT_STATUS_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_CSV_FORMULA_RE = re.compile(r"[ \t\r\n]*[=+\-@]")
+
+
+def _export_format(output_path: Path, format) -> str:
+    if format is not None:
+        fmt = str(format).strip().lower()
+        if fmt == "md":
+            fmt = "markdown"
+        if fmt not in EXPORT_FORMATS:
+            raise BatchError(
+                f"unknown export format {format!r}; use 'markdown' or 'csv'")
+        return fmt
+    fmt = _EXPORT_SUFFIX_FORMATS.get(output_path.suffix.lower())
+    if fmt is None:
+        raise BatchError(
+            "cannot infer export format from the output name; "
+            "use a .md/.markdown/.csv suffix or pass format='markdown'/'csv'")
+    return fmt
+
+
+def _export_limit(value, default, name, cap) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= cap:
+        raise BatchError(f"{name} must be an integer between 1 and {cap}")
+    return value
+
+
+def _export_object(pairs) -> dict:
+    """Strict JSON object: a duplicate key must not let a later value
+    silently replace the row the first value described."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _validate_export_row(obj, lineno) -> dict:
+    """One result row, or BatchError naming only the line (never content)."""
+    def bad(why):
+        raise BatchError(f"batch output line {lineno} {why}")
+
+    if not isinstance(obj, dict):
+        bad("is not a JSON object")
+    for field in ("id", "status", "model", "result"):
+        if field not in obj:
+            bad(f"is missing {field!r}; not a finished batch result row")
+    rid = obj["id"]
+    if isinstance(rid, bool) or not isinstance(rid, (str, int)) or rid == "":
+        bad("has no stable string/integer 'id'")
+    if not isinstance(obj["status"], str) or not _EXPORT_STATUS_RE.match(obj["status"]):
+        bad("has an invalid 'status'")
+    for field in ("model", "result", "error"):
+        value = obj.get(field)
+        if value is not None and not isinstance(value, str):
+            bad(f"has a non-string {field!r}")
+    for value in (rid, obj["status"], obj["model"], obj["result"],
+                  obj.get("error")):
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:  # lone surrogates from \udXXX escapes
+                bad("contains text that is not valid Unicode")
+    return {"id": rid, "status": obj["status"], "model": obj["model"],
+            "result": obj["result"], "error": obj.get("error")}
+
+
+def _iter_export_rows(input_path: Path, max_rows: int, max_line_bytes: int):
+    """Stream validated rows one line at a time; memory is O(one row)."""
+    seen = set()  # sha256 digests of ids: bounded by max_rows, no id text kept
+    rows = 0
+    try:
+        fh = open(input_path, "rb")
+    except OSError as e:
+        raise BatchError(f"cannot read batch output {input_path}: "
+                         f"{e.strerror or e}") from None
+    with fh:
+        lineno = 0
+        while True:
+            # readline(size) caps the read, so one absurd line cannot be
+            # loaded whole just to discover it is too large.
+            raw = fh.readline(max_line_bytes + 1)
+            if not raw:
+                break
+            lineno += 1
+            if len(raw) > max_line_bytes:
+                raise BatchError(
+                    f"batch output line {lineno} exceeds max_line_bytes="
+                    f"{max_line_bytes}; refusing to export an unbounded row")
+            if not raw.strip():
+                continue
+            try:
+                text = raw.decode("utf-8-sig" if lineno == 1 else "utf-8")
+            except UnicodeDecodeError:
+                raise BatchError(
+                    f"batch output line {lineno} is not UTF-8 text") from None
+            if _json_too_deep(text):
+                raise BatchError(
+                    f"batch output line {lineno} is nested too deeply "
+                    f"(over {MAX_RECORD_DEPTH} levels); refusing")
+            try:
+                obj = json.loads(text, object_pairs_hook=_export_object,
+                                 parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                raise BatchError(
+                    f"batch output line {lineno} is not valid JSON") from None
+            row = _validate_export_row(obj, lineno)
+            digest = hashlib.sha256(_record_key(row["id"]).encode("utf-8")).digest()
+            if digest in seen:
+                raise BatchError(
+                    f"duplicate record id at batch output line {lineno}")
+            seen.add(digest)
+            rows += 1
+            if rows > max_rows:
+                raise BatchError(
+                    f"batch output has too many rows (max_rows={max_rows}); "
+                    "raise max_rows explicitly to export more")
+            yield row
+    if rows == 0:
+        raise BatchError("batch output contains no result rows to export")
+
+
+def _sanitise_text(value: str) -> str:
+    # NUL is invalid in CSV and breaks Markdown renderers; show it visibly.
+    return value.replace("\x00", "�")
+
+
+def _md_code_span(value: str) -> str:
+    """Inline code span that cannot break out, whatever the value holds."""
+    encoded = []
+    for ch in _sanitise_text(value):
+        if ch == "\n":
+            encoded.append("\\n")
+        elif ch == "\r":
+            encoded.append("\\r")
+        elif ch == "\t":
+            encoded.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            encoded.append(f"\\x{ord(ch):02x}")
+        else:
+            encoded.append(ch)
+    text = "".join(encoded)
+    if not text:
+        return "_(empty)_"
+    fence = "`" * (max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+    # CommonMark trims one padding space each side; pad when the content
+    # itself starts/ends with a space or backtick so it survives verbatim.
+    pad = " " if text[0] in " `" or text[-1] in " `" else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _write_markdown_row(fh, row) -> None:
+    fh.write(f"\n## {_md_code_span(str(row['id']))}\n\n")
+    fh.write(f"- Status: {_md_code_span(row['status'])}\n")
+    model = row["model"]
+    fh.write(f"- Model: {_md_code_span(model) if model is not None else '—'}\n")
+    if row["error"] is not None:
+        fh.write(f"- Error: {_md_code_span(row['error'])}\n")
+    fh.write("\n")
+    result = row["result"]
+    if result is None:
+        fh.write("_(no result)_\n")
+        return
+    result = _sanitise_text(result)
+    # A fence longer than any backtick run in the result keeps its
+    # headings, tables and raw HTML inert inside this record's section.
+    fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", result)),
+                              default=0) + 1)
+    fh.write(f"{fence}text\n{result}")
+    if not result.endswith("\n"):
+        fh.write("\n")
+    fh.write(f"{fence}\n")
+
+
+def _csv_cell(value) -> str:
+    if value is None:
+        return ""
+    text = _sanitise_text(str(value))
+    # Spreadsheet formula injection: a shared CSV opened in a spreadsheet
+    # must not execute a model result starting with = + - @ (OWASP rule).
+    if text[:1] in ("\t", "\r") or _CSV_FORMULA_RE.match(text):
+        return "'" + text
+    return text
+
+
+def export_batch_results(input_path, output_path, format=None, *,
+                         overwrite=False, max_rows=None,
+                         max_line_bytes=None) -> dict:
+    """Export finished batch JSONL results to Markdown or CSV.
+
+    ``format`` is ``"markdown"``/``"md"`` or ``"csv"``; when omitted it is
+    inferred from the output suffix (.md/.markdown/.csv).  Each row's
+    id/status/model/result (and error, when present) is preserved -- extra
+    fields are ignored -- and escaped
+    for the target: Markdown results sit in a fence longer than any fence
+    inside them, CSV uses standard quoting plus a formula-injection guard.
+
+    The input is streamed line by line (never loaded whole) under bounded
+    ``max_rows`` / ``max_line_bytes`` caps (``None`` selects the defaults).
+    The export is written to a private (0600) temp file and published only
+    on complete success, so a malformed row leaves any existing destination
+    untouched.  An existing destination is refused unless ``overwrite=True``;
+    a symlink destination is refused always, as is exporting onto the input.
+    Returns ``{"format", "rows", "counts", "input", "output"}``.
+    """
+    source, dest = Path(input_path), Path(output_path)
+    fmt = _export_format(dest, format)
+    row_cap = _export_limit(max_rows, DEFAULT_EXPORT_MAX_ROWS, "max_rows",
+                            MAX_EXPORT_ROWS)
+    line_cap = _export_limit(max_line_bytes, DEFAULT_EXPORT_MAX_LINE_BYTES,
+                             "max_line_bytes", MAX_EXPORT_LINE_BYTES)
+    if not source.is_file():
+        raise BatchError(f"batch output {source} does not exist or is not a file")
+    if dest.is_symlink():
+        raise BatchError(
+            f"export destination {dest} is an existing symlink; "
+            "refusing to write through it")
+    if dest.exists() and dest.is_dir():
+        raise BatchError(f"export destination {dest} is a directory")
+    if dest.resolve() == source.resolve():
+        raise BatchError("export destination would overwrite the batch "
+                         "output input; refusing")
+    if dest.exists() and not overwrite:
+        raise BatchError(
+            f"export destination {dest} already exists; "
+            "pass overwrite=True (or --overwrite) to replace it")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise BatchError(f"cannot create export directory {dest.parent}: "
+                         f"{e.strerror or e}") from None
+    if dest.is_symlink():  # parent creation must not have changed the answer
+        raise BatchError(
+            f"export destination {dest} is an existing symlink; "
+            "refusing to write through it")
+
+    try:
+        before = source.stat()
+    except OSError as e:
+        raise BatchError(f"cannot read batch output {source}: "
+                         f"{e.strerror or e}") from None
+    counts = {}
+    rows = 0
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.",
+                                   dir=str(dest.parent))
+    except OSError as e:
+        raise BatchError(f"cannot export batch results to {dest}: "
+                         f"{e.strerror or e}") from None
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fd = -1
+            writer = None
+            if fmt == "markdown":
+                safe_name = source.name.encode("utf-8", "replace").decode("utf-8")
+                fh.write("# Batch results\n\n"
+                         f"Source: {_md_code_span(safe_name)}\n")
+            else:
+                writer = csv.writer(fh, lineterminator="\n")
+                writer.writerow(["id", "status", "model", "result", "error"])
+            for row in _iter_export_rows(source, row_cap, line_cap):
+                rows += 1
+                counts[row["status"]] = counts.get(row["status"], 0) + 1
+                if fmt == "markdown":
+                    _write_markdown_row(fh, row)
+                else:
+                    # A numeric id is data, not a formula: only guard text.
+                    rid = row["id"] if isinstance(row["id"], int) \
+                        else _csv_cell(row["id"])
+                    writer.writerow([rid, _csv_cell(row["status"]),
+                                     _csv_cell(row["model"]),
+                                     _csv_cell(row["result"]),
+                                     _csv_cell(row["error"])])
+            if fmt == "markdown":
+                known = [s for s in ("ok", "error", "pending", "cancelled")
+                         if s in counts]
+                ordered = known + sorted(s for s in counts if s not in known)
+                detail = ", ".join(f"{counts[s]} {s}" for s in ordered)
+                fh.write(f"\n---\n\nExported {rows} "
+                         f"record{'s' if rows != 1 else ''}: {detail}.\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        after = source.stat()
+        if (after.st_ino, after.st_size, after.st_mtime_ns) != \
+                (before.st_ino, before.st_size, before.st_mtime_ns):
+            raise BatchError("batch output changed during export; "
+                             "refusing to publish a mixed snapshot")
+        # Publish atomically.  Without overwrite, link() fails if the
+        # destination appeared meanwhile -- there is no check/use race.
+        # With overwrite, replace() swaps the directory entry itself, and
+        # a symlink planted meanwhile is refused rather than followed.
+        if overwrite:
+            if dest.is_symlink():
+                raise BatchError(
+                    f"export destination {dest} is an existing symlink; "
+                    "refusing to write through it")
+            os.replace(tmp, dest)
+        else:
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                raise BatchError(
+                    f"export destination {dest} already exists; "
+                    "pass overwrite=True (or --overwrite) to replace it") from None
+            os.unlink(tmp)
+        tmp = None
+    except BatchError:
+        raise
+    except OSError as e:
+        raise BatchError(f"cannot export batch results to {dest}: "
+                         f"{e.strerror or e}") from None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:  # make the rename/link durable where the platform allows it
+        dir_fd = os.open(str(dest.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    return {"format": fmt, "rows": rows, "counts": counts,
+            "input": str(source), "output": str(dest)}
+
+
 def main(argv=None) -> int:
-    import argparse, sys
-    ap = argparse.ArgumentParser(prog="python3 -m megacook.batch")
-    sub = ap.add_subparsers(dest="command", required=True)
-    plan = sub.add_parser("resume-plan", help="show pending/error ids and call budget, run nothing")
+    """Module entry: ``python -m megacook.batch export IN.jsonl OUT.md``.
+
+    Deliberately export-only: running batches stays with ``megacook batch``
+    in cli.py.  Prints the export summary as JSON; returns 0, or 2 with the
+    reason on stderr (never row content).
+    """
+    class _Parser(argparse.ArgumentParser):
+        # main() returns an exit code; usage errors must not SystemExit
+        # out from under a caller (argparse's error() ignores
+        # exit_on_error=False for missing required arguments).
+        def error(self, message):
+            raise argparse.ArgumentError(None, message)
+
+    parser = _Parser(
+        prog="python -m megacook.batch", exit_on_error=False,
+        description="Export finished megacook batch results for humans.")
+    sub = parser.add_subparsers(dest="command")
+    export = sub.add_parser(
+        "export", exit_on_error=False,
+        help="export batch JSONL results to Markdown or CSV")
+    export.add_argument("input", help="finished batch output (.jsonl)")
+    export.add_argument("output", help="destination (.md/.markdown/.csv)")
+    export.add_argument("--format", choices=("markdown", "md", "csv"),
+                        default=None, help="default: infer from output suffix")
+    export.add_argument("--overwrite", action="store_true",
+                        help="replace an existing regular destination file")
+    export.add_argument("--max-rows", type=int, default=None,
+                        help=f"row cap (default {DEFAULT_EXPORT_MAX_ROWS})")
+    export.add_argument("--max-line-bytes", type=int, default=None,
+                        help="per-row byte cap "
+                             f"(default {DEFAULT_EXPORT_MAX_LINE_BYTES})")
+    plan = sub.add_parser(
+        "resume-plan",
+        help="show pending/error ids and call budget, run nothing")
     plan.add_argument("state_dir")
     plan.add_argument("--limit", type=int, default=100)
     plan.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
     try:
-        result = resume_plan(args.state_dir, limit=args.limit)
-    except BatchError as exc:
-        print(f"batch: {exc}", file=sys.stderr)
-        return 1
-    if args.json:
-        print(json.dumps(result, indent=1, sort_keys=True))
-    else:
-        print(f"{result['status']} pending={result['pending']} errors={result['errors']} "
-              f"calls_remaining={result['calls_remaining']} next={result['next_action']}")
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError as e:
+        print(f"error: {e}", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 2
+    if getattr(args, "command", None) == "resume-plan":
+        try:
+            result = resume_plan(args.state_dir, limit=args.limit)
+        except BatchError as exc:
+            print(f"batch: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result, indent=1, sort_keys=True))
+        else:
+            print(f"{result['status']} pending={result['pending']} errors={result['errors']} "
+                  f"calls_remaining={result['calls_remaining']} next={result['next_action']}")
+        return 0
+    if getattr(args, "command", None) != "export":
+        parser.print_usage(sys.stderr)
+        return 2
+    try:
+        summary = export_batch_results(
+            args.input, args.output, format=args.format,
+            overwrite=args.overwrite, max_rows=args.max_rows,
+            max_line_bytes=args.max_line_bytes)
+    except BatchError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 

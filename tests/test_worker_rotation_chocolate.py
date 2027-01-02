@@ -130,9 +130,9 @@ def test_corrupt_checkpoint_keeps_blocked_and_leaks_nothing():
     secret = "sk-planted-secret-value"
     bad = cp("j-bad", status="corrupt", owner={"instance": "w", "pid": 999999},
              error=f"boom {secret}", answer=secret, session_id=secret,
-             workdir=f"/home/x/{secret}", prompt=secret)
+             workdir=f"~/x/{secret}", prompt=secret)
     plan = plan_worker_rotation(
-        pool_status={"queue_file": f"/home/x/{secret}", "checkpoint_dir": f"/home/x/{secret}"},
+        pool_status={"queue_file": f"~/x/{secret}", "checkpoint_dir": f"~/x/{secret}"},
         workers=[worker("w", heartbeat_at=NOW - 100_000, started_at=NOW - 200_000,
                         api_key=secret)],
         checkpoints=[bad], now=NOW)

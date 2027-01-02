@@ -143,20 +143,20 @@ def test_no_secrets_prompts_paths_or_log_lines_leak():
     secret = "sk-FAKESECRETVALUE123456"
     bundle = build_incident_bundle(
         crash_records=[_crash(
-            unit="/home/peter/private/megacook-router.service",
+            unit="~/peter/private/megacook-router.service",
             log_lines=[f"prompt: my diary {secret}"],
             prompt="my diary", api_key=secret)],
         health={"quota": {"ok": False, "status": secret, "error": secret},
                 "router": {"ok": False, "status": "down",
-                           "error": f"/home/peter/{secret}"},
+                           "error": f"~/peter/{secret}"},
                 "autoscaler": {"ok": True, "status": "ok"}},
         peer={"peer_status": "down",
-              "peer_id": f"/home/peter/{secret}"},
+              "peer_id": f"~/peter/{secret}"},
         now=NOW)
     blob = json.dumps(bundle) + format_incident_bundle(bundle)
     assert secret not in blob
     assert "diary" not in blob
-    assert "/home/peter" not in blob
+    assert "~/peter" not in blob
     assert "megacook-router.service" in blob  # basename is allowed
     assert bundle["peer"]["peer"] == "peer"
 
@@ -216,11 +216,11 @@ def test_format_is_deterministic_and_sanitises_foreign_manifests():
     assert "verdict: degraded" in text
     assert "peer: stale" in text
     assert "exit-code=1" in text
-    foreign = dict(bundle, next_steps=["run rm -rf /home/peter; sk-FAKE"],
+    foreign = dict(bundle, next_steps=["run rm -rf ~/peter; sk-FAKE"],
                    extra="sk-FAKESECRET")
     cleaned = format_incident_bundle(foreign)
     assert "sk-FAKE" not in cleaned
-    assert "/home/peter" not in cleaned
+    assert "~/peter" not in cleaned
     with pytest.raises(ValueError):
         format_incident_bundle("not a manifest")
 

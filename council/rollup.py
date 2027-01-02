@@ -26,6 +26,114 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from council import common  # noqa: E402
 
 
+# A single arm of one council task cannot legitimately run for a week
+# or make a million model calls; caps keep finite per-row values from
+# summing to inf (or overflowing float conversion) in the roll-up.
+MAX_TIME_S = 7 * 24 * 3600
+MAX_CALLS_USED = 1_000_000
+
+
+def _finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # Ints are always finite; math.isfinite(huge_int) raises OverflowError.
+    return isinstance(value, int) or math.isfinite(value)
+
+
+def _validate_row(row, index: int) -> None:
+    """Refuse forged/malformed rows instead of trusting or crashing on them.
+
+    The roll-up's keep/drop and routing calls are only as honest as the
+    rows: a ``winner`` contradicting the recorded scores, NaN/out-of-range
+    scores, negative call/time costs or wrong-typed fields raise
+    ``ValueError`` naming the row. Optional blocks may be absent (legacy
+    rows) but never malformed.
+    """
+    def bad(reason):
+        raise ValueError(f"scoreboard row {index}: {reason}")
+
+    if not isinstance(row, dict):
+        bad("not an object")
+    if not isinstance(row.get("task_id"), str) or not row["task_id"]:
+        bad("task_id must be a non-empty string")
+    if "ts" in row and not isinstance(row["ts"], str):
+        bad("ts must be a string")
+    if "task_type" in row and row["task_type"] is not None \
+            and not isinstance(row["task_type"], str):
+        bad("task_type must be a string")
+    score = row.get("score")
+    if not isinstance(score, dict):
+        bad("score must be an object")
+    for arm in ("solo", "council"):
+        value = score.get(arm)
+        if not _finite_number(value) or not 0.0 <= value <= 1.0:
+            bad(f"score.{arm} must be a finite number in [0, 1]")
+    expected = ("council" if score["council"] > score["solo"]
+                else "solo" if score["solo"] > score["council"] else "tie")
+    if row.get("winner") != expected:
+        bad(f"winner {row.get('winner')!r} contradicts scores "
+            f"solo={score['solo']} council={score['council']}")
+    if "agree" in row and not isinstance(row["agree"], bool):
+        bad("agree must be a boolean")
+    mismatches = row.get("served_by_mismatches")
+    if mismatches is not None and not isinstance(mismatches, dict):
+        bad("served_by_mismatches must be an object")
+    calls = row.get("calls_used")
+    if calls is not None:
+        if not isinstance(calls, dict):
+            bad("calls_used must be an object")
+        for key, value in calls.items():
+            if not isinstance(value, int) or isinstance(value, bool) \
+                    or not 0 <= value <= MAX_CALLS_USED:
+                bad(f"calls_used.{key} must be an int in [0, {MAX_CALLS_USED}]")
+    times = row.get("time_s")
+    if times is not None:
+        if not isinstance(times, dict):
+            bad("time_s must be an object")
+        for key, value in times.items():
+            if not _finite_number(value) or not 0 <= value <= MAX_TIME_S:
+                bad(f"time_s.{key} must be a finite number in [0, {MAX_TIME_S}]")
+    models = row.get("models")
+    if models is not None:
+        if not isinstance(models, dict) or not all(
+                v is None or isinstance(v, str) for v in models.values()):
+            bad("models must map roles to model id strings")
+    grader = row.get("grader")
+    if grader is not None:
+        if not isinstance(grader, dict):
+            bad("grader must be an object")
+        agrees = grader.get("agrees_with_evidence")
+        if agrees is not None and not isinstance(agrees, bool):
+            bad("grader.agrees_with_evidence must be a boolean or null")
+    verification = row.get("verification")
+    if verification is not None:
+        if not isinstance(verification, dict):
+            bad("verification must be an object")
+        proposal = verification.get("proposal")
+        if proposal is not None:
+            if not isinstance(proposal, dict):
+                bad("verification.proposal must be an object")
+            prop_score = proposal.get("score")
+            if prop_score is not None and (
+                    not _finite_number(prop_score)
+                    or not 0.0 <= prop_score <= 1.0):
+                bad("verification.proposal.score must be finite in [0, 1]")
+    council = row.get("council")
+    if council is not None:
+        if not isinstance(council, dict):
+            bad("council must be an object")
+        if "arbiter_changed" in council \
+                and not isinstance(council["arbiter_changed"], bool):
+            bad("council.arbiter_changed must be a boolean")
+        falsifier = council.get("falsifier")
+        if falsifier is not None:
+            if not isinstance(falsifier, dict):
+                bad("council.falsifier must be an object")
+            verdict = falsifier.get("verdict")
+            if verdict is not None and not isinstance(verdict, str):
+                bad("council.falsifier.verdict must be a string or null")
+
+
 def _latest_rows(rows):
     """One row per task_id: the most recent run."""
     latest = {}
@@ -37,6 +145,10 @@ def _latest_rows(rows):
 
 
 def build_rollup(rows):
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("scoreboard rows must be a list")
+    for i, row in enumerate(rows):
+        _validate_row(row, i)
     latest = _latest_rows(rows)
     voided = []
     scored = {}
@@ -72,11 +184,11 @@ def build_rollup(rows):
     for tid, r in sorted(scored.items()):
         w = r["winner"]
         counts[w] += 1
-        per_type[r.get("task_type", "?")][w] += 1
+        per_type[r.get("task_type") or "?"][w] += 1
         sc["council"].append(r["score"]["council"])
         sc["solo"].append(r["score"]["solo"])
-        cu = r.get("calls_used", {})
-        ts = r.get("time_s", {})
+        cu = r.get("calls_used") or {}
+        ts = r.get("time_s") or {}
         calls["council"] += cu.get("council", 0)
         calls["solo"] += cu.get("solo", 0)
         calls["grader"] += cu.get("grader", 0)
@@ -84,12 +196,12 @@ def build_rollup(rows):
         secs["solo"] += ts.get("solo", 0.0)
         secs["grader"] += ts.get("grader", 0.0)
         agree += 1 if r.get("agree") else 0
-        g = r.get("grader", {})
+        g = r.get("grader") or {}
         if g.get("agrees_with_evidence") is not None:
             grader_judged += 1
             grader_agree += 1 if g.get("agrees_with_evidence") else 0
 
-        v = r.get("verification", {})
+        v = r.get("verification") or {}
         prop_score = (v.get("proposal") or {}).get("score")
         final_score = r["score"]["council"]
         fals = (r.get("council") or {}).get("falsifier") or {}
@@ -110,7 +222,7 @@ def build_rollup(rows):
         else:
             roles["proposer_only_kept"] += 1
 
-        models = r.get("models", {})
+        models = r.get("models") or {}
         for role in ("solo", "proposer", "falsifier", "arbiter", "grader"):
             m = models.get(role)
             if not m:
@@ -138,6 +250,8 @@ def build_rollup(rows):
             "falsifier_verdict": verdict or None, "arbiter_changed": changed,
         })
 
+    if not all(math.isfinite(v) for v in secs.values()):
+        raise ValueError("scoreboard time_s totals are not finite")
     n = len(scored)
     decisive = counts["council"] + counts["solo"]
 
@@ -386,7 +500,8 @@ def main(argv=None):
         print(json.dumps(build_trend(rows), indent=1))
         return 0
     r = build_rollup(rows)
-    Path(args.json_out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
+    Path(args.json_out).write_text(
+        json.dumps(r, indent=1, allow_nan=False) + "\n", encoding="utf-8")
     Path(args.md_out).write_text(render_md(r), encoding="utf-8")
     print(render_md(r))
     return 0

@@ -118,3 +118,58 @@ def test_well_behaved_catalogue_still_parses(catalogue_url):
             "nvidia", env={"NVIDIA_API_KEY": "DUMMY"}, timeout=5) == payload
     finally:
         origin.close()
+
+
+def test_catalogue_depth_cap_rejects_modest_deep_nesting(catalogue_url):
+    body = b"[" * (100) + b"]" * (100)
+    origin = _Server(lambda path: (200, {}, body))
+    try:
+        catalogue_url("openrouter", origin.url)
+        with pytest.raises(freewatch.WatchError, match="not JSON"):
+            freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_utf16_32_catalogue_cannot_bypass_depth_cap(catalogue_url, encoding):
+    # U+0122 contains byte 0x22 in UTF-16LE: scanned as UTF-8/replace it
+    # flipped the depth scanner into in-string state, hiding 200-deep
+    # nesting from the cap while json.loads(bytes) auto-detected the
+    # encoding and parsed it (Python 3.14 has no RecursionError backstop).
+    body = ('{"x":"\u0122","y":' + "[" * 200 + "]" * 200 + "}").encode(encoding)
+    origin = _Server(lambda path: (200, {}, body))
+    try:
+        catalogue_url("openrouter", origin.url)
+        with pytest.raises(freewatch.WatchError, match="not JSON"):
+            freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()
+
+
+def test_non_utf8_catalogue_fails_closed(catalogue_url):
+    origin = _Server(lambda path: (200, {}, b'{"data": ["\xff"]}'))
+    try:
+        catalogue_url("openrouter", origin.url)
+        with pytest.raises(freewatch.WatchError, match="not JSON"):
+            freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()
+
+
+def test_depth_cap_boundary_and_brackets_in_strings(catalogue_url):
+    ok = b'{"x":"[[[[{{{{", "y":' + b"[" * 62 + b"]" * 62 + b"}"
+    origin = _Server(lambda path: (200, {}, ok))
+    try:
+        catalogue_url("openrouter", origin.url)
+        assert "y" in freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()
+    deep = b"[" * 65 + b"]" * 65
+    origin = _Server(lambda path: (200, {}, deep))
+    try:
+        catalogue_url("openrouter", origin.url)
+        with pytest.raises(freewatch.WatchError, match="not JSON"):
+            freewatch.fetch_source("openrouter", env={}, timeout=5)
+    finally:
+        origin.close()

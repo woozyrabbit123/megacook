@@ -303,3 +303,115 @@ def mime_bytes(vetted: VettedMessage) -> bytes:
 
 def vet(message, *, owner, idempotency_key, store_path, plus_addressing="exact", kill_switch_path=None):
     return SendGuard(owner, store_path, plus_addressing, kill_switch_path).vet(message, idempotency_key)
+
+
+# -- read-only status -----------------------------------------------------------
+# vet()/reserve_external_send() create the key store as a side effect, so
+# there was no way to ask "is the kill switch on / how many sends have been
+# reserved" without mutating state. status() never creates the store, its
+# parent, or any lock/WAL file (SQLite is opened mode=ro&immutable=1), never
+# returns a reserved key or the owner address, and fails closed in its
+# verdict when the store cannot be read.
+def status(store_path=None, kill_switch_path=None, owner=None,
+           plus_addressing="exact") -> dict:
+    # Mirror vet()/reserve_external_send() exactly: the env flag and the
+    # system-wide /etc switch stop sends even when no path is configured
+    # here, so reporting only kill_switch_active(kill_switch_path) would
+    # read "off" (exit 0) while every send is in fact refused.
+    from .privacy import kill_switch_on
+    switch_cfg = {"security": {"kill_switch_path":
+                               kill_switch_path or "/etc/megacook/kill-switch"}}
+    out = {
+        "kill_switch_active": bool(kill_switch_on(switch_cfg)
+                                   or kill_switch_active(kill_switch_path)),
+        "kill_switch_configured": bool(kill_switch_path),
+        "plus_addressing": plus_addressing if plus_addressing in POLICIES else None,
+        "owner_configured": bool(owner),
+        "owner_domain": None,
+        "store_exists": False,
+        "store_kind": "missing",
+        "reserved_count": None,
+        "oldest_reserved_at": None,
+        "newest_reserved_at": None,
+        "error": None,
+        "sends_nothing": True,
+        "creates_nothing": True,
+    }
+    if owner:
+        try:
+            out["owner_domain"] = normalize_address(owner, plus_addressing).split("@", 1)[1]
+        except SendGuardError as exc:
+            out["error"] = f"owner address invalid: {exc}"
+    if store_path:
+        path = Path(store_path).expanduser()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return out
+        except OSError as exc:
+            out.update(store_kind="unreadable", error=f"cannot stat store: {exc}")
+            return out
+        import stat as _stat
+        if _stat.S_ISLNK(info.st_mode):
+            out.update(store_exists=True, store_kind="symlink",
+                       error="store path is a symlink; refusing to follow it")
+            return out
+        if not _stat.S_ISREG(info.st_mode):
+            out.update(store_exists=True, store_kind="not-a-regular-file",
+                       error="store path is not a regular file")
+            return out
+        out.update(store_exists=True, store_kind="regular-file")
+        # immutable=1 ignores a -wal sidecar, so an uncheckpointed WAL
+        # would silently undercount reservations. Refuse to guess.
+        try:
+            wal_size = Path(str(path) + "-wal").lstat().st_size
+        except OSError:
+            wal_size = 0
+        if wal_size:
+            out["error"] = ("store has an uncheckpointed WAL sidecar; "
+                            "reserved count would be stale")
+            return out
+        try:
+            uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+            db = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                row = db.execute(
+                    "SELECT COUNT(*), MIN(reserved_at), MAX(reserved_at) "
+                    "FROM sent_keys").fetchone()
+            finally:
+                db.close()
+        except sqlite3.Error as exc:
+            out["error"] = f"store unreadable: {exc}"
+            return out
+        import math as _math
+        out["reserved_count"] = int(row[0])
+        for field, value in (("oldest_reserved_at", row[1]),
+                             ("newest_reserved_at", row[2])):
+            out[field] = (value if isinstance(value, (int, float))
+                          and not isinstance(value, bool)
+                          and _math.isfinite(value) else None)
+    return out
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.sendguard status [--store P] [--kill-switch P]``."""
+    import argparse
+    import json
+    import os
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.sendguard")
+    sub = parser.add_subparsers(dest="command", required=True)
+    st = sub.add_parser("status", help="read-only send-guard status; creates/sends nothing")
+    st.add_argument("--store", default=None)
+    st.add_argument("--kill-switch", default=None)
+    st.add_argument("--plus-addressing", default="exact", choices=POLICIES)
+    args = parser.parse_args(argv)
+    out = status(args.store, args.kill_switch,
+                 owner=os.environ.get("MEGACOOK_OWNER_EMAIL") or None,
+                 plus_addressing=args.plus_addressing)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 1 if (out["kill_switch_active"] or out["error"]) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

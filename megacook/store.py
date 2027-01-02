@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -363,6 +364,138 @@ def clean_node_capabilities(caps):
             > MAX_NODE_CAPABILITIES_BYTES:
         clean.popitem()
     return clean
+
+
+# -- worker-node capacity accounting -----------------------------------------
+# A connected node's advertised cpu/ram is counted as cluster worker
+# capacity (autoscaler decision + doctor unlocks).  There is still no
+# remote dispatch, so this never raises the *local* worker target; it is
+# the counted headroom a future dispatcher may use.  Malformed advertised
+# capacity fails closed: that node contributes zero workers.
+NODE_MAX_WORKERS = 32          # same ceiling as config autoscaler.max_workers
+_NODE_MAX_CPU = 4096           # beyond this the probe is lying, not sizing
+_NODE_MAX_RAM_MB = 16 * 1024 * 1024  # 16 TiB
+_NODE_CLOCK_SKEW_SECONDS = 5.0
+
+
+def _node_figure(value, maximum):
+    """An advertised capacity figure as int, or None if untrustworthy.
+
+    Bool, strings, non-finite, fractional, negative and absurd figures are
+    not measurements.  Integral floats (JSON numbers) keep working.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return None
+    value = int(value)
+    return value if 0 <= value <= maximum else None
+
+
+def node_worker_capacity(capabilities, worker_mb=512, reserve_mb=2048):
+    """Workers one node advertises it can host: ``(workers, reason)``.
+
+    ``reason`` is None for a trustworthy advertisement, else why the node
+    counts as zero (fail closed).  Sizing mirrors resources.plan: one
+    worker per two logical CPUs and one ``worker_mb`` of RAM each after
+    ``reserve_mb``, capped at NODE_MAX_WORKERS.  An explicit
+    ``workers``/``max_workers`` advertisement is honoured but never above
+    what the advertised cpu/ram support when those are also present.
+    """
+    if not isinstance(capabilities, dict):
+        return 0, "capabilities is not an object"
+    # Same bounded cleaner as registration/planted-row reads: an oversized
+    # or unsafe advertisement cannot reappear here in a stronger form.
+    capabilities = clean_node_capabilities(capabilities)
+    worker = _node_figure(worker_mb, _NODE_MAX_RAM_MB)
+    reserve = _node_figure(reserve_mb, _NODE_MAX_RAM_MB)
+    if not worker or reserve is None:
+        return 0, "invalid worker sizing"
+    caps = []
+    for key in ("workers", "max_workers"):
+        if key in capabilities:
+            explicit = _node_figure(capabilities[key], 1 << 20)
+            if explicit is None:
+                return 0, f"malformed {key}"
+            caps.append(explicit)
+            break
+    cpu_raw = next((capabilities[k] for k in ("cpu_logical", "cpu", "cpu_physical")
+                    if k in capabilities), None)
+    if cpu_raw is not None or "ram_mb" in capabilities:
+        cpu = _node_figure(cpu_raw, _NODE_MAX_CPU)
+        ram = _node_figure(capabilities.get("ram_mb"), _NODE_MAX_RAM_MB)
+        if not cpu:
+            return 0, "malformed cpu capacity"
+        if not ram:
+            return 0, "malformed ram_mb capacity"
+        caps.append(max(1, cpu // 2))
+        caps.append(max(0, (ram - reserve) // worker))
+    if not caps:
+        return 0, "no advertised capacity"
+    return min(*caps, NODE_MAX_WORKERS), None
+
+
+def summarize_node_capacity(nodes, now, stale_after=90, worker_mb=512,
+                            reserve_mb=2048):
+    """Count connected nodes' advertised worker capacity, fail closed.
+
+    ``nodes`` are list_nodes-shaped dicts.  Staleness is recomputed from
+    ``last_seen`` against ``now`` (never trusted from the row): stale,
+    future-dated and garbage timestamps are excluded, as is any node with
+    malformed advertised capacity.  An invalid stale window counts
+    nothing rather than everything.
+    """
+    window = stale_after
+    if (isinstance(window, bool) or not isinstance(window, (int, float))
+            or not math.isfinite(window) or window < 0
+            or isinstance(now, bool) or not isinstance(now, (int, float))
+            or not math.isfinite(now)):
+        window = None
+    elif window > MAX_STALE_AFTER_SECONDS:
+        # Same clamp as list_nodes: a huge configured window must not make
+        # ancient nodes read as connected forever.
+        window = MAX_STALE_AFTER_SECONDS
+    out = {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0,
+           "node_workers": 0, "stale_after_seconds": stale_after, "nodes": []}
+    if not isinstance(nodes, (list, tuple)):
+        if nodes is not None:
+            out["malformed_nodes"] += 1
+        nodes = []
+    for node in nodes[:MAX_LISTED_NODES]:
+        if not isinstance(node, dict):
+            out["malformed_nodes"] += 1
+            continue
+        last_seen = node.get("last_seen")
+        age = None
+        if (isinstance(last_seen, (int, float)) and not isinstance(last_seen, bool)
+                and math.isfinite(last_seen)):
+            age = float(now) - float(last_seen)
+        stale = (window is None or age is None or age > window
+                 or age < -_NODE_CLOCK_SKEW_SECONDS)
+        entry = {"node_id": _clean_node_text(node.get("node_id"), 128) or "",
+                 "name": _clean_node_text(node.get("name"), 64) or "",
+                 "workers": 0, "stale": stale,
+                 "age_seconds": round(max(0.0, age), 3) if age is not None else None,
+                 "malformed": False, "reason": None}
+        if stale:
+            out["stale_nodes"] += 1
+            if (age is None or last_seen < 0
+                    or age < -_NODE_CLOCK_SKEW_SECONDS):
+                entry["malformed"] = True
+                entry["reason"] = "malformed last_seen"
+                out["malformed_nodes"] += 1
+        else:
+            out["connected_nodes"] += 1
+            workers, reason = node_worker_capacity(
+                node.get("capabilities"), worker_mb=worker_mb, reserve_mb=reserve_mb)
+            entry["workers"] = workers
+            if reason is not None:
+                entry["malformed"] = True
+                entry["reason"] = reason
+                out["malformed_nodes"] += 1
+            out["node_workers"] += workers
+        out["nodes"].append(entry)
+    return out
 
 
 class Store:
@@ -1596,6 +1729,18 @@ class Store:
             out.append(item)
         return out
 
+    def node_capacity(self, stale_after=None, worker_mb=512, reserve_mb=2048):
+        """Counted worker capacity of connected nodes (see summarize_*)."""
+        if stale_after is None:
+            cfg = self.cfg if isinstance(self.cfg, dict) else {}
+            nodes_cfg = cfg.get("nodes")
+            if not isinstance(nodes_cfg, dict):
+                nodes_cfg = {}
+            stale_after = nodes_cfg.get("stale_after_seconds", 90)
+        return summarize_node_capacity(
+            self.list_nodes(stale_after=stale_after), now=self.clock(),
+            stale_after=stale_after, worker_mb=worker_mb, reserve_mb=reserve_mb)
+
     def delete_node(self, node_id, token):
         with self.tx() as db:
             row = db.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
@@ -1605,3 +1750,312 @@ class Store:
                 return "forbidden"
             db.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
         return "ok"
+
+
+# -- read-only store/quota report ----------------------------------------------
+# Store() creates/chmods the state dir, database and marker, and every
+# summary method opens a BEGIN IMMEDIATE transaction, so there was no way to
+# ask "what quota state is actually persisted?" without mutating it.  This
+# is deliberately not the quota forecast (megacook.quota, which answers
+# which free lane frees next from config): it needs no config, computes no
+# availability/reset, and inventories the persisted rows as stored.
+# It opens SQLite mode=ro&immutable=1 through a pinned O_NOFOLLOW fd,
+# creates/deletes/sends nothing, and never returns row content that could
+# carry secrets: no state values, event errors, node names/addresses/token
+# digests, task ids or unknown table/bucket names -- counts only for those.
+_REPORT_TABLES = (
+    "buckets", "minute_events", "cooldowns", "events", "usage",
+    "provider_quota_headers", "priority_usage", "tasks", "task_requests",
+    "prefix_changes", "state", "rate_limits", "provider_ledger",
+    "structured_counts", "nodes",
+)
+_REPORT_BUCKET_PREFIXES = ("provider:", "model:", "neurons:", "monthly:")
+_REPORT_MAX_SCAN = 512
+
+
+def _report_num(value):
+    """Finite non-negative float for a persisted number, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _report_name(value, prefixes=()):
+    """Bounded printable persisted name, else None (never echo the raw)."""
+    if _clean_node_text(value, 256) is None or not value or " " in value:
+        return None
+    if prefixes and not value.startswith(prefixes):
+        return None
+    return value
+
+
+def store_report(db_path, now=None, limit=100) -> dict:
+    """Inventory persisted quota state at `db_path`, strictly read-only.
+
+    Missing/empty/symlinked/corrupt databases and a non-empty WAL sidecar
+    (which immutable reads would silently undercount) are reported in
+    ``error`` rather than created, followed or guessed at.  Bucket and
+    cooldown listings are bounded by `limit` (clamped 1..512); corrupt
+    planted rows (unknown bucket prefix, TEXT/negative/non-finite numbers,
+    control characters) are counted in ``corrupt_rows``, never echoed.
+    """
+    stamp = _report_num(now) if now is not None else None
+    if stamp is None:
+        stamp = time.time()
+    try:
+        limit = 100 if isinstance(limit, bool) else int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 100
+    limit = min(max(limit, 1), _REPORT_MAX_SCAN)
+    if not isinstance(db_path, (str, Path)) or not str(db_path):
+        path = Path(".")
+        out_path_error = True
+    else:
+        path = Path(db_path).expanduser()
+        out_path_error = False
+    out = {
+        "generated_at": stamp, "db_exists": False, "db_kind": "missing",
+        "db_size_bytes": None, "marker_present": False, "marker_kind": "missing",
+        "tables": {name: None for name in _REPORT_TABLES},
+        "missing_tables": list(_REPORT_TABLES), "extra_tables_count": 0,
+        "buckets": [], "buckets_total": 0, "buckets_truncated": False,
+        "cooldowns": [], "cooldowns_total": 0, "cooldowns_active": 0,
+        "cooldowns_active_partial": False,
+        "cooldowns_truncated": False, "minute_events_last_minute": None,
+        "corrupt_rows": 0, "error": None, "read_only": True,
+        "creates_nothing": True, "spend_gbp": 0.0,
+    }
+    if out_path_error:
+        out.update(db_kind="unreadable", error="no quota database path given")
+        return out
+    try:
+        marker_info = os.lstat(path.parent / MARKER)
+    except OSError:
+        marker_info = None
+    if marker_info is not None:
+        if stat.S_ISREG(marker_info.st_mode) and marker_info.st_nlink == 1:
+            out["marker_present"] = True
+            out["marker_kind"] = "regular-file"
+        elif stat.S_ISLNK(marker_info.st_mode):
+            out["marker_kind"] = "symlink"
+        else:
+            out["marker_kind"] = "not-a-regular-file"
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        out["error"] = ("quota database is missing"
+                        + (" but the initialised marker exists; counters may "
+                           "have been lost" if out["marker_present"] else
+                           "; nothing was created"))
+        return out
+    except OSError as exc:
+        out.update(db_kind="unreadable",
+                   error=f"quota database cannot be inspected ({type(exc).__name__})")
+        return out
+    out["db_exists"] = True
+    out["db_size_bytes"] = info.st_size
+    if stat.S_ISLNK(info.st_mode):
+        out.update(db_kind="symlink",
+                   error="quota database is a symlink; refusing to follow it")
+        return out
+    if not stat.S_ISREG(info.st_mode):
+        out.update(db_kind="not-a-regular-file",
+                   error="quota database is not a regular file; refusing to open it")
+        return out
+    if info.st_nlink != 1:
+        out.update(db_kind="hardlink",
+                   error="quota database is hardlinked; refusing to open it")
+        return out
+    out["db_kind"] = "regular-file"
+    if info.st_size == 0:
+        out["error"] = ("quota database is empty"
+                        + (" but the initialised marker exists; counters may "
+                           "have been lost" if out["marker_present"] else ""))
+        return out
+    try:
+        wal_info = os.lstat(str(path) + "-wal")
+    except OSError:
+        wal_info = None
+    # A symlink/FIFO WAL has lstat size 0 or path-length, not content size:
+    # any non-regular sidecar, or a non-empty regular one, means immutable
+    # reads could silently undercount.
+    if wal_info is not None and (not stat.S_ISREG(wal_info.st_mode)
+                                 or wal_info.st_size):
+        out["error"] = ("quota database has a WAL sidecar; a "
+                        "read-only report would undercount, so none was made")
+        return out
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        out.update(db_kind="unreadable",
+                   error=f"quota database cannot be opened ({type(exc).__name__})")
+        return out
+    try:
+        pinned = os.fstat(fd)
+        if not stat.S_ISREG(pinned.st_mode) or pinned.st_nlink != 1:
+            out.update(db_kind="not-a-regular-file",
+                       error="quota database changed while opening; refusing it")
+            return out
+        proc = f"/proc/self/fd/{fd}"
+        if os.path.exists(proc):
+            uri = f"file:{proc}?mode=ro&immutable=1"
+        else:  # pragma: no cover - megacook is Linux-only, /proc is expected
+            from urllib.parse import quote
+            uri = f"file:{quote(str(path.absolute()))}?mode=ro&immutable=1"
+        try:
+            db = sqlite3.connect(uri, uri=True, timeout=5)
+        except sqlite3.Error as exc:
+            out["error"] = f"quota database unreadable ({type(exc).__name__})"
+            return out
+        try:
+            _fill_store_report(db, out, stamp, limit)
+        except sqlite3.Error as exc:
+            out["error"] = (f"quota database unreadable or corrupt "
+                            f"({type(exc).__name__}); counts may be partial")
+        finally:
+            db.close()
+    finally:
+        os.close(fd)
+    return out
+
+
+def _fill_store_report(db, out, stamp, limit):
+    placeholders = ",".join("?" * len(_REPORT_TABLES))
+    names = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        f"AND name IN ({placeholders})", _REPORT_TABLES)}
+    out["missing_tables"] = [n for n in _REPORT_TABLES if n not in names]
+    out["extra_tables_count"] = int(db.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+        f"AND name NOT LIKE 'sqlite_%' AND name NOT IN ({placeholders})",
+        _REPORT_TABLES).fetchone()[0])
+    for name in _REPORT_TABLES:
+        if name in names:
+            out["tables"][name] = int(
+                db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
+    if "minute_events" in names:
+        out["minute_events_last_minute"] = int(db.execute(
+            "SELECT COUNT(*) FROM minute_events WHERE "
+            "typeof(ts) IN ('integer','real') AND ts>? AND ts<=?",
+            (stamp - 60, stamp)).fetchone()[0])
+    if "buckets" in names:
+        out["buckets_total"] = out["tables"]["buckets"]
+        rows = db.execute(
+            "SELECT substr(key,1,257),"
+            " CASE WHEN typeof(tokens) IN ('integer','real') THEN tokens END,"
+            " CASE WHEN typeof(updated) IN ('integer','real') THEN updated END,"
+            " CASE WHEN typeof(day_start) IN ('integer','real') THEN day_start END,"
+            " CASE WHEN typeof(daily_used) IN ('integer','real') THEN daily_used END"
+            " FROM buckets ORDER BY key LIMIT ?", (_REPORT_MAX_SCAN,)).fetchall()
+        valid = 0
+        for key, tokens, updated, day_start, daily_used in rows:
+            nums = [_report_num(v) for v in (tokens, updated, day_start, daily_used)]
+            name = _report_name(key, _REPORT_BUCKET_PREFIXES)
+            if name is None or any(v is None for v in nums):
+                out["corrupt_rows"] += 1
+                continue
+            valid += 1
+            if len(out["buckets"]) < limit:
+                out["buckets"].append({
+                    "key": name, "tokens": nums[0], "updated": nums[1],
+                    "day_start": nums[2], "daily_used": nums[3]})
+        # Truncated means valid rows exist beyond the listing/scan window;
+        # corrupt rows skipped inside the window are not truncation.
+        out["buckets_truncated"] = (valid > len(out["buckets"])
+                                    or out["buckets_total"] > len(rows))
+    if "cooldowns" in names:
+        out["cooldowns_total"] = out["tables"]["cooldowns"]
+        rows = db.execute(
+            "SELECT substr(provider,1,257),"
+            " CASE WHEN typeof(until) IN ('integer','real') THEN until END,"
+            " CASE WHEN typeof(failures) IN ('integer','real') THEN failures END"
+            " FROM cooldowns ORDER BY provider LIMIT ?",
+            (_REPORT_MAX_SCAN,)).fetchall()
+        valid = 0
+        for provider, until, failures in rows:
+            name = _report_name(provider)
+            until_num, failures_num = _report_num(until), _report_num(failures)
+            if name is None or until_num is None or failures_num is None:
+                out["corrupt_rows"] += 1
+                continue
+            valid += 1
+            active = until_num > stamp
+            out["cooldowns_active"] += int(active)
+            if len(out["cooldowns"]) < limit:
+                out["cooldowns"].append({
+                    "provider": name, "until": until_num,
+                    "failures": int(failures_num), "active": active})
+        out["cooldowns_truncated"] = (valid > len(out["cooldowns"])
+                                      or out["cooldowns_total"] > len(rows))
+        # Active is counted over the scanned window only; say so when the
+        # table is bigger than the window instead of undercounting silently.
+        out["cooldowns_active_partial"] = out["cooldowns_total"] > len(rows)
+
+
+def _render_store_report(out) -> str:
+    lines = [f"store report: {out['db_kind']}"
+             + (f", {out['db_size_bytes']} bytes" if out["db_size_bytes"] else "")
+             + f", marker {'present' if out['marker_present'] else 'absent'}"
+             + " (read-only, spend £0.00)"]
+    if out["error"]:
+        lines.append(f"error: {out['error']}")
+    present = {k: v for k, v in out["tables"].items() if v is not None}
+    lines.append("tables: " + (", ".join(f"{k}={v}" for k, v in present.items())
+                               or "none"))
+    if out["missing_tables"]:
+        lines.append("missing tables: " + ", ".join(out["missing_tables"]))
+    lines.append(f"buckets: {out['buckets_total']} total, "
+                 f"{out['corrupt_rows']} corrupt rows counted, "
+                 f"cooldowns active {out['cooldowns_active']}/"
+                 f"{out['cooldowns_total']}")
+    for bucket in out["buckets"]:
+        lines.append(f"  {bucket['key']}: daily_used={bucket['daily_used']:g} "
+                     f"tokens={bucket['tokens']:g}")
+    for cool in out["cooldowns"]:
+        if cool["active"]:
+            lines.append(f"  cooldown {cool['provider']}: until "
+                         f"{cool['until']:.0f} failures={cool['failures']}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.store report [--db P | --config P] [--json]``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.store")
+    sub = parser.add_subparsers(dest="command", required=True)
+    rep = sub.add_parser(
+        "report", help="read-only inventory of persisted quota state; "
+                       "creates/sends/spends nothing")
+    group = rep.add_mutually_exclusive_group()
+    group.add_argument("--db", default=None, help="quota database path")
+    group.add_argument("--config", default=None,
+                       help="config file locating the state dir "
+                            "(default: discovered config)")
+    rep.add_argument("--limit", type=int, default=100,
+                     help="max buckets/cooldowns listed (clamped 1..512)")
+    rep.add_argument("--json", action="store_true", help="emit JSON")
+    args = parser.parse_args(argv)
+    if args.db:
+        db_path = Path(args.db).expanduser()
+    else:
+        from .config import ConfigError, load
+        try:
+            db_path = state_dir(load(args.config)) / "megacook.sqlite3"
+        except (ConfigError, OSError, ValueError) as exc:
+            print(f"store report: cannot locate quota database "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            return 2
+    out = store_report(db_path, limit=args.limit)
+    print(json.dumps(out, indent=2, sort_keys=True) if args.json
+          else _render_store_report(out))
+    return 1 if out["error"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -23,6 +23,19 @@ Privacy is unchanged: files are 0600 from creation, a symlinked
 append/rotate sequence is serialised with a private lock file so two
 concurrent recorders cannot interleave a rotation.
 
+Credentials are redacted before the size caps (#376): journal lines are
+where a provider error or debug print can echo a key, and
+``crash-latest.json`` is the shareable debugging artifact. Exact values
+of cfg-named secret env vars (provider ``api_key_env``/``account_id_env``,
+heartbeat ``secret_env``) are swept first, longest first, mirroring the
+doctor's known-credential sweep; credential shapes
+(``privacy.CREDENTIAL_PATTERNS``, plus ``Authorization:`` header values
+and URL userinfo passwords) are swept second. Redacting before capping
+means a secret straddling the truncation boundary cannot leak a prefix.
+Malformed cfg falls back to pattern-only redaction, and a hostile
+``__str__`` falls back to a placeholder, so recording a crash still
+never masks the crash itself. Ordinary text is byte-identical.
+
 Reading back (``list_crashes``/``show_crash``, or
 ``python3 -m megacook.crashlog list|show``) is the operator's view of
 that log, newest first. It is bounded and fail-closed like the writer:
@@ -40,6 +53,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -49,6 +63,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import state_dir
+from .hooks import secret_names
+from .privacy import CREDENTIAL_PATTERNS
 from .private_fs import atomic_write_text, open_private_lock
 
 MAX_CRASH_LOG_BYTES = 1024 * 1024
@@ -62,6 +78,29 @@ MAX_LIST_LIMIT = 200
 MAX_RECORD_BYTES = 512 * 1024
 _RECORD_FIELDS = ("timestamp", "unit", "result", "exit_code", "exit_status")
 _TRUNCATED = "...[truncated]"
+_REDACTED = "[redacted]"
+# Pattern redaction runs on at most this prefix: far beyond the final
+# caps, so nothing that survives capping escapes the sweep, while a
+# huge planted line cannot make the recorder do unbounded regex work.
+# Exact known-secret values are swept over the full text first.
+_MAX_REDACT_CHARS = 16384
+# Shapes CREDENTIAL_PATTERNS does not cover, keeping the readable name.
+# The URL patterns must not eat an ordinary host:port: the @-form needs
+# the closing @, and the truncated form needs a long non-numeric
+# password, which a port never is.
+_EXTRA_PATTERNS = (
+    r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token)?\s*)\S+",
+    r"(?i)\b((?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|"
+    r"secret[ _-]?key|client[ _-]?secret|password|passwd|passphrase)\b"
+    r"\s*(?:[:=]|is)\s*[\"']?)[^\s\"']+",
+    r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@",
+    r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)"
+    r"(?=[^/\s@]*[A-Za-z])[^/\s@]{8,}",
+    r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]{20,}@",
+)
+_EXTRA_RES = tuple(re.compile(pattern) for pattern in _EXTRA_PATTERNS)
+_CREDENTIAL_RES = tuple(re.compile(pattern)
+                        for pattern in CREDENTIAL_PATTERNS)
 # datetime.fromtimestamp range guard (9999-12-31T23:59:59Z).
 _MAX_TIMESTAMP = 253402300799
 
@@ -94,17 +133,63 @@ def _coerce_text(value) -> str:
         return bytes(value).decode("utf-8", "replace")
     if value is None:
         return ""
-    return str(value)
+    try:
+        return str(value)
+    except Exception:
+        # A hostile __str__ must not mask the crash being recorded, and
+        # its message may itself carry a secret: name only the type.
+        return f"<unprintable {type(value).__name__}>"
 
 
-def _cap_text(value, max_chars: int) -> str:
-    text = _coerce_text(value)
+def _known_secrets(cfg, env) -> list[str]:
+    """Exact cfg-named secret values present in env, longest first.
+
+    Raw and stripped forms both count (the router strips keys before
+    use); values under 4 chars are ignored, as in the doctor, so an
+    ordinary short word is never blanked. Malformed cfg yields no
+    known values rather than raising: pattern redaction still applies
+    and the crash is still recorded.
+    """
+    try:
+        names = secret_names(cfg)
+    except Exception:
+        return []
+    values = set()
+    for name in names:
+        try:
+            raw = env.get(name, "")
+        except Exception:
+            continue
+        if not isinstance(raw, str):
+            continue
+        for value in (raw, raw.strip()):
+            if len(value) >= 4:
+                values.add(value)
+    return sorted(values, key=len, reverse=True)
+
+
+def _redact(text: str, secrets) -> str:
+    for value in secrets:
+        text = text.replace(value, _REDACTED)
+    if len(text) > _MAX_REDACT_CHARS:
+        text = text[:_MAX_REDACT_CHARS]
+    for pattern in _EXTRA_RES:
+        text = pattern.sub(
+            lambda m: m.group(1) + _REDACTED
+            + ("@" if m.group(0).endswith("@") else ""), text)
+    for pattern in _CREDENTIAL_RES:
+        text = pattern.sub(_REDACTED, text)
+    return text
+
+
+def _cap_text(value, max_chars: int, secrets=()) -> str:
+    text = _redact(_coerce_text(value), secrets)
     if len(text) <= max_chars:
         return text
     return text[:max_chars - len(_TRUNCATED)] + _TRUNCATED
 
 
-def _bounded_log_lines(log_lines) -> list[str]:
+def _bounded_log_lines(log_lines, secrets=()) -> list[str]:
     if isinstance(log_lines, (str, bytes, bytearray)):
         items = [log_lines]
     else:
@@ -116,7 +201,7 @@ def _bounded_log_lines(log_lines) -> list[str]:
     if omitted > 0:
         marker = f"{_TRUNCATED} {omitted + 1} earlier log lines omitted"
         items = [marker] + items[-(MAX_LOG_LINES - 1):]
-    return [_cap_text(item, MAX_LINE_CHARS) for item in items]
+    return [_cap_text(item, MAX_LINE_CHARS, secrets) for item in items]
 
 
 def _stamp(clock) -> str:
@@ -216,13 +301,14 @@ def record_crash(cfg, unit, result=None, exit_code=None, exit_status=None,
     directory = state_dir(cfg)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
+    secrets = _known_secrets(cfg, env)
     record = {
         "timestamp": _stamp(clock),
-        "unit": _cap_text(unit, MAX_FIELD_CHARS),
-        "result": _cap_text(result, MAX_FIELD_CHARS),
-        "exit_code": _cap_text(exit_code, MAX_FIELD_CHARS),
-        "exit_status": _cap_text(exit_status, MAX_FIELD_CHARS),
-        "log_lines": _bounded_log_lines(log_lines),
+        "unit": _cap_text(unit, MAX_FIELD_CHARS, secrets),
+        "result": _cap_text(result, MAX_FIELD_CHARS, secrets),
+        "exit_code": _cap_text(exit_code, MAX_FIELD_CHARS, secrets),
+        "exit_status": _cap_text(exit_status, MAX_FIELD_CHARS, secrets),
+        "log_lines": _bounded_log_lines(log_lines, secrets),
     }
     payload = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
     path = directory / "crash.log"

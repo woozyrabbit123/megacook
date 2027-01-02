@@ -374,6 +374,21 @@ JSON. Before any build it reports every task as pending.
 megacook vibe status ./vibe-demo
 ```
 
+## megacook node
+
+`megacook node` joins this machine to a router as a worker node and runs
+dispatched jobs. Subcommands: `join` (register + heartbeat; `--work` also
+claims and runs jobs through this machine's local router, `--llm-url`
+overrides the endpoint), `submit` (queue a job for joined nodes), `job`
+(state + result) and `leave`. The join token comes from `--token`,
+`MEGACOOK_NODE_JOIN_TOKEN` or `[nodes] join_token`.
+
+```bash
+megacook node join http://127.0.0.1:8787 --work
+megacook node submit http://127.0.0.1:8787 "summarise this" --id job-1
+megacook node job http://127.0.0.1:8787 job-1
+```
+
 ## megacook remote-queue
 
 `megacook remote-queue` is a shared lease-based queue for workers on several

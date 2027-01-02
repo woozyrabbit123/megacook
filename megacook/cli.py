@@ -177,11 +177,99 @@ def _node_config(args):
         return None
 
 
+class _NodeDispatchClient:
+    """QueueClient-shaped adapter over the router's node-dispatch routes.
+
+    Lets RemoteQueueWorker (lease heartbeat, bounded LLM call, abandon on
+    failure) run jobs claimed from the router this node joined, with the
+    join token in the Authorization header and the node token in the body.
+    """
+
+    def __init__(self, router_url, join_token, node_id, node_token):
+        self.router_url = router_url.rstrip("/")
+        self.join_token = join_token
+        self.node_id = node_id
+        self.node_token = node_token
+
+    def _post(self, path, body):
+        from .remote_queue import QueueClientError
+        try:
+            return _node_http_json(
+                "POST", f"{self.router_url}{path}", self.join_token,
+                {"node_token": self.node_token, **body})
+        except RuntimeError as e:
+            raise QueueClientError(_node_http_status(e) or 0, str(e)) from None
+
+    def claim(self, node, worker_id, cap=1, accept_models=None):
+        return self._post(f"/v1/nodes/{self.node_id}/claim",
+                          {"worker_id": worker_id,
+                           "accept_models": accept_models})
+
+    def heartbeat(self, lease_id):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/heartbeat", {})
+
+    def finish(self, lease_id, **fields):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/finish", fields)
+
+    def abandon(self, lease_id, reason="abandoned"):
+        return self._post(f"/v1/nodes/{self.node_id}/jobs/{lease_id}/abandon",
+                          {"reason": reason})
+
+
+def _node_work(args, router_url, token, node_id, node_token, name):
+    """Claim and run dispatched jobs via this machine's local LLM endpoint.
+
+    The endpoint is the node's own megacook router by default, so the £0
+    free-only wall, kill switch and privacy gates apply to execution; a
+    non-loopback --llm-url is refused by RemoteQueueWorker unless the
+    operator passes --allow-remote-llm.
+    """
+    from .remote_queue import QueueClientError, RemoteQueueWorker
+    client = _NodeDispatchClient(router_url, token, node_id, node_token)
+    worker = RemoteQueueWorker(
+        client, node=node_id, worker_id=name,
+        llm_url=args.llm_url or "http://127.0.0.1:8787/v1",
+        model=getattr(args, "model", None),
+        poll_seconds=2.0,
+        allow_remote_llm=bool(getattr(args, "allow_remote_llm", False)))
+    import time as _time
+    try:
+        if args.once:
+            print(json.dumps(worker.run_once(), indent=2))
+            return 0
+        print(f"megacook: node {node_id} working dispatched jobs "
+              "(Ctrl-C to stop)", file=sys.stderr)
+        while True:  # stream records; never accumulate them in memory
+            record = worker.run_once()
+            if record.get("claimed"):
+                print(json.dumps(record), flush=True)
+            else:
+                _time.sleep(worker.poll_seconds)
+    except QueueClientError as e:
+        print(f"megacook: node dispatch failed: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+
 def _node_command(args):
     import socket
     import time as _time
     router_url = args.router_url.rstrip("/")
     token = _node_join_token_arg(args, _node_config(args))
+    if args.node_command == "submit":
+        body = {"prompt": args.prompt}
+        if getattr(args, "id", None):
+            body["id"] = args.id
+        if getattr(args, "model", None):
+            body["model"] = args.model
+        out = _node_http_json("POST", f"{router_url}/v1/nodes/jobs", token, body)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.node_command == "job":
+        out = _node_http_json("GET", f"{router_url}/v1/nodes/jobs/{args.job_id}",
+                              token)
+        print(json.dumps(out, indent=2))
+        return 0
     if args.node_command == "leave":
         node_token = getattr(args, "node_token", None) or os.environ.get("MEGACOOK_NODE_TOKEN")
         if not node_token:
@@ -208,6 +296,8 @@ def _node_command(args):
     node_token = node.get("token")
     print(json.dumps({"registered": True, "node_id": node_id, "name": name, "router": router_url,
                       "capabilities": caps, "node_token": node_token}, indent=2))
+    if getattr(args, "work", False):
+        return _node_work(args, router_url, token, node_id, node_token, name)
     if args.once:
         hb = _node_http_json("POST", f"{router_url}/v1/nodes/{node_id}/heartbeat", token,
                              {"node_token": node_token})
@@ -535,6 +625,23 @@ def main(argv=None):
     nj.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
     nj.add_argument("--interval", type=_seconds(allow_zero=True), default=30.0, help="heartbeat interval seconds")
     nj.add_argument("--once", action="store_true", help="register and send one heartbeat, then exit")
+    nj.add_argument("--work", action="store_true",
+                    help="after joining, claim and run dispatched jobs (see node submit)")
+    nj.add_argument("--llm-url", help="local OpenAI-compatible endpoint for --work "
+                    "(default http://127.0.0.1:8787/v1, this machine's megacook router)")
+    nj.add_argument("--model", help="model for --work jobs without one (default auto)")
+    nj.add_argument("--allow-remote-llm", action="store_true",
+                    help="allow a non-loopback --llm-url (prompts leave this machine)")
+    ns = nsub.add_parser("submit", help="submit a job for joined worker nodes to run")
+    ns.add_argument("router_url")
+    ns.add_argument("prompt")
+    ns.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
+    ns.add_argument("--id", help="stable job id (resubmitting the same id is a no-op)")
+    ns.add_argument("--model", help="pin the job to a free model id")
+    njob = nsub.add_parser("job", help="show a submitted node job's state and result")
+    njob.add_argument("router_url")
+    njob.add_argument("job_id")
+    njob.add_argument("--token", help="join token (or MEGACOOK_NODE_JOIN_TOKEN / nodes.join_token)")
     nl = nsub.add_parser("leave", help="remove a node registration from the router")
     nl.add_argument("router_url")
     nl.add_argument("node_id")

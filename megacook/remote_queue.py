@@ -398,7 +398,7 @@ class QueueStore:
             counts = _counts(state)
             return {"job": payload, "queue": counts}
 
-    def heartbeat(self, lease_id):
+    def heartbeat(self, lease_id, expected_node=None):
         lease_id = _text(lease_id, "lease_id", limit=96)
         with self._transaction() as state:
             now = self._now(state)
@@ -408,6 +408,8 @@ class QueueStore:
             lease = job.get("lease") or {}
             if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
                 raise QueueError("lease_lost", "lease is not active", 409)
+            if expected_node is not None and lease.get("node") != expected_node:
+                raise QueueError("forbidden", "lease belongs to another node", 403)
             if float(lease.get("lease_until_ts") or 0) <= now:
                 self._expire(state, now)
                 raise QueueError("lease_lost", "lease expired", 409)
@@ -419,11 +421,28 @@ class QueueStore:
                     "heartbeats": lease["heartbeats"]}
 
     def finish(self, lease_id, outcome="done", answer=None, model=None, provider=None,
-               tokens_in=0, tokens_out=0, duration_s=0, error=None, meta=None):
+               tokens_in=0, tokens_out=0, duration_s=0, error=None, meta=None,
+               expected_node=None):
         lease_id = _text(lease_id, "lease_id", limit=96)
         outcome = _text(outcome, "outcome", limit=16)
         if outcome not in OUTCOMES:
             raise QueueError("bad_request", "outcome must be one of %s" % (OUTCOMES,))
+        # Validate counts before touching state: a hostile tokens_in must
+        # refuse the finish, not half-apply it (state saved on the way out).
+        counts = {}
+        for field, value in (("tokens_in", tokens_in),
+                             ("tokens_out", tokens_out),
+                             ("duration_s", duration_s)):
+            if isinstance(value, bool) or value is None:
+                counts[field] = 0 if value is None else None
+            elif isinstance(value, (int, float)) and math.isfinite(value) \
+                    and 0 <= value < 2 ** 63:
+                counts[field] = int(value)
+            else:
+                counts[field] = None
+            if counts[field] is None:
+                raise QueueError("bad_request",
+                                 "%s must be a non-negative number" % field)
         answer = answer if answer is None else str(answer)
         if answer and len(answer) > MAX_ANSWER_BYTES:
             answer = answer[:MAX_ANSWER_BYTES] + "\n[truncated by remote queue]"
@@ -435,6 +454,8 @@ class QueueStore:
             lease = job.get("lease") or {}
             if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
                 raise QueueError("lease_lost", "lease is not active", 409)
+            if expected_node is not None and lease.get("node") != expected_node:
+                raise QueueError("forbidden", "lease belongs to another node", 403)
             if float(lease.get("lease_until_ts") or 0) <= now:
                 self._expire(state, now)
                 raise QueueError("lease_lost", "lease expired before finish", 409)
@@ -444,8 +465,9 @@ class QueueStore:
             job["result"] = {
                 "outcome": outcome, "answer": answer or "",
                 "model": model, "provider": provider,
-                "tokens_in": int(tokens_in or 0), "tokens_out": int(tokens_out or 0),
-                "duration_s": int(duration_s or 0),
+                "tokens_in": counts["tokens_in"],
+                "tokens_out": counts["tokens_out"],
+                "duration_s": counts["duration_s"],
                 "error": error, "meta": meta or {},
                 "node": lease.get("node"), "worker_id": lease.get("worker_id"),
                 "attempt": job.get("attempts"), "lease_id": lease_id,
@@ -456,7 +478,7 @@ class QueueStore:
                                 "lease_id": lease_id})
             return {"ok": True, "id": job["id"], "state": job["state"]}
 
-    def abandon(self, lease_id, reason="abandoned"):
+    def abandon(self, lease_id, reason="abandoned", expected_node=None):
         lease_id = _text(lease_id, "lease_id", limit=96)
         reason = _text(reason, "reason", limit=512, allow_empty=True)
         with self._transaction() as state:
@@ -467,6 +489,8 @@ class QueueStore:
             lease = job.get("lease") or {}
             if job.get("state") != "leased" or lease.get("lease_id") != lease_id:
                 raise QueueError("lease_lost", "lease is not active", 409)
+            if expected_node is not None and lease.get("node") != expected_node:
+                raise QueueError("forbidden", "lease belongs to another node", 403)
             if float(lease.get("lease_until_ts") or 0) <= now:
                 self._expire(state, now)
                 raise QueueError("lease_lost", "lease expired before abandon", 409)
@@ -850,13 +874,13 @@ class QueueClient:
             body["accept_models"] = list(accept_models)
         return self.request("POST", "/claim", body)
 
-    def heartbeat(self, lease_id):
+    def heartbeat(self, lease_id, expected_node=None):
         return self.request("POST", "/heartbeat", {"lease_id": lease_id})
 
     def finish(self, lease_id, **fields):
         return self.request("POST", "/finish", {"lease_id": lease_id, **fields})
 
-    def abandon(self, lease_id, reason="abandoned"):
+    def abandon(self, lease_id, reason="abandoned", expected_node=None):
         return self.request("POST", "/abandon", {"lease_id": lease_id, "reason": reason})
 
 

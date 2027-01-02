@@ -674,8 +674,8 @@ def test_additions_block_content(tmp_path):
     assert "booster" not in paid["unlocks"]
     assert "trial credit" not in keys["unlocks"]
     node = adds[3]
-    assert "not yet wired" in node["connected_now"]
-    assert "not yet wired" in node["unlocks"]
+    assert "node join --work" in node["connected_now"]
+    assert "dispatched" in node["unlocks"]
     cpu = adds[4]
     assert "logical CPU" in cpu["connected_now"]
     assert "worker plan" in cpu["connected_now"]
@@ -704,7 +704,7 @@ def test_render_shows_zero_cost_and_additions(tmp_path):
     assert "default template £0-valid: ok" in text
     assert "ADDITIONS (connected now -> what it unlocks)" in text
     assert "walk-up" in text
-    assert "not yet wired" in text
+    assert "node join --work" in text
     assert "paid providers are hard-denied" in text
     assert "optional booster lane" not in text
     assert "worker plan" in text

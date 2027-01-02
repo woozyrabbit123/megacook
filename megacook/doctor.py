@@ -347,8 +347,8 @@ def _read_node_capacity(cfg: dict):
 def _node_addition(node_capacity) -> dict:
     """another_machine additions row from counted node capacity.
 
-    Capacity counting is wired (autoscaler cluster cap + here); remote
-    dispatch is not, and the row says so in every state.
+    Capacity counting (autoscaler cluster cap + here) and job dispatch
+    (`node submit` / `node join --work`) are both wired.
     """
     cap = node_capacity if isinstance(node_capacity, dict) else {}
 
@@ -364,11 +364,9 @@ def _node_addition(node_capacity) -> dict:
     malformed = _count("malformed_nodes")
     if isinstance(cap.get("error"), str) and cap["error"]:
         return {"name": "another_machine", "status": "warn",
-                "connected_now": f"{cap['error']}; node capacity counted as 0"
-                                 " (dispatch not yet wired)",
+                "connected_now": f"{cap['error']}; node capacity counted as 0",
                 "unlocks": "another machine -> worker node capacity counted by"
-                           " the autoscaler once the registry is readable"
-                           " (dispatch not yet wired)"}
+                           " the autoscaler once the registry is readable"}
     if connected:
         now = (f"connected: {connected} worker node(s) adding {workers}"
                " counted worker(s)")
@@ -380,16 +378,16 @@ def _node_addition(node_capacity) -> dict:
                 "status": "ok" if workers else "warn",
                 "connected_now": now,
                 "unlocks": f"worker nodes unlock +{workers} worker capacity"
-                           " in the autoscaler cluster cap (dispatch not yet"
-                           " wired; local target unchanged until it lands)"}
-    now = "none connected (worker-node dispatch not yet wired; capacity counting is wired)"
+                           " in the autoscaler cluster cap and run dispatched"
+                           " jobs (node submit / node join --work)"}
+    now = "none connected (join one with: megacook node join --work)"
     if stale:
         now += f"; {stale} stale node(s) excluded"
     return {"name": "another_machine", "status": "info",
             "connected_now": now,
             "unlocks": "another machine -> worker node: connected nodes add"
-                       " counted worker capacity to the autoscaler cluster"
-                       " cap (dispatch not yet wired)"}
+                       " counted worker capacity and run dispatched jobs"
+                       " (node submit / node join --work)"}
 
 
 def _additions_report(provider_rows: list, gpu: dict, paid_key_names=(),

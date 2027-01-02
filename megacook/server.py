@@ -296,6 +296,8 @@ def make_server(router, port=None):
                     self.send_json(200, router.stats())
                 elif path == "/v1/status":
                     self.send_json(200, router.status_report())
+                elif path.startswith("/v1/nodes/jobs/"):
+                    self._node_job_result(path[len("/v1/nodes/jobs/"):])
                 elif path == "/v1/nodes":
                     self._node_join_token()  # fails closed on cfg_error
                     stale_after = (router.cfg.get("nodes") or {}).get("stale_after_seconds", 90)
@@ -470,6 +472,102 @@ def make_server(router, port=None):
                 raise RequestError(403, "invalid node token", "forbidden")
             self.send_json(200, {"ok": True, "deleted": node_id})
 
+
+        # -- worker-node dispatch -------------------------------------------
+        # A joined node is given real work: jobs submitted with the join
+        # token are claimed under a lease by a registered node (join token
+        # + its own node token), executed on that machine against its local
+        # free-only router, and finished back here. The queue is the same
+        # lease store as `megacook remote-queue`, hosted by this router so
+        # no second listener or token is needed. The kill switch refuses
+        # claims (jobs stay pending, paused not lost); the £0 wall lives on
+        # the executing node's router, which only routes free models.
+        def _node_queue(self):
+            queue = getattr(router, "_node_job_queue", None)
+            if queue is None:
+                from .config import state_dir
+                from .remote_queue import QueueStore
+                queue = QueueStore(
+                    state_dir(router.cfg) / "node-jobs.json",
+                    clock=router.store.clock)
+                router._node_job_queue = queue
+            return queue
+
+        def _queue_call(self, fn):
+            from .remote_queue import QueueError
+            try:
+                return fn()
+            except QueueError as e:
+                raise RequestError(e.http_status, e.message, e.code) from None
+            except (ValueError, TypeError, OverflowError):
+                # Hostile field types (e.g. tokens_in="x") fail closed as a
+                # client error, never a 500.
+                raise RequestError(400, "invalid job field types",
+                                   "bad_request") from None
+
+        def _auth_node(self, node_id, body):
+            self._check_node_id(node_id)
+            self._require_node_auth(body)
+            token = self._node_token(body)
+            node, status = router.store.heartbeat_node(node_id, token)
+            if status == "unknown":
+                raise RequestError(404, "node not found", "not_found")
+            if status == "forbidden":
+                raise RequestError(403, "invalid node token", "forbidden")
+            return node
+
+        def _submit_node_job(self, body):
+            if not isinstance(body, dict):
+                raise RequestError(400, "request body must be a JSON object")
+            self._require_node_auth(body)
+            result = self._queue_call(lambda: self._node_queue().enqueue(
+                body.get("prompt"), job_id=body.get("id"),
+                kind=body.get("kind", "prompt"), model=body.get("model"),
+                max_attempts=body.get("max_attempts"),
+                max_tokens=body.get("max_tokens")))
+            self.send_json(201, {"ok": True, **result})
+
+        def _node_job_result(self, job_id):
+            self._require_node_auth({})
+            result = self._queue_call(lambda: self._node_queue().job(job_id))
+            self.send_json(200, result)
+
+        def _claim_node_job(self, node_id, body):
+            self._auth_node(node_id, body)
+            from .privacy import kill_switch_on
+            if kill_switch_on(router.cfg):
+                raise RequestError(
+                    503, "kill switch is active; refusing node dispatch",
+                    "kill_switch")
+            worker = body.get("worker_id") or node_id
+            if not isinstance(worker, str) or not worker or len(worker) > 96:
+                raise RequestError(400, "worker_id must be a short string")
+            result = self._queue_call(lambda: self._node_queue().claim(
+                node_id, worker, cap=1,
+                accept_models=body.get("accept_models")))
+            self.send_json(200, result)
+
+        def _node_job_action(self, node_id, lease_id, action, body):
+            self._auth_node(node_id, body)
+            queue = self._node_queue()
+            if action == "heartbeat":
+                result = self._queue_call(lambda: queue.heartbeat(
+                    lease_id, expected_node=node_id))
+            elif action == "finish":
+                result = self._queue_call(lambda: queue.finish(
+                    lease_id, outcome=body.get("outcome", "done"),
+                    answer=body.get("answer"), model=body.get("model"),
+                    provider=body.get("provider"),
+                    tokens_in=body.get("tokens_in", 0),
+                    tokens_out=body.get("tokens_out", 0),
+                    duration_s=body.get("duration_s", 0),
+                    error=body.get("error"), expected_node=node_id))
+            else:  # abandon
+                result = self._queue_call(lambda: queue.abandon(
+                    lease_id, reason=body.get("reason", "abandoned"),
+                    expected_node=node_id))
+            self.send_json(200, result)
+
         def do_DELETE(self):
             try:
                 self.guard()
@@ -519,8 +617,11 @@ def make_server(router, port=None):
                 # here, before the body is read — never forwarded to a
                 # provider under public trust.
                 node_heartbeat = path.startswith("/v1/nodes/") and path.endswith("/heartbeat")
+                node_dispatch = path.startswith("/v1/nodes/") and (
+                    path.endswith("/claim") or "/jobs/" in path)
                 if path not in ("/v1/chat/completions", "/v1/megacook/task",
-                                "/v1/nodes/register") and not node_heartbeat:
+                                "/v1/nodes/register", "/v1/nodes/jobs") \
+                        and not node_heartbeat and not node_dispatch:
                     raise RequestError(404, "not found", "not_found")
                 if router.cfg_error and path == "/v1/chat/completions":
                     raise RequestError(503, f"configuration invalid: {router.cfg_error}", "config_error")
@@ -548,9 +649,26 @@ def make_server(router, port=None):
                 if path == "/v1/nodes/register":
                     self._register_node(body)
                     return
-                if path.startswith("/v1/nodes/") and path.endswith("/heartbeat"):
+                if path.startswith("/v1/nodes/") and path.endswith("/heartbeat") \
+                        and "/jobs/" not in path:
                     node_id = path[len("/v1/nodes/"):-len("/heartbeat")]
                     self._heartbeat_node(node_id, body)
+                    return
+                if path == "/v1/nodes/jobs":
+                    self._submit_node_job(body)
+                    return
+                if path.startswith("/v1/nodes/") and path.endswith("/claim"):
+                    self._claim_node_job(
+                        path[len("/v1/nodes/"):-len("/claim")], body)
+                    return
+                if path.startswith("/v1/nodes/") and "/jobs/" in path:
+                    rest = path[len("/v1/nodes/"):]
+                    node_id, _, tail = rest.partition("/jobs/")
+                    lease_id, _, action = tail.rpartition("/")
+                    if action not in ("heartbeat", "finish", "abandon") \
+                            or not lease_id or "/" in lease_id:
+                        raise RequestError(404, "not found", "not_found")
+                    self._node_job_action(node_id, lease_id, action, body)
                     return
 
                 # Only chat completions is routed. Non-chat endpoints (embeddings,
@@ -679,6 +797,18 @@ ROUTES = (
     {"method": "POST", "path": "/v1/nodes/<node_id>/heartbeat",
      "auth": "loopback Host guard + node join token + node token",
      "description": "worker node heartbeat"},
+    {"method": "POST", "path": "/v1/nodes/jobs",
+     "auth": "loopback Host guard + node join token",
+     "description": "submit a job for joined worker nodes"},
+    {"method": "GET", "path": "/v1/nodes/jobs/<job_id>",
+     "auth": "loopback Host guard + node join token",
+     "description": "node job state and result"},
+    {"method": "POST", "path": "/v1/nodes/<node_id>/claim",
+     "auth": "loopback Host guard + node join token + node token",
+     "description": "claim a queued job under a lease"},
+    {"method": "POST", "path": "/v1/nodes/<node_id>/jobs/<lease_id>/<action>",
+     "auth": "loopback Host guard + node join token + node token",
+     "description": "heartbeat, finish or abandon a claimed job lease"},
     {"method": "DELETE", "path": "/v1/nodes/<node_id>",
      "auth": "loopback Host guard + node join token + node token",
      "description": "remove a worker node"},

@@ -189,8 +189,8 @@ def test_doctor_without_nodes_is_honest_about_dispatch(tmp_path, store):
     report = _doctor_report(tmp_path, store.node_capacity())
     node = next(a for a in report["additions"] if a["name"] == "another_machine")
     assert "none connected" in node["connected_now"]
-    assert "not yet wired" in node["connected_now"]
-    assert "not yet wired" in node["unlocks"]
+    assert "node join --work" in node["connected_now"]
+    assert "dispatched" in node["unlocks"]
     assert report["node_capacity"]["node_workers"] == 0
 
 

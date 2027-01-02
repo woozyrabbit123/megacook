@@ -3,17 +3,17 @@ from megacook import server
 
 def test_catalogue_shape():
     r=server.routes_report()
-    assert r["count"]==len(r["routes"])==11
+    assert r["count"]==len(r["routes"])==15
     assert r["methods"]==["DELETE","GET","POST"]
     keys={(x["method"],x["path"]) for x in r["routes"]}
     assert ("POST","/v1/chat/completions") in keys
     assert ("GET","/health") in keys
-    assert len(keys)==11
+    assert len(keys)==15
 
 def test_no_route_drift_from_handler_source():
     src=pathlib.Path(server.__file__).read_text().split("route catalogue")[0]
     for route in server.ROUTES:
-        for segment in route["path"].split("<node_id>"):
+        for segment in re.split(r"<[^>]+>", route["path"]):
             if segment.strip("/"):
                 assert segment in src, route
 
@@ -23,7 +23,7 @@ def test_report_is_a_copy():
 
 def test_cli_routes_json(capsys):
     assert server.main(["routes","--json"])==0
-    assert json.loads(capsys.readouterr().out)["count"]==11
+    assert json.loads(capsys.readouterr().out)["count"]==15
     assert server.main([])==0
     assert "/v1/chat/completions" in capsys.readouterr().out
 
@@ -41,7 +41,7 @@ def test_auth_column_matches_handler():
 def test_catalogue_covers_every_handler_path_literal():
     src=pathlib.Path(server.__file__).read_text().split("route catalogue")[0]
     literals=set(re.findall(r'path == "(/[^"]*)"',src))
-    literal={x["path"] for x in server.ROUTES if "<node_id>" not in x["path"]}
+    literal={x["path"] for x in server.ROUTES if "<" not in x["path"]}
     assert literal==literals  # a new/removed route must update ROUTES
     assert 'path.startswith("/v1/nodes/")' in src
     assert 'path.endswith("/heartbeat")' in src

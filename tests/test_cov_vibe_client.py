@@ -22,18 +22,35 @@ def _cfg(*models):
 class _Resp:
     def __init__(self, body, model=None):
         self._raw = body if isinstance(body, bytes) else body.encode("utf-8")
+        self._pos = 0
         self.headers = {}
         if model is not None:
             self.headers["X-Megacook-Model"] = model
 
-    def read(self):
-        return self._raw
+    def read(self, size=-1):
+        # Offset-aware like a real response: the client reads in chunks
+        # under a total deadline until EOF.
+        if size is None or size < 0:
+            size = len(self._raw) - self._pos
+        chunk = self._raw[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         return False
+
+
+def _install_opener(monkeypatch, open_fn):
+    """RouterClient builds its own no-proxy/no-redirect opener; stub
+    build_opener so open_fn plays the role urlopen used to."""
+    class _Opener:
+        def open(self, req, timeout=None):
+            return open_fn(req, timeout=timeout)
+    monkeypatch.setattr(client_mod.urllib.request, "build_opener",
+                        lambda *handlers: _Opener())
 
 
 def test_stage_candidates_unknown_stage_raises():
@@ -54,7 +71,7 @@ def test_router_complete_sends_max_tokens_and_returns_served_model(monkeypatch):
             model="served-model",
         )
 
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen", fake_urlopen)
+    _install_opener(monkeypatch, fake_urlopen)
     text, used = RouterClient("http://router.test/", timeout=12, max_tokens=321).complete(
         "spec", "p/m", [{"role": "user", "content": "x"}], "task-1")
     assert text == "  hi  " and used == "served-model"
@@ -71,7 +88,7 @@ def test_router_complete_falls_back_to_requested_model_without_header(monkeypatc
         return _Resp(json.dumps(
             {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}))
 
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen", fake_urlopen)
+    _install_opener(monkeypatch, fake_urlopen)
     text, used = RouterClient("http://router.test").complete("dag", "p/m", [], "t")
     assert text == "ok" and used == "p/m"
 
@@ -80,7 +97,7 @@ def test_router_complete_http_error_is_sanitised(monkeypatch):
     def boom(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
 
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen", boom)
+    _install_opener(monkeypatch, boom)
     with pytest.raises(VibeError, match="router HTTP 429 for spec") as exc:
         RouterClient().complete("spec", "p/m", [], "t")
     assert "Too Many Requests" not in str(exc.value)
@@ -95,7 +112,7 @@ def test_router_complete_transport_errors_are_see_errors(monkeypatch, exc):
     def boom(req, timeout=None):
         raise exc
 
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen", boom)
+    _install_opener(monkeypatch, boom)
     with pytest.raises(VibeError,
                        match=f"router unreachable for spec: {type(exc).__name__}"):
         RouterClient().complete("spec", "p/m", [], "t")
@@ -107,8 +124,7 @@ def test_router_complete_transport_errors_are_see_errors(monkeypatch, exc):
     b'{"choices": [{"message": {}}]}',
 ])
 def test_router_complete_unreadable_reply_raises(monkeypatch, raw):
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen",
-                        lambda req, timeout=None: _Resp(raw))
+    _install_opener(monkeypatch, lambda req, timeout=None: _Resp(raw))
     with pytest.raises(VibeError, match="router gave an unreadable reply for spec"):
         RouterClient().complete("spec", "p/m", [], "t")
 
@@ -117,8 +133,7 @@ def test_router_complete_unreadable_reply_raises(monkeypatch, raw):
 def test_router_complete_empty_reply_raises(monkeypatch, content):
     body = json.dumps({"choices": [{"message": {"content": content},
                                     "finish_reason": "stop"}]})
-    monkeypatch.setattr(client_mod.urllib.request, "urlopen",
-                        lambda req, timeout=None: _Resp(body))
+    _install_opener(monkeypatch, lambda req, timeout=None: _Resp(body))
     with pytest.raises(VibeError, match="router gave an empty reply for spec"):
         RouterClient().complete("spec", "p/m", [], "t")
 

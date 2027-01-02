@@ -476,9 +476,14 @@ def test_truncated_reply_fails_over_instead_of_validating_garbage(cfg, tmp_path)
             self.headers = {"X-Megacook-Model": "m"}
             self._body = json.dumps({"choices": [{"message": {"content": '{"trunc": '},
                                                   "finish_reason": finish}]}).encode()
+            self._pos = 0
 
-        def read(self):
-            return self._body
+        def read(self, size=-1):
+            if size is None or size < 0:
+                size = len(self._body) - self._pos
+            chunk = self._body[self._pos:self._pos + size]
+            self._pos += len(chunk)
+            return chunk
 
         def __enter__(self):
             return self
@@ -487,14 +492,19 @@ def test_truncated_reply_fails_over_instead_of_validating_garbage(cfg, tmp_path)
             return False
 
     import urllib.request
-    real = urllib.request.urlopen
-    urllib.request.urlopen = lambda req, timeout=None: FakeResp("length")
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            return FakeResp("length")
+
+    real = urllib.request.build_opener
+    urllib.request.build_opener = lambda *handlers: FakeOpener()
     try:
         with pytest.raises(VibeError, match="truncated"):
             RouterClient().complete("spec", "cloudflare/@cf/openai/gpt-oss-20b",
                                     [{"role": "user", "content": "x"}], "t")
     finally:
-        urllib.request.urlopen = real
+        urllib.request.build_opener = real
 
     # and a truncating first model is skipped for the next candidate
     class TruncFirst(FakeVibeClient):

@@ -240,8 +240,122 @@ def probe_apple(machine: str, run=subprocess.run) -> list:
     return [{"vendor": "apple", "name": brand, "vram_mb": None, "vram_source": "unified"}]
 
 
-def probe_gpu(system, machine, which=shutil.which, run=subprocess.run) -> dict:
+# PCI vendor ids for the DRM probe.  NVIDIA is deliberately absent:
+# nvidia-smi (above) is authoritative for it, name and VRAM included.
+_DRM_VENDORS = {"1002": ("amd", "AMD"), "8086": ("intel", "Intel")}
+_PCI_IDS_FILES = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids",
+                  "/usr/share/pci.ids")
+_DRM_ROOT = "/sys/class/drm"
+
+
+def _pci_id(text):
+    """A sysfs PCI id (``0x1002``) as four lowercase hex digits, or None."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if len(text) < 3 or len(text) > 6 or text[:2].lower() != "0x" \
+            or any(c not in "0123456789abcdefABCDEF" for c in text[2:]):
+        return None
+    return f"{int(text, 16):04x}"
+
+
+def _pci_ids_name(text, vendor_id, device_id):
+    """Marketing name for a PCI device from pci.ids text, or None."""
+    if not isinstance(text, str) or not text or not device_id \
+            or len(text) > MAX_PROBE_BYTES:
+        return None
+    in_vendor = False
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith("\t"):
+            in_vendor = line[:4].lower() == vendor_id
+        elif in_vendor and not line.startswith("\t\t") \
+                and line[1:5].lower() == device_id:
+            name = line[5:].strip()
+            if not name or len(name) > _MAX_GPU_NAME_CHARS \
+                    or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                return None
+            return name
+    return None
+
+
+def probe_drm(read=read_text, listdir=None, root=_DRM_ROOT) -> list:
+    """AMD/Intel GPUs via DRM sysfs (``/sys/class/drm/cardN/device``).
+
+    Vendor/device ids come from the ``vendor``/``device`` files, the name
+    from pci.ids when present, and dedicated VRAM from amdgpu's
+    ``mem_info_vram_total`` (bytes) where the driver exposes it -- Intel
+    integrated GPUs expose none, so their VRAM stays unknown (None) rather
+    than being guessed from shared RAM.  Anything missing or malformed
+    fails closed to no device / unknown VRAM.  Devices with known VRAM
+    sort first, so a discrete card wins over an integrated GPU for sizing.
+    """
+    def _read(path):
+        try:
+            text = read(path)
+        except (OSError, TypeError, ValueError):
+            return None
+        return text if isinstance(text, str) else None
+
+    try:
+        entries = (listdir or os.listdir)(root)
+    except (OSError, TypeError, ValueError):
+        return []
+    if not isinstance(entries, (list, tuple)) or len(entries) > 4096:
+        return []
+    cards = []
+    for entry in entries:
+        suffix = entry[4:] if isinstance(entry, str) else ""
+        if isinstance(entry, str) and entry.startswith("card") \
+                and 0 < len(suffix) <= 6 and suffix.isascii() and suffix.isdigit():
+            cards.append((int(suffix), entry))
+    if len(cards) > MAX_GPU_DEVICES:
+        return []
+    gpus = []
+    pci_ids = None
+    for _index, card in sorted(cards):
+        device_dir = f"{root}/{card}/device"
+        vendor_id = _pci_id(_read(f"{device_dir}/vendor"))
+        if vendor_id not in _DRM_VENDORS:
+            continue
+        vendor, label = _DRM_VENDORS[vendor_id]
+        device_id = _pci_id(_read(f"{device_dir}/device"))
+        if pci_ids is None:
+            pci_ids = ""
+            for path in _PCI_IDS_FILES:
+                pci_ids = _read(path) or ""
+                if pci_ids:
+                    break
+        name = _pci_ids_name(pci_ids, vendor_id, device_id) or (
+            f"{label} GPU ({vendor_id}:{device_id})" if device_id
+            else f"{label} GPU")
+        vram = None
+        vram_text = (_read(f"{device_dir}/mem_info_vram_total") or "").strip()
+        vram_bytes = int(vram_text) if 0 < len(vram_text) <= 20 \
+            and vram_text.isascii() and vram_text.isdigit() else 0
+        if vram_bytes > 0:
+            vram = vram_bytes // (1024 * 1024)
+            if not 0 < vram <= _MAX_VRAM_MB:
+                vram = None
+        gpus.append({"vendor": vendor, "name": name, "vram_mb": vram,
+                     "vram_source": "dedicated" if vram is not None
+                     or vendor == "amd" else None})
+    gpus.sort(key=lambda g: (g["vram_mb"] is None, -(g["vram_mb"] or 0)))
+    return gpus
+
+
+def probe_gpu(system, machine, which=shutil.which, run=subprocess.run,
+              read=None, listdir=None) -> dict:
+    """Best GPU for sizing: NVIDIA, else AMD/Intel via DRM, else Apple.
+
+    The DRM probe runs only when a ``read``/``listdir`` injection is given
+    (``detect`` always passes its own), so a bare legacy call stays
+    host-independent instead of reading the real sysfs behind the caller.
+    """
     gpus = probe_nvidia(which=which, run=run)
+    if not gpus and system == "Linux" and (read is not None or listdir is not None):
+        gpus = probe_drm(read=read or read_text, listdir=listdir)
     if not gpus and system == "Darwin":
         gpus = probe_apple(machine, run=run)
     if not gpus:
@@ -284,7 +398,7 @@ def detect_keys(env=None, env_file=None) -> dict:
 
 def detect(env=None, system=None, machine=None, which=shutil.which, run=subprocess.run,
            read=read_text, exists=_exists, logical=None, env_file=None,
-           darwin_memory=None) -> dict:
+           darwin_memory=None, listdir=None) -> dict:
     """Probe the machine.  Every probe is injectable; defaults read the host."""
     env = os.environ if env is None else env
     system = system or platform.system()
@@ -330,7 +444,7 @@ def detect(env=None, system=None, machine=None, which=shutil.which, run=subproce
     effective_mb = min(total_mb, cgroup_mb) if cgroup_mb else total_mb
 
     cpuinfo = parse_cpuinfo(read("/proc/cpuinfo") or "")
-    gpu = probe_gpu(system, machine, which=which, run=run)
+    gpu = probe_gpu(system, machine, which=which, run=run, read=read, listdir=listdir)
     return {
         "platform": system,
         "arch": machine,
@@ -357,7 +471,10 @@ def local_model_plan(gpu: dict, ram_mb: int) -> dict:
     elif vram is not None:
         vram = _figure("vram_mb", vram)
     vram = vram or None
-    if vram is None:
+    if vram is None and gpu.get("vendor"):
+        tier, params, note = None, None, ("GPU detected but usable VRAM unknown: no local model "
+                                          "tier; cloud free tiers only")
+    elif vram is None:
         tier, params, note = None, None, ("no GPU detected: cloud free tiers only; a CPU-only local "
                                           "model is too slow to size workers against")
     elif vram >= 20000:

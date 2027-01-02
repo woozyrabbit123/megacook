@@ -124,29 +124,41 @@ In Hermes, choose its custom/OpenAI-compatible provider setting:
 
 Groq has token-per-minute limits. megacook skips Groq and Cloudflare for requests larger than the configured `max_request_bytes`; Hermes' large contexts may therefore use other providers. Adjust those limits only after checking your free quotas. Don't send private data to free providers whose data terms you don't accept.
 
-## 6. TODO: fill in the Hermes adapter
+## 6. Configure the built-in Hermes adapter
 
-The exact Hermes kanban API/CLI was not known when this was built. Verify the following for your Hermes version, then edit the config (`chmod u+w ~/.config/megacook` first in the user layout):
+megacook ships a Hermes autoscaler adapter (`megacook.hermes_adapter:HermesAdapter`). No Hermes command is assumed — the exact Hermes kanban CLI/API differs by version, so you supply the three verified commands for your Hermes and everything around them has a safe default. Edit the config (`chmod u+w ~/.config/megacook` first in the user layout):
 
 ```toml
 [autoscaler.adapter]
-type = "command"
+type = "plugin"
+plugin = "megacook.hermes_adapter:HermesAdapter"
+# Optional: verify_set_workers = true  # re-read the cap after setting it
+# Optional: pass_env = ["HERMES_TOKEN"]  # only if your Hermes command needs it
+# Optional: hide_env = ["SOME_VAR"]      # strip extra variables from children
 
 [autoscaler.adapter.queue_depth]
-command = ""   # TODO: command printing the number of runnable Hermes tasks (waiting + running preferred)
+# Verified command printing runnable Hermes tasks (waiting + running preferred).
+command = ["your-hermes-command", "queue-depth"]
+# json_path = "data.count"   # if it prints JSON instead of a plain integer
 
 [autoscaler.adapter.current_workers]
-command = ""   # TODO: command printing the current Hermes worker cap
+# Verified command printing the current Hermes worker cap.
+command = ["your-hermes-command", "workers", "get"]
 
 [autoscaler.adapter.set_workers]
-command = ""   # TODO: command setting the worker cap; use {n} or $MEGACOOK_WORKERS
+# Verified command setting the worker cap; {n} is replaced with the count,
+# which is also exported to the command as $MEGACOOK_WORKERS.
+command = ["your-hermes-command", "workers", "set", "{n}"]
 ```
 
-Commands are shell strings or argument arrays. Read commands must print a non-negative integer, or JSON selected by `json_path` (for example `json_path = "data.count"`).
+Replace `your-hermes-command` and its arguments with the commands you have verified against your Hermes version (run each by hand first); the names above are the required shape, not verified Hermes subcommands. The adapter then guarantees:
 
-Alternatively set `type = "http"` and fill each section's `url`, `method`, optional `json_path` and optional `token_env` (name of an environment variable containing a bearer token). `set_workers` sends `{"workers": n}`; change `body_field` if needed. No default Hermes URLs are assumed.
+- **Dry-run is respected by the adapter itself.** `dry_run` defaults to `true`; while it is not exactly `false`, `set_workers` validates and records the desired count but runs no command. Read commands still run so §7's logged decisions are real.
+- **No shell, ever.** Commands must be argument arrays; a shell string is refused at startup. `{n}` is substituted only with a validated integer between 0 and `[autoscaler] max_workers`, and every other argument reaches Hermes as one literal argument.
+- **Fail closed.** A missing or `TODO` command, a missing binary, a non-zero exit, a timeout (`adapter_timeout_seconds`, default 15, or per-command `timeout_seconds`), oversized output, or a read command that does not print a non-negative integer (or JSON selected by `json_path`) raises an error and changes no workers — a count is never guessed. Unconfigured, the autoscaler logs `adapter_not_configured` in dry-run and exits instead of silently doing nothing in live mode.
+- **Secrets stay out of Hermes children.** Provider keys, tokens, the heartbeat secret and loader/interpreter hooks (`LD_PRELOAD`, `PYTHONPATH`, …) are stripped from the commands' environment. Name a variable in `pass_env` only if your Hermes command genuinely needs it; the heartbeat secret and loader hooks can never be passed through.
 
-For a custom Python adapter, set `type = "plugin"` and `plugin = "module:Class"`. The class receives the autoscaler config dictionary and implements `queue_depth()`, `current_workers()` and `set_workers(n)`.
+The generic adapters remain available: `type = "command"` (shell strings or argument arrays, `{n}` / `$MEGACOOK_WORKERS`) and `type = "http"` (each section's `url`, `method`, optional `json_path` and optional `token_env` naming an environment variable containing a bearer token; `set_workers` sends `{"workers": n}`, change `body_field` if needed; no default Hermes URLs are assumed). For a custom Python adapter, set `type = "plugin"` and `plugin = "module:Class"`; the class receives the autoscaler config dictionary and implements `queue_depth()`, `current_workers()` and `set_workers(n)`.
 
 ## 7. Check dry-run, then enable scaling
 
@@ -237,12 +249,9 @@ sudo env MEGACOOK_DEV_CONFIG=1 ~/.local/bin/megacook --config "$HOME/.config/meg
 ```
 
 These use the default user layout, whose config is not root-owned and therefore needs
-`MEGACOOK_DEV_CONFIG=1`; in the `--system` layout omit both and discovery finds
-`/etc/megacook/config.toml` first, before any XDG/user config. Without
-`--config` or `MEGACOOK_CONFIG`, if `/etc/megacook/` exists the CLI looks
-there and fails with `config file /etc/megacook/config.toml is missing`
-rather than downgrading to a user config; with no system directory it falls
-through to XDG/home discovery and then the packaged config.
+`MEGACOOK_DEV_CONFIG=1`; in the `--system` layout omit both and `--config` defaults to
+`/etc/megacook/config.toml`. Without `--config` the CLI looks in `/etc/megacook/` and
+fails with `config file /etc/megacook/config.toml is missing`.
 
 `verify` is safe for anyone: it restores the latest backup into a temporary directory
 and checks SQLite integrity plus row equality. It does not change the live database.

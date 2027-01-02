@@ -237,6 +237,47 @@ def fmt_agg(label, a):
     )
 
 
+def list_labels(rows):
+    """Every run label in a results file, newest block last-seen order kept.
+
+    compare.py's decision modes need exact --before/--after/--a/--b labels,
+    but nothing could list what labels a results file contains. Read-only;
+    aggregates each label's latest contiguous block (the block a comparison
+    would actually use) and flags labels with multiple blocks.
+    """
+    rows = list(rows or [])
+    order, blocks = [], {}
+    previous = None
+    for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("run_id"), str) \
+                or not r["run_id"]:
+            # A non-label row breaks contiguity, exactly as latest_block()
+            # sees it; otherwise blocks=1 while the latest block is partial.
+            previous = None
+            continue
+        label = r["run_id"]
+        if label not in blocks:
+            blocks[label] = 0
+            order.append(label)
+        if label != previous:
+            blocks[label] += 1
+        previous = label
+    out = []
+    for label in order:
+        agg = aggregate([r for r in latest_block(rows, label) if r.get("task_id")])
+        out.append({
+            "label": label, "blocks": blocks[label],
+            "rows_in_latest_block": agg["rows"], "tasks": agg["tasks_total"],
+            "tasks_passed": agg["tasks_passed"], "pass_rate": agg["pass_rate"],
+            "time_s": agg["time_s"], "tokens_comparable": agg["tokens_comparable"],
+            "suite_sha256": agg["suite_sha256"], "builder": agg["builder"],
+            "subject_ref": agg["subject_ref"],
+            "ts_first": agg["ts_first"], "ts_last": agg["ts_last"],
+            "rows_with_errors": agg["rows_with_errors"],
+        })
+    return {"labels": out, "label_count": len(out), "writes_nothing": True}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Decision gate over eval/results.jsonl")
     ap.add_argument("--results", default=str(EVAL_DIR / "results.jsonl"))
@@ -246,8 +287,32 @@ def main():
     ap.add_argument("--b", help="variant B label (variant mode)")
     ap.add_argument("--tol", type=float, default=0.02, help="relative tolerance for a time/token drop (default 0.02)")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--list-labels", action="store_true",
+                    help="list run labels in the results file (read-only)")
     args = ap.parse_args()
 
+    if args.list_labels and (args.before or args.after or args.a or args.b):
+        # Fail closed: --list-labels must never silently neuter the
+        # decision gate by returning 0 for a comparison invocation.
+        print("--list-labels cannot be combined with --before/--after/--a/--b",
+              file=sys.stderr)
+        return 2
+    if args.list_labels:
+        path = Path(args.results)
+        if not path.is_file():
+            print(f"results file not found: {path}", file=sys.stderr)
+            return 2
+        out = list_labels(load_rows(path))
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            for row in out["labels"]:
+                print(f"{row['label']}: {row['tasks_passed']}/{row['tasks']} tasks "
+                      f"pass_rate={row['pass_rate']} blocks={row['blocks']} "
+                      f"ts={row['ts_first']}..{row['ts_last']}")
+            if not out["labels"]:
+                print("no labels in results file")
+        return 0
     change_mode = bool(args.before or args.after)
     variant_mode = bool(args.a or args.b)
     if change_mode == variant_mode:

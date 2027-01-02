@@ -1,6 +1,7 @@
 """``megacook vibe plan`` / ``check`` / ``build`` / ``status`` handlers."""
 from __future__ import annotations
 
+import copy
 import json
 import shlex
 import sys
@@ -8,6 +9,107 @@ import sys
 from .build import VibeBuildError, build_plan, build_status
 from .client import RouterClient, VibeError
 from .plan import check_run_dir, plan_request, validate_run_id
+
+# Pinned inventory of the ``megacook vibe`` subcommands dispatched by
+# ``vibe_command`` below.  It is deliberately *pinned*, not derived: the
+# argparse tree is built inside ``megacook.cli.main()``, so there is no
+# importable parser to introspect without running ``main``.  The table is
+# kept honest by tests that check every name and required/optional argument
+# against the real dispatch branches and the real ``megacook vibe ...``
+# parser, so drift fails CI instead of silently misleading operators.
+# ``side_effect`` classes: ``read_only`` (pure file inspection),
+# ``network_and_write`` (loopback-router calls plus run-directory writes),
+# ``executes_workers_and_git`` (sandboxed workers/tests, worktrees, branch).
+_VIBE_COMMAND_INVENTORY = (
+    {
+        "name": "check",
+        "summary": "verify spec.md acceptance checks map to tests and the "
+                   "DAG waves have no file conflicts",
+        "handler": "check_run_dir",
+        "required_args": ["dir"],
+        "optional_args": [],
+        "side_effect": "read_only",
+        "writes": [],
+        "network": False,
+        "executes": False,
+        "uses_config": False,
+        "honours_kill_switch": False,
+        "exit_codes": [0, 1],
+    },
+    {
+        "name": "plan",
+        "summary": "turn a plain request into intake, spec.md and a task DAG "
+                   "via the loopback router",
+        "handler": "plan_request",
+        "required_args": ["request"],
+        "optional_args": ["--out", "--run-id"],
+        "side_effect": "network_and_write",
+        "writes": ["vibe run directory (request/intake/spec/DAG/state)"],
+        "network": True,
+        "executes": False,
+        "uses_config": True,
+        "honours_kill_switch": False,
+        "exit_codes": [0, 2, 3],
+    },
+    {
+        "name": "status",
+        "summary": "show vibe build state for a plan directory",
+        "handler": "build_status",
+        "required_args": ["dir"],
+        "optional_args": ["--json"],
+        "side_effect": "read_only",
+        "writes": [],
+        "network": False,
+        "executes": False,
+        "uses_config": False,
+        "honours_kill_switch": False,
+        "exit_codes": [0, 2],
+    },
+    {
+        "name": "build",
+        "summary": "execute a vibe plan: parallel sandboxed task waves into "
+                   "a dedicated local branch, with resume",
+        "handler": "build_plan",
+        "required_args": ["dir", "--repo"],
+        "optional_args": ["--branch", "--max-parallel", "--retries",
+                          "--worker-cmd", "--model", "--timeout",
+                          "--test-timeout", "--work-root",
+                          "--kill-switch-path", "--json"],
+        "side_effect": "executes_workers_and_git",
+        "writes": ["task/integration worktrees", "local integration branch",
+                   "build state and build-report.json in the plan directory"],
+        # Default opencode worker contacts free models; a local
+        # --worker-cmd may not, but the class must not claim offline.
+        "network": True,
+        "executes": True,
+        "uses_config": True,
+        "honours_kill_switch": True,
+        "exit_codes": [0, 1, 2],
+    },
+)
+
+
+def vibe_command_inventory() -> dict:
+    """Machine-readable inventory of the ``megacook vibe`` subcommands.
+
+    Returns a fresh, JSON-serialisable dict (mutating it cannot corrupt the
+    pinned table) naming each subcommand's required/optional arguments,
+    handler, side-effect class, writes/network/executes flags and exit
+    codes.  ``source`` is ``"pinned"`` and ``derived_from_parser`` is
+    ``False``: the table is maintained beside the real dispatch in
+    ``vibe_command`` and verified against it (and the real parser) by
+    tests, not introspected from argparse at runtime.  Calling this runs
+    no command: no handler, config load, router client, worker, network
+    or filesystem write.
+    """
+    return {
+        "command": "vibe",
+        "source": "pinned",
+        "derived_from_parser": False,
+        "dispatch": "megacook.vibe.cli.vibe_command",
+        "runs_command": False,
+        "commands": copy.deepcopy(list(_VIBE_COMMAND_INVENTORY)),
+    }
 
 
 def vibe_command(args) -> int:

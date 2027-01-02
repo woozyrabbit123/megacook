@@ -66,6 +66,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -186,6 +187,118 @@ TERMINAL_QUOTA_RE = re.compile(
 )
 RETRY_AFTER_RE = re.compile(r"(?i)retry[\s_-]?after[:\s=]+(\d+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Hard ceilings for every retry/backoff quantity in this module.  A provider
+# ``Retry-After`` is parsed from worker stderr, the persisted backoff comes
+# from a state file, and the config values can be set by hand: none of them
+# may stall the pool forever (unbounded/infinite delay, persisted across
+# restarts) or disable backoff entirely (negative/NaN delay hammering a
+# rate-limited free tier).  24h is the longest single wait; a still-limited
+# pool simply backs off again, so liveness is preserved.
+MAX_BACKOFF_SECONDS = 86400.0
+MAX_RETRY_COUNT = 32
+# Ceiling for persisted job/token counters: large enough for any real
+# lifetime total, small enough that a poisoned state file (negative or
+# thousands-of-digits values) can neither corrupt the counters nor crash
+# the JSON state snapshot on write.
+MAX_STATE_COUNT = 2 ** 63 - 1
+
+
+def _bounded_seconds(value, default: float, *, maximum: float = MAX_BACKOFF_SECONDS,
+                     allow_zero: bool = False) -> float:
+    """Sanitise a config duration: finite, non-negative, at most ``maximum``.
+
+    Invalid values (bool, string, NaN, negative) fall back to ``default``
+    rather than disabling the wait; ``+inf``/huge values clamp to
+    ``maximum``.  Zero means "use the default" unless ``allow_zero`` (the
+    historical semantics for ``retry_backoff_seconds``).
+    """
+    if isinstance(value, bool) or value is None or isinstance(value, (str, bytes)):
+        return default
+    try:
+        seconds = float(value)
+    except OverflowError:
+        # A huge int overflows float(); clamp a positive one to the
+        # ceiling like +inf, and treat a negative one as invalid.
+        return maximum if isinstance(value, int) and value > 0 else default
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(seconds) or seconds < 0:
+        return default
+    if seconds == 0:
+        return 0.0 if allow_zero else default
+    return min(seconds, maximum)
+
+
+def _bounded_count(value, default: int, *, minimum: int,
+                   allow_zero: bool = False) -> int:
+    """Sanitise a retry/attempt count: an int in ``[minimum, MAX_RETRY_COUNT]``.
+
+    Invalid values (bool, string, NaN, inf, negative) fall back to
+    ``default`` rather than clamping to the minimum (a negative
+    ``max_retries`` must not silently become 0); huge values clamp instead
+    of unbounding the retry loop.  Zero means "use the default" unless
+    ``allow_zero`` (``max_retries = 0`` parks immediately).
+    """
+    if isinstance(value, bool) or value is None or isinstance(value, (str, bytes)):
+        return default
+    try:
+        number = float(value)
+    except OverflowError:
+        # A huge int overflows float(); a positive one is still a count,
+        # just clamp it, and a negative one is invalid like any negative.
+        if isinstance(value, int) and value > 0:
+            return MAX_RETRY_COUNT
+        return default
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number) or number < 0:
+        return default
+    count = int(number)
+    if count == 0 and not allow_zero:
+        return default
+    return max(minimum, min(count, MAX_RETRY_COUNT))
+
+
+def _sanitised_retry_after(value) -> float | None:
+    """A provider ``Retry-After`` as finite seconds in ``(0, MAX_BACKOFF_SECONDS]``.
+
+    Anything else (None, bool, string, NaN, inf, non-positive) is ``None`` so
+    the caller falls back to its exponential delay instead of waiting
+    forever or not at all.  A huge positive int clamps to the ceiling
+    instead of overflowing ``float()`` into the fallback.
+    """
+    if isinstance(value, bool) or value is None or isinstance(value, (str, bytes)):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return MAX_BACKOFF_SECONDS if isinstance(value, int) and value > 0 else None
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(seconds, MAX_BACKOFF_SECONDS)
+
+
+def _parse_retry_after(text: str) -> float | None:
+    """Extract a bounded ``retry-after: <seconds>`` from worker output.
+
+    The digit run is provider-controlled and unbounded: converting it with
+    ``float()`` yields ``inf`` past ~309 digits (and ``int()`` raises past
+    the interpreter digit limit), so anything with more digits than the
+    ceiling needs is the ceiling.
+    """
+    match = RETRY_AFTER_RE.search(text)
+    if not match:
+        return None
+    digits = match.group(1).lstrip("0")
+    if not digits:
+        return None
+    if len(digits) > len(str(int(MAX_BACKOFF_SECONDS))):
+        return MAX_BACKOFF_SECONDS
+    return min(float(digits), MAX_BACKOFF_SECONDS)
+
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -840,8 +953,7 @@ def run_worker(model: str, prompt: str, workdir, *, opencode_bin: str = "opencod
     # retry log line it emitted is historical, and cooling the provider would
     # stall the queue over a job that already succeeded.
     rate_limited = bool(not success and (rate_limit_abort or _has_rate_limit(out, err)))
-    match = RETRY_AFTER_RE.search(combined)
-    retry_after = float(match.group(1)) if match else None
+    retry_after = _parse_retry_after(combined)
     error = parsed["errors"][0] if parsed["errors"] else None
     if rate_limit_abort and not error:
         error = abort_state["error"]
@@ -894,11 +1006,11 @@ class WorkerPool:
         self.bin = self.oc.get("bin") or "opencode"
         self.max_concurrency = int(self.oc.get("max_concurrency") or 8)
         self.job_timeout = float(self.oc.get("job_timeout_seconds") or 900)
-        self.max_attempts = max(1, int(self.oc.get("max_attempts") or 2))
-        raw_retries = self.oc.get("max_retries", 3)
-        self.max_retries = max(0, int(3 if raw_retries is None else raw_retries))
-        raw_retry_backoff = self.oc.get("retry_backoff_seconds", 30)
-        self.retry_backoff = max(0.0, float(30 if raw_retry_backoff is None else raw_retry_backoff))
+        self.max_attempts = _bounded_count(self.oc.get("max_attempts"), 2, minimum=1)
+        self.max_retries = _bounded_count(self.oc.get("max_retries", 3), 3,
+                                          minimum=0, allow_zero=True)
+        self.retry_backoff = _bounded_seconds(
+            self.oc.get("retry_backoff_seconds", 30), 30.0, allow_zero=True)
         self.events_max_bytes = int(self.oc.get("events_max_bytes") or EVENT_LOG_MAX_BYTES)
         self.checkpoint_dir = Path(
             self.oc.get("checkpoint_dir") or self.state_dir / "opencode-checkpoints"
@@ -906,14 +1018,17 @@ class WorkerPool:
         self.checkpoints = CheckpointStore(self.checkpoint_dir)
         self.instance_id = uuid.uuid4().hex
         self._owner_info = current_owner(self.instance_id)
-        self.backoff_base = float(self.oc.get("backoff_base_seconds") or 30)
-        self.backoff_max = float(self.oc.get("backoff_max_seconds") or 600)
-        self.poll_seconds = float(self.oc.get("poll_seconds") or 2)
+        self.backoff_base = _bounded_seconds(self.oc.get("backoff_base_seconds"), 30.0)
+        self.backoff_max = _bounded_seconds(self.oc.get("backoff_max_seconds"), 600.0)
+        self.poll_seconds = _bounded_seconds(self.oc.get("poll_seconds"), 2.0,
+                                             maximum=3600.0)
         # How often the in-flight wait loop rewrites the state snapshot so its
         # `updated` timestamp never goes stale during a long job (the adapter
         # treats a snapshot older than 180 s as zero live workers).
-        self.state_refresh = float(self.oc.get("state_refresh_seconds") or 5.0)
-        self.retry_delay = float(self.oc.get("retry_delay_seconds") or 1)
+        self.state_refresh = _bounded_seconds(
+            self.oc.get("state_refresh_seconds"), 5.0, maximum=3600.0)
+        self.retry_delay = _bounded_seconds(self.oc.get("retry_delay_seconds"), 1.0,
+                                            maximum=3600.0)
         self._runner = runner or (lambda model, prompt, workdir, **kw: run_worker(
             model, prompt, workdir, opencode_bin=self.bin, timeout=self.job_timeout,
             env=env, **kw))
@@ -952,24 +1067,80 @@ class WorkerPool:
             state = json.loads(self.state_file.read_text())
         except (OSError, ValueError):
             return
-        self._backoff_until = float(state.get("backoff_until") or 0)
-        self._rate_limit_streak = int(state.get("rate_limit_streak") or 0)
-        self._jobs = {"done": int((state.get("jobs") or {}).get("done") or 0),
-                      "failed": int((state.get("jobs") or {}).get("failed") or 0)}
-        self._tokens = {k: int(v) for k, v in (state.get("tokens") or {}).items()
-                        if k in self._tokens and isinstance(v, (int, float))}
-        self._model_stats = dict(state.get("by_model") or {})
+        if not isinstance(state, dict):
+            return
+
+        def state_int(value) -> int:
+            # Persisted counters are non-negative by construction; a
+            # poisoned negative or huge value clamps into
+            # [0, MAX_STATE_COUNT] instead of corrupting the counters or
+            # crashing a later state-snapshot write.  Comparisons happen
+            # before any float()/int() conversion, so huge ints are safe.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return 0
+            if isinstance(value, float) and not math.isfinite(value):
+                return 0
+            if value <= 0:
+                return 0
+            if value >= MAX_STATE_COUNT:
+                return MAX_STATE_COUNT
+            return int(value)
+
+        # The persisted backoff is trusted across restarts, so clamp it to
+        # at most one backoff_max window from now: a poisoned or stale
+        # far-future (or infinite) value must not stall the pool forever,
+        # and a malformed one must not crash the load.  The lower bound
+        # matters too: a huge negative int survives min() unchanged and
+        # then raises OverflowError in float(), persistently preventing
+        # pool startup until the state file is deleted by hand.
+        raw_until = state.get("backoff_until")
+        if isinstance(raw_until, bool) or not isinstance(raw_until, (int, float)) \
+                or (isinstance(raw_until, float) and math.isnan(raw_until)):
+            self._backoff_until = 0.0
+        else:
+            # min()/max() against float bounds also tame huge ints and
+            # +/-inf without converting them to float first.
+            self._backoff_until = float(max(0.0, min(
+                raw_until, self._clock() + self.backoff_max)))
+        self._rate_limit_streak = max(0, min(state_int(state.get("rate_limit_streak")),
+                                             MAX_RETRY_COUNT))
+        jobs = state.get("jobs") if isinstance(state.get("jobs"), dict) else {}
+        self._jobs = {"done": state_int(jobs.get("done")),
+                      "failed": state_int(jobs.get("failed"))}
+        tokens = state.get("tokens") if isinstance(state.get("tokens"), dict) else {}
+        self._tokens = {**self._tokens,
+                        **{k: state_int(v) for k, v in tokens.items()
+                           if k in self._tokens}}
+        by_model = state.get("by_model")
+        # Only well-shaped per-model counters survive: a poisoned entry
+        # (non-dict value, missing/non-int counters) must not crash the
+        # summary/state-snapshot dict() copies or the _finish increments.
+        self._model_stats = {
+            model: {key: state_int(stats.get(key))
+                    for key in ("ok", "failed", "rate_limited", "tokens")}
+            for model, stats in by_model.items()
+            if isinstance(model, str) and isinstance(stats, dict)
+        } if isinstance(by_model, dict) else {}
 
     def _desired(self) -> int:
         """Desired concurrency: the adapter's desired file if fresh, else the config."""
         try:
             raw = json.loads(self.desired_file.read_text())
             value = raw.get("desired") if isinstance(raw, dict) else raw
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and not (isinstance(value, float) and not math.isfinite(value)):
                 ts = raw.get("ts", self._clock()) if isinstance(raw, dict) else self._clock()
-                if self._clock() - float(ts) <= 3600:
-                    return max(0, min(int(value), self.max_concurrency))
-        except (OSError, ValueError, TypeError):
+                # Clamp before converting: a poisoned huge-int/inf ts or
+                # desired value must not raise OverflowError on the drain
+                # path.  An invalid ts means the file is not trusted.
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                        and not (isinstance(ts, float) and not math.isfinite(ts)):
+                    now = self._clock()
+                    fresh = float(max(now - 3601.0,
+                                      min(ts, now + 3600.0))) >= now - 3600
+                    if fresh:
+                        return int(max(0, min(value, self.max_concurrency)))
+        except (OSError, ValueError, TypeError, OverflowError):
             pass
         return self.max_concurrency
 
@@ -1517,16 +1688,28 @@ class WorkerPool:
     # -- backoff -----------------------------------------------------------
 
     def _backoff_remaining(self) -> float:
-        return max(0.0, self._backoff_until - self._clock())
+        # Clamp to one backoff_max window: a poisoned far-future/infinite
+        # deadline must not turn into an unbounded (or raising) sleep.
+        return min(self.backoff_max,
+                   max(0.0, self._backoff_until - self._clock()))
 
     def _apply_backoff(self, retry_after: float | None = None) -> float:
         with self._lock:
             self._rate_limit_streak += 1
             delay = min(self.backoff_max, self.backoff_base * (2 ** min(self._rate_limit_streak - 1, 10)))
-            if retry_after:
-                delay = max(delay, float(retry_after))
-            self._backoff_until = max(self._backoff_until, self._clock() + delay)
-            remaining = self._backoff_until - self._clock()
+            honoured = _sanitised_retry_after(retry_after)
+            if honoured is not None:
+                # Honour the provider's Retry-After, but never past the
+                # operator's backoff_max cap: it is provider-controlled
+                # text, and the resulting deadline is persisted.
+                delay = min(self.backoff_max, max(delay, honoured))
+            now = self._clock()
+            existing = self._backoff_until
+            if isinstance(existing, float) and math.isnan(existing):
+                existing = 0.0
+            self._backoff_until = min(max(existing, now + delay),
+                                      now + self.backoff_max)
+            remaining = self._backoff_until - now
         log.warning("opencode free tier rate limited; backing off %.1fs", remaining)
         return remaining
 
@@ -2394,3 +2577,122 @@ class OpenCodeWorkerAdapter:
             self.desired_file,
             json.dumps({"desired": n, "ts": self._clock(), "pid": os.getpid()}),
         )
+
+
+# ------------------------------------------------------------------ offline status list
+MAX_STATE_BYTES = 4 * 1024 * 1024
+
+def _safe_num(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if num != num or num in (float("inf"), float("-inf")):
+        return default
+    return int(num) if num == int(num) else num
+
+def worker_status(state_dir, *, now=None, stale_seconds=180.0) -> dict:
+    """Read-only pool status from the state snapshot; starts nothing.
+
+    Constructing WorkerPool creates directories; this does not. Missing
+    snapshot = never ran; corrupt/symlinked snapshot is reported as
+    invalid, never as an idle pool. Only known fields are returned, lists
+    capped, so planted fields cannot leak into the report.
+    """
+    import stat as _stat
+    now = time.time() if now is None else float(now)
+    path = Path(state_dir).expanduser() / STATE_FILE
+    base = {"present": False, "valid": False, "stale": True,
+            "age_seconds": None, "running": 0, "in_flight": [],
+            "queue_depth": 0, "desired": 0, "models": [], "jobs": {},
+            "tokens": {}, "by_model": {}, "backoff_until": 0,
+            "rate_limit_streak": 0, "error": None}
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return base
+    except OSError as exc:
+        return {**base, "present": True, "error": type(exc).__name__}
+    try:
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
+            return {**base, "present": True, "error": "not a bounded regular file"}
+        raw = os.read(fd, MAX_STATE_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {**base, "present": True, "error": "corrupt JSON"}
+    if not isinstance(state, dict):
+        return {**base, "present": True, "error": "state is not an object"}
+    updated = _safe_num(state.get("updated"), 0)
+    # A future timestamp (beyond small clock skew) is untrustworthy: it
+    # would otherwise report a dead pool as fresh forever. Fail closed.
+    age = (max(0.0, now - updated)
+           if updated and updated <= now + 5.0 else None)
+    def _clean(text, cap):
+        # State strings are echoed to operator terminals; strip control
+        # chars / surrogates so a planted snapshot cannot inject escapes.
+        return "".join(c for c in str(text)[:cap]
+                       if 0x20 <= ord(c) != 0x7F
+                       and not 0xD800 <= ord(c) <= 0xDFFF)
+    def _str_list(value, cap=64):
+        if not isinstance(value, list):
+            return []
+        return [_clean(v, 128) for v in value[:cap] if isinstance(v, str)]
+    def _num_map(value):
+        if not isinstance(value, dict):
+            return {}
+        return {_clean(k, 64): _safe_num(v)
+                for k, v in list(value.items())[:32]}
+    by_model = {}
+    if isinstance(state.get("by_model"), dict):
+        for name, stats in list(state["by_model"].items())[:32]:
+            by_model[_clean(name, 128)] = _num_map(stats)
+    return {
+        "present": True, "valid": True,
+        "stale": age is None or age > stale_seconds,
+        "age_seconds": age,
+        "running": max(0, _safe_num(state.get("running"))),
+        "in_flight": _str_list(state.get("in_flight")),
+        "queue_depth": max(0, _safe_num(state.get("queue_depth"))),
+        "desired": max(0, _safe_num(state.get("desired"))),
+        "models": _str_list(state.get("models")),
+        "jobs": _num_map(state.get("jobs")),
+        "tokens": _num_map(state.get("tokens")),
+        "by_model": by_model,
+        "backoff_until": _safe_num(state.get("backoff_until")),
+        "rate_limit_streak": max(0, _safe_num(state.get("rate_limit_streak"))),
+        "error": None,
+    }
+
+def main(argv=None) -> int:
+    """python3 -m megacook.opencode_workers status --state-dir DIR [--json]"""
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="megacook opencode-workers",
+        description="Offline worker-pool status (starts nothing)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    st = sub.add_parser("status", help="list pool status from the state snapshot")
+    st.add_argument("--state-dir", required=True)
+    st.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    result = worker_status(args.state_dir)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("present=%s valid=%s stale=%s running=%s queue_depth=%s "
+              "desired=%s models=%s error=%s" % (
+                  result["present"], result["valid"], result["stale"],
+                  result["running"], result["queue_depth"], result["desired"],
+                  ",".join(result["models"]) or "-", result["error"]))
+        for job_id in result["in_flight"]:
+            print("  in_flight %s" % job_id)
+    return 0 if result["valid"] or not result["present"] else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())

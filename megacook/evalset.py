@@ -137,7 +137,7 @@ def _reject_lone_surrogates(value) -> None:
         item = stack.pop()
         if isinstance(item, str):
             if any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
-                raise EvalSetError("lone surrogate in JSON string")
+                raise EvalSetError("lone surrogate in JSON string (not UTF-8 encodable)")
         elif isinstance(item, dict):
             stack.extend(item.keys())
             stack.extend(item.values())

@@ -443,6 +443,17 @@ defaults) to still show keys and providers. The GPU check is optional — the ro
 cloud-only; `nvidia-smi` is queried when present and otherwise the driver is probed at
 `/proc/driver/nvidia/version`.
 
+## Backups
+
+`megacook backup` writes a rotated snapshot of the quota database and config.
+Before restoring, inspect what exists with the read-only
+`megacook backup --list` (or `--list --json`): valid snapshots newest first,
+with age, size and manifest presence, the newest marked `latest`. Corrupt or
+partial snapshots are counted as skipped, never listed as valid, and snapshot
+config contents are never printed. `megacook verify` then checks the newest
+snapshot by restoring it to a temporary directory; a real restore stays
+explicit and owner-guarded (`megacook restore --latest --i-am-owner`).
+
 ## OpenCode CLI workers (Zen free models)
 
 The Zen free models are free only through the OpenCode CLI; the raw Zen API answers

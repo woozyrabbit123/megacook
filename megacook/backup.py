@@ -421,6 +421,102 @@ def list_backups(cfg) -> list[Path]:
     return sorted(snaps, key=_snapshot_sort_key)
 
 
+def _snapshot_created(path: Path) -> float:
+    """Snapshot creation time: the UTC stamp in its name, else dir mtime.
+
+    A stamp-shaped name with an impossible date (month 13) falls back to
+    mtime rather than crashing the listing.
+    """
+    match = _SNAPSHOT_NAME.match(path.name)
+    if match:
+        try:
+            return datetime.strptime(
+                match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                    tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return path.stat().st_mtime
+
+
+def backup_report(cfg, now=None) -> dict:
+    """Read-only inventory of the valid snapshots, newest first.
+
+    Only snapshots passing the same validity check restore/verify rely on
+    (:func:`_is_good_snapshot`: intact quota DB, private regular members,
+    manifest verified when present, no sidecars, not a hidden partial) are
+    listed, each marked valid.  Corrupt, partial, tampered, symlinked and
+    stray entries are counted in ``skipped_count`` and never listed as
+    good.  Sizes come from ``lstat`` of the known members only; snapshot
+    config contents are never echoed (only hashed by the manifest check),
+    and nothing is created,
+    modified or deleted (a missing backup directory reports empty).
+    """
+    root = backup_dir(cfg)
+    report = {"backup_dir": str(root), "count": 0, "skipped_count": 0,
+              "backups": []}
+    if not os.path.lexists(root):
+        return report
+    if not root.is_dir():
+        raise BackupError(f"backup directory {root} is not a directory")
+    try:
+        entries = list(root.iterdir())
+    except OSError as e:
+        raise BackupError(f"cannot list backup directory {root}: {e}") from e
+    good = sorted((p for p in entries if _is_good_snapshot(p)),
+                  key=_snapshot_sort_key)
+    report["skipped_count"] = len(entries) - len(good)
+    moment = time.time() if now is None else now
+    rows = []
+    for snap in reversed(good):  # newest first: what restore would pick
+        sizes = {}
+        for name in (*_MANIFEST_MEMBERS, "SHA256SUMS", MARKER):
+            member = snap / name
+            if not os.path.lexists(member):
+                if name in _MANIFEST_MEMBERS:
+                    sizes = None
+                    break
+                continue
+            if not _regular_file(member):
+                # Swapped for a symlink/hardlink/FIFO after the validity
+                # check: do not list it as good on stale evidence.
+                sizes = None
+                break
+            try:
+                sizes[name] = member.lstat().st_size
+            except OSError:
+                sizes = None
+                break
+        if sizes is None:
+            report["skipped_count"] += 1
+            continue
+        try:
+            created = _snapshot_created(snap)
+            # An extreme directory mtime (the legacy/impossible-stamp
+            # fallback) can sit outside datetime's range: skip that
+            # snapshot like any other unlistable entry instead of
+            # aborting the whole listing.
+            created_at = datetime.fromtimestamp(
+                created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
+            report["skipped_count"] += 1
+            continue
+        rows.append({
+            "name": snap.name,
+            "path": str(snap),
+            "created_at": created_at,
+            "age_seconds": max(0, int(moment - created)),
+            "size_bytes": sum(sizes.values()),
+            "database_bytes": sizes["megacook.sqlite3"],
+            "config_bytes": sizes["config.toml"],
+            "manifest": "SHA256SUMS" in sizes,
+            "valid": True,
+            "latest": not rows,
+        })
+    report["backups"] = rows
+    report["count"] = len(rows)
+    return report
+
+
 def _chmod_file(path: Path) -> None:
     os.chmod(path, 0o600)
 

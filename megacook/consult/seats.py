@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import tempfile
@@ -24,7 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..private_fs import open_private_lock
-from . import (AUTO_PRIORITY, MAX_PACK_CHARS, ROLES, SURFACES, resolve_surface, state_home)
+from . import (AUTO_PRIORITY, MAX_PACK_CHARS, ROLES, SURFACES, SURFACE_ALIASES,
+               resolve_surface, state_home)
 from . import guard, ledger, prompts, reader, screens
 from .errors import PolicyRefusal, TransportError, UsageError
 from .ratelimit import RateLimiter
@@ -70,6 +72,258 @@ def seats_from_names(names: list[str], roles: list[str] | None = None) -> list[S
     if len(roles) != len(names):
         raise UsageError("roles and surfaces differ in length")
     return [Seat(role=r, surface=resolve_surface(n)) for r, n in zip(roles, names)]
+
+
+# -- offline seat inventory ---------------------------------------------------
+#
+# ``jarvis-consult seats`` answers "what is open in the browser right now" over
+# CDP and reports live tab URLs/titles.  There was no way to answer the prior
+# question -- which seats exist, which are enabled, and which could sit under
+# the rate limits right now -- without a browser, a question, or building (and
+# printing) prompts.  seat_inventory() is that read-only, offline report: the
+# surface registry plus RateLimiter state, whitelisted fields only.  It never
+# instantiates a driver, never reads run files/prompts/ledger, and never
+# writes: a missing state home stays missing, and corrupt/symlinked/FIFO
+# limit state fails closed through the rate limiter's own guarded reader.
+
+_MAX_INVENTORY_SURFACES = 64
+_MAX_INVENTORY_NAME_CHARS = 64
+_MAX_INVENTORY_SPEC_CHARS = 512
+_MAX_REASON_CHARS = 160
+
+
+def _clean_text(value: object, *, limit: int = _MAX_REASON_CHARS) -> str:
+    """One bounded line of text: control characters (incl. newlines) removed."""
+    text = value if isinstance(value, str) else ""
+    return "".join(ch if ch.isprintable() else " " for ch in text)[:limit].strip()
+
+
+def _finite_non_negative(value: object, *, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UsageError(f"seat inventory: {what} is not a number; failing closed")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise UsageError(
+            f"seat inventory: {what} is not finite; failing closed") from None
+    if not math.isfinite(number) or number < 0:
+        raise UsageError(f"seat inventory: {what} is not finite; failing closed")
+    return number
+
+
+def _count(value: object, *, what: str) -> int:
+    number = _finite_non_negative(value, what=what)
+    if number != int(number):
+        raise UsageError(f"seat inventory: {what} is not a count; failing closed")
+    return int(number)
+
+
+def _inventory_row(name: str, limiter, now: float | None) -> dict:
+    surf = SURFACES[name]
+    try:
+        state = limiter.describe(name, now)
+    except UsageError:
+        raise
+    except Exception as exc:  # a broken limiter must not yield a half-report
+        raise UsageError(
+            f"seat inventory: cannot read limit state for {name} "
+            f"({type(exc).__name__}); failing closed") from None
+    if not isinstance(state, dict) or not isinstance(state.get("limits"), dict):
+        raise UsageError(f"seat inventory: malformed limit state for {name}; "
+                         "failing closed")
+    limits = {key: _finite_non_negative(state["limits"].get(key),
+                                         what=f"{name}.{key}")
+              for key in ("min_gap_seconds", "max_per_hour", "max_per_day")}
+    allowed = state.get("allowed")
+    if not isinstance(allowed, bool):
+        raise UsageError(f"seat inventory: malformed limit state for {name}; "
+                         "failing closed")
+    enabled = limits["max_per_hour"] > 0 and limits["max_per_day"] > 0
+    # Never echo a limiter's free-text reason: canonicalise it so nothing
+    # planted in state (or a broken limiter) can ride out in the report.
+    # The numbers behind the verdict are in limits/usage/retry_after.
+    raw_reason = state.get("reason") if isinstance(state.get("reason"), str) else ""
+    if allowed and enabled:
+        reason = "ok"
+    elif not enabled:
+        reason = "surface disabled (a limit is set to 0)"
+    elif "min gap" in raw_reason:
+        reason = "min gap not yet elapsed"
+    elif "last hour" in raw_reason:
+        reason = "hourly limit reached"
+    elif "last day" in raw_reason:
+        reason = "daily limit reached"
+    else:
+        reason = "blocked by rate limits"
+    return {
+        "surface": name,
+        "label": _clean_text(surf.label),
+        "hosts": [_clean_text(h) for h in surf.hosts],
+        "base_url": _clean_text(surf.base_url),
+        "aliases": sorted(a for a, target in SURFACE_ALIASES.items()
+                           if target == name),
+        "auto_rank": (AUTO_PRIORITY.index(name) + 1
+                      if name in AUTO_PRIORITY else None),
+        "enabled": enabled,
+        # A disabled surface is never "allowed", whatever a limiter claims.
+        "allowed": bool(allowed and enabled),
+        "reason": reason,
+        "retry_after_seconds": round(_finite_non_negative(
+            state.get("retry_after_seconds"),
+            what=f"{name}.retry_after_seconds"), 1),
+        "limits": limits,
+        "usage": {"hour": _count(state.get("hour"), what=f"{name}.hour"),
+                  "day": _count(state.get("day"), what=f"{name}.day")},
+        "roles": list(ROLES),
+    }
+
+
+def seat_inventory(*, home: Path | str | None = None, limiter=None,
+                   now: float | None = None, surfaces=None,
+                   spec: str | None = None) -> dict:
+    """Offline inventory of consult seats: registry + rate-limit state only.
+
+    Rows follow auto-seat priority order.  ``surfaces`` optionally filters to
+    named surfaces/aliases; ``spec`` (``ROLE:SURFACE,...`` or ``auto``) adds a
+    selection verdict: a consult can run when at least two selected seats are
+    allowed right now.  ``auto_candidates`` previews the seats ``auto`` would
+    prefer among the reported surfaces before any browser probe.  Read-only:
+    no CDP, no sends, no writes, and no prompt/tab/secret fields ever appear.
+    Corrupt limit state fails closed (UsageError) instead of guessing.
+    """
+    if home is not None and limiter is not None:
+        raise UsageError("seat inventory: pass home or limiter, not both")
+    if now is not None:
+        now = _finite_non_negative(now, what="now")
+    if spec is not None and (not isinstance(spec, str)
+                             or len(spec) > _MAX_INVENTORY_SPEC_CHARS):
+        raise UsageError("seat inventory: seat spec is too long")
+
+    ordered = [n for n in AUTO_PRIORITY if n in SURFACES]
+    ordered += sorted(n for n in SURFACES if n not in AUTO_PRIORITY)
+    if surfaces is None:
+        names = ordered
+    else:
+        if isinstance(surfaces, (str, bytes)):
+            raise UsageError("seat inventory: surfaces must be a list of names")
+        requested = []
+        try:
+            for entry in surfaces:  # bounded: never drain a huge iterable
+                requested.append(entry)
+                if len(requested) > _MAX_INVENTORY_SURFACES:
+                    raise UsageError(
+                        "seat inventory: too many surfaces requested")
+        except TypeError:
+            raise UsageError(
+                "seat inventory: surfaces must be a list of names") from None
+        resolved = []
+        for entry in requested:
+            if not isinstance(entry, str) \
+                    or len(entry) > _MAX_INVENTORY_NAME_CHARS:
+                raise UsageError("seat inventory: bad surface name")
+            resolved.append(resolve_surface(entry))
+        if len(set(resolved)) != len(resolved):
+            raise UsageError("seat inventory: surface requested twice")
+        names = [n for n in ordered if n in set(resolved)]
+
+    lim = limiter if limiter is not None else RateLimiter(home=home)
+    rows = [_inventory_row(name, lim, now) for name in names]
+    by_surface = {row["surface"]: row for row in rows}
+    candidates = [{"role": role, "surface": row["surface"]}
+                  for role, row in zip(
+                      ROLES, [r for r in rows if r["enabled"] and r["allowed"]])]
+
+    selection = None
+    if spec is not None and spec.strip():
+        if spec.strip().lower() == "auto":
+            selection = {"mode": "auto", "seats": candidates,
+                         "allowed": len(candidates),
+                         "ready": len(candidates) >= 2}
+        else:
+            seats = []
+            for seat in parse_seats(spec):
+                row = by_surface.get(seat.surface) or _inventory_row(
+                    seat.surface, lim, now)
+                seats.append({"role": seat.role, "surface": seat.surface,
+                              "enabled": row["enabled"],
+                              "allowed": row["allowed"],
+                              "reason": row["reason"],
+                              "retry_after_seconds":
+                                  row["retry_after_seconds"]})
+            allowed_count = sum(1 for s in seats if s["allowed"])
+            selection = {"mode": "explicit", "seats": seats,
+                         "allowed": allowed_count, "ready": allowed_count >= 2}
+
+    return {
+        "version": 1,
+        "offline": True,
+        "roles": list(ROLES),
+        "auto_order": list(AUTO_PRIORITY),
+        "summary": {
+            "total": len(rows),
+            "enabled": sum(1 for r in rows if r["enabled"]),
+            "disabled": sum(1 for r in rows if not r["enabled"]),
+            "allowed_now": sum(1 for r in rows if r["allowed"]),
+            "blocked_now": sum(1 for r in rows if not r["allowed"]),
+        },
+        "surfaces": rows,
+        "auto_candidates": candidates,
+        "selection": selection,
+    }
+
+
+def format_seat_inventory(report: dict) -> str:
+    """Render a seat_inventory() report as bounded plain text.
+
+    Only whitelisted fields are rendered and counts are recomputed from the
+    rows, so extra keys planted in a report dict (prompts, tokens, tab data)
+    cannot leak through the text form.  Malformed reports fail closed.
+    """
+    if not isinstance(report, dict) \
+            or not isinstance(report.get("surfaces"), list) \
+            or len(report["surfaces"]) > _MAX_INVENTORY_SURFACES:
+        raise UsageError("seat inventory: malformed report")
+    rows = []
+    for row in report["surfaces"]:
+        if not isinstance(row, dict) \
+                or not isinstance(row.get("surface"), str) \
+                or not isinstance(row.get("enabled"), bool) \
+                or not isinstance(row.get("allowed"), bool):
+            raise UsageError("seat inventory: malformed report row")
+        rows.append(row)
+    enabled = sum(1 for r in rows if r["enabled"])
+    allowed = sum(1 for r in rows if r["allowed"])
+    lines = [f"consult seats (offline): {len(rows)} total, {enabled} enabled, "
+             f"{allowed} allowed now"]
+    for row in rows:
+        state = ("disabled" if not row["enabled"]
+                 else "allowed" if row["allowed"] else "blocked")
+        rank = row.get("auto_rank")
+        rank_text = f"#{rank}" if isinstance(rank, int) \
+            and not isinstance(rank, bool) and 0 < rank <= 999 else "-"
+        usage = row.get("usage") if isinstance(row.get("usage"), dict) else {}
+        hour = usage.get("hour") if isinstance(usage.get("hour"), int) else 0
+        day = usage.get("day") if isinstance(usage.get("day"), int) else 0
+        lines.append(
+            f"{_clean_text(row['surface'], limit=32):11s} {state:8s} "
+            f"auto={rank_text:4s} hour={hour:<3d} day={day:<3d} "
+            f"{_clean_text(row.get('label'))}")
+    candidates = report.get("auto_candidates")
+    if isinstance(candidates, list) and candidates:
+        pairs = [f"{_clean_text(c.get('role'), limit=32)}:"
+                 f"{_clean_text(c.get('surface'), limit=32)}"
+                 for c in candidates[:len(ROLES)] if isinstance(c, dict)]
+        if pairs:
+            lines.append("auto candidates: " + ", ".join(pairs))
+    selection = report.get("selection")
+    if isinstance(selection, dict):
+        mode = _clean_text(selection.get("mode"), limit=32) or "explicit"
+        verdict = "ready" if selection.get("ready") is True else "not ready"
+        count = selection.get("allowed")
+        count_text = str(count) if isinstance(count, int) \
+            and not isinstance(count, bool) and 0 <= count <= 999 else "?"
+        lines.append(f"selection ({mode}): {count_text} allowed, {verdict}")
+    return "\n".join(lines) + "\n"
 
 
 class CDPDriver:

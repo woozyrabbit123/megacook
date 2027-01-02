@@ -30,6 +30,7 @@ Two layouts:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import plistlib
 import re
@@ -791,6 +792,63 @@ class Installer:
         return 0
 
 
+
+
+def provision_plan(installer) -> dict:
+    """Pure preview of an install: units, files and commands, nothing done.
+
+    Reuses the Installer's own paths and the systemd command sequence from
+    _install_systemd, so the preview cannot drift from the real install.
+    Writes nothing, runs nothing, contains no secrets (paths only).
+    """
+    config = SYSTEM_CONFIG if installer.system_mode else str(installer.user_config)
+    units = [{"name": name, "path": str(installer.units_dir / name),
+              "loads_config": name in CONFIG_UNITS} for name in UNITS]
+    dropins = [str(installer.units_dir / f"{name}.d/override.conf")
+               for name in CONFIG_UNITS] if not installer.system_mode else []
+    files = [
+        {"path": config, "what": "config"},
+        {"path": str(installer.conf / "env"), "what": "provider key template (0600)"},
+        {"path": str(installer.bin), "what": "launcher"},
+        {"path": str(installer.venv), "what": "runtime venv"},
+        {"path": str(installer.resources_report), "what": "detected resources report"},
+    ] + [{"path": path, "what": "systemd drop-in"} for path in dropins]
+    commands = [] if installer.no_start else [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "megacook-router.service",
+         "megacook-autoscaler.service", "megacook-selfbuild.service",
+         "megacook-backup.timer"],
+        ["systemctl", "--user", "restart", "megacook-router.service",
+         "megacook-autoscaler.service", "megacook-selfbuild.service"],
+        ["systemctl", "--user", "start", "megacook-backup.timer"],
+    ]
+    return {
+        "layout": "system" if installer.system_mode else "user",
+        "no_start": bool(installer.no_start),
+        "steps": ["detect", "dirs", "env-file", "runtime", "config",
+                  "services", "verify"],
+        "dirs": [str(p) for p in (installer.share, installer.bin_dir,
+                                  installer.state, installer.conf,
+                                  installer.units_dir)],
+        "files": files,
+        "units": units,
+        "commands": commands,
+    }
+
+
+def render_provision_plan(plan: dict) -> str:
+    lines = [f"install plan ({plan['layout']} layout"
+             + (", no-start" if plan["no_start"] else "") + "), nothing written or run:"]
+    lines.append("steps: " + " -> ".join(plan["steps"]))
+    lines.append("units:")
+    lines += [f"  {u['name']} -> {u['path']}" for u in plan["units"]]
+    lines.append("files:")
+    lines += [f"  {f['path']} ({f['what']})" for f in plan["files"]]
+    lines.append("commands:")
+    lines += ["  " + " ".join(cmd) for cmd in plan["commands"]] or ["  (none)"]
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
@@ -809,6 +867,9 @@ def build_parser():
     parser.add_argument("--force-config", action="store_true",
                         help="rewrite an existing config instead of keeping it")
     parser.add_argument("--env-file", help="provider key file to read for key detection")
+    parser.add_argument("--plan", action="store_true",
+                        help="print the install plan (units/files/commands), write and run nothing")
+    parser.add_argument("--json", action="store_true", help="with --plan, print JSON")
     return parser
 
 
@@ -817,6 +878,11 @@ def main(argv=None) -> int:
     installer = Installer(args.src, dry_run=args.dry_run, no_start=args.no_start,
                           system_mode=args.system_mode, force_config=args.force_config,
                           env_file=args.env_file)
+    if args.plan:
+        plan = provision_plan(installer)
+        print(json.dumps(plan, indent=1, sort_keys=True) if args.json
+              else render_provision_plan(plan))
+        return 0
     try:
         return installer.run_all()
     except (RuntimeError, OSError, ValueError) as exc:

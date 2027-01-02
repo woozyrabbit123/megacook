@@ -369,3 +369,96 @@ def refusal_events() -> list[bytes]:
         b"data: " + json.dumps(payload).encode() + b"\n\n",
         b"data: [DONE]\n\n",
     ]
+
+
+# -- offline check --------------------------------------------------------------
+# check_send_call() is only reachable inside the router when a model emits a
+# send tool. explain_check() answers "would this call be refused, and why"
+# offline, without sending, reserving an idempotency key, or echoing any
+# recipient/owner address back (counts and booleans only).
+def explain_check(name, arguments, cfg, env) -> dict:
+    # An offline verdict tool must fail closed, not crash, on malformed
+    # input: non-table cfg sections / non-dict env are treated as absent
+    # (defaults + no owner -> refused), never an AttributeError traceback.
+    cfg = dict(cfg) if isinstance(cfg, dict) else {}
+    malformed = False
+    for section in ("security", "sendguard"):
+        if cfg.get(section) is not None and not isinstance(cfg.get(section), dict):
+            # Patterns/kill-switch/owner policy are unknowable: fail closed
+            # below rather than silently falling back to defaults.
+            malformed = True
+            cfg[section] = {}
+        elif not isinstance(cfg.get(section), dict):
+            cfg[section] = {}
+    env = env if isinstance(env, dict) else {}
+    patterns = cfg["security"].get("send_tool_patterns") or (
+        cfg["security"].get("send_tool_names"))
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    send = is_send_tool(name, patterns)
+    out = {
+        "tool": name if isinstance(name, str) else None,
+        "is_send_tool": send,
+        "patterns_configured": bool(patterns),
+        "kill_switch_active": bool(kill_switch_on(cfg)),
+        "owner_configured": bool(owner_address(cfg, env)),
+        "recipient_count": None,
+        "verdict": "not-a-send-tool",
+        "reason": None,
+        "sends_nothing": True,
+    }
+    if malformed:
+        out["verdict"] = "refused"
+        out["reason"] = "malformed config section; verdict unknowable"
+        return out
+    if not send:
+        return out
+    try:
+        out["recipient_count"] = len(extract_recipients(name, arguments, cfg))
+    except (SendGuardError, RecursionError):
+        out["recipient_count"] = 0
+    try:
+        reason = check_send_call(name, arguments, cfg, env)
+    except RecursionError:
+        reason = "tool arguments nested too deeply"
+    out["verdict"] = "refused" if reason else "allowed-owner-only"
+    out["reason"] = reason
+    return out
+
+
+def main(argv=None) -> int:
+    """``python3 -m megacook.sendtools check NAME --arguments JSON``.
+
+    Owner comes from $MEGACOOK_OWNER_EMAIL (never printed); an optional
+    --kill-switch PATH is honoured exactly as the router honours it.
+    NOTE: no router config is read -- default send-tool patterns, default
+    recipient paths and exact plus-addressing only, so a tool that is a
+    send tool only via custom config reads "not-a-send-tool" here.
+    Exit 0 = allowed / not a send tool, 1 = refused, 2 = usage error.
+    """
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(prog="python3 -m megacook.sendtools")
+    sub = parser.add_subparsers(dest="command", required=True)
+    chk = sub.add_parser("check", help="offline verdict (default patterns only, "
+                                       "no router config read); sends nothing")
+    chk.add_argument("name")
+    chk.add_argument("--arguments", default="{}", help="tool arguments as a JSON object")
+    chk.add_argument("--kill-switch", default=None)
+    args = parser.parse_args(argv)
+    try:
+        arguments = json.loads(args.arguments)
+    except (ValueError, RecursionError) as exc:
+        print(f"sendtools check: --arguments is not valid JSON ({exc})")
+        return 2
+    cfg = {"security": {}, "sendguard": {}}
+    if args.kill_switch:
+        cfg["security"]["kill_switch_path"] = args.kill_switch
+    out = explain_check(args.name, arguments, cfg, dict(os.environ))
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 1 if out["verdict"] == "refused" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -22,8 +22,11 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -42,7 +45,13 @@ from .config import (
     load_env_file,
     load,
     provider_allowed,
+    state_dir,
     validate,
+)
+from .store import (
+    MAX_LISTED_NODES,
+    MAX_NODE_CAPABILITIES_BYTES,
+    summarize_node_capacity,
 )
 
 STATUSES = ("ok", "info", "warn", "fail")
@@ -270,7 +279,121 @@ def _gpu_row(gpu: dict) -> dict:
                 "no NVIDIA GPU detected (optional; the router is cloud-only)")
 
 
-def _additions_report(provider_rows: list, gpu: dict, paid_key_names=()) -> list:
+def _read_node_capacity(cfg: dict):
+    """Connected worker-node capacity from the registry, read-only.
+
+    Doctor never creates state: a missing database means no nodes have
+    registered (returns None), and an existing one is opened with
+    SQLite ``mode=ro``.  An unreadable/corrupt registry fails closed --
+    capacity counted as zero with the error named, never a crash and
+    never invented capacity.
+    """
+    try:
+        db_path = state_dir(cfg) / "megacook.sqlite3"
+    except Exception:
+        return None
+    try:
+        db_stat = db_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0,
+                "node_workers": 0, "nodes": [],
+                "error": f"worker-node registry unreadable ({type(exc).__name__})"}
+    if stat.S_ISLNK(db_stat.st_mode) or not stat.S_ISREG(db_stat.st_mode):
+        # Store refuses planted links/non-regular files at this path; doctor
+        # must not read through one either (shareable report, other DBs).
+        return {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0,
+                "node_workers": 0, "nodes": [],
+                "error": "worker-node registry unreadable (planted link)"}
+    nodes_cfg = cfg.get("nodes") if isinstance(cfg.get("nodes"), dict) else {}
+    auto_cfg = cfg.get("autoscaler") if isinstance(cfg.get("autoscaler"), dict) else {}
+    try:
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro",
+                               uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT node_id, name, capabilities, last_seen FROM nodes"
+                " ORDER BY registered_at, node_id LIMIT ?",
+                (MAX_LISTED_NODES,)).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - diagnosis, not a crash
+        return {"connected_nodes": 0, "stale_nodes": 0, "malformed_nodes": 0,
+                "node_workers": 0, "nodes": [],
+                "error": f"worker-node registry unreadable ({type(exc).__name__})"}
+    nodes = []
+    for node_id, name, caps_raw, last_seen in rows:
+        # Planted-row defence, mirroring Store._node_row: never parse an
+        # unbounded/non-text capabilities blob.
+        if not isinstance(caps_raw, str) or \
+                len(caps_raw) > MAX_NODE_CAPABILITIES_BYTES * 4:
+            caps = {}
+        else:
+            try:
+                caps = json.loads(caps_raw) if caps_raw else {}
+            except ValueError:
+                caps = {}
+        nodes.append({"node_id": node_id, "name": name,
+                      "capabilities": caps if isinstance(caps, dict) else {},
+                      "last_seen": last_seen})
+    return summarize_node_capacity(
+        nodes, now=time.time(),
+        stale_after=nodes_cfg.get("stale_after_seconds", 90),
+        worker_mb=auto_cfg.get("worker_mb", 512),
+        reserve_mb=auto_cfg.get("reserve_mb", 2048))
+
+
+def _node_addition(node_capacity) -> dict:
+    """another_machine additions row from counted node capacity.
+
+    Capacity counting is wired (autoscaler cluster cap + here); remote
+    dispatch is not, and the row says so in every state.
+    """
+    cap = node_capacity if isinstance(node_capacity, dict) else {}
+
+    def _count(key):
+        value = cap.get(key)
+        return value if (isinstance(value, int)
+                         and not isinstance(value, bool)
+                         and 0 <= value <= MAX_LISTED_NODES * 32) else 0
+
+    connected = _count("connected_nodes")
+    workers = _count("node_workers")
+    stale = _count("stale_nodes")
+    malformed = _count("malformed_nodes")
+    if isinstance(cap.get("error"), str) and cap["error"]:
+        return {"name": "another_machine", "status": "warn",
+                "connected_now": f"{cap['error']}; node capacity counted as 0"
+                                 " (dispatch not yet wired)",
+                "unlocks": "another machine -> worker node capacity counted by"
+                           " the autoscaler once the registry is readable"
+                           " (dispatch not yet wired)"}
+    if connected:
+        now = (f"connected: {connected} worker node(s) adding {workers}"
+               " counted worker(s)")
+        if stale:
+            now += f"; {stale} stale node(s) excluded"
+        if malformed:
+            now += f"; {malformed} malformed node(s) counted as 0"
+        return {"name": "another_machine",
+                "status": "ok" if workers else "warn",
+                "connected_now": now,
+                "unlocks": f"worker nodes unlock +{workers} worker capacity"
+                           " in the autoscaler cluster cap (dispatch not yet"
+                           " wired; local target unchanged until it lands)"}
+    now = "none connected (worker-node dispatch not yet wired; capacity counting is wired)"
+    if stale:
+        now += f"; {stale} stale node(s) excluded"
+    return {"name": "another_machine", "status": "info",
+            "connected_now": now,
+            "unlocks": "another machine -> worker node: connected nodes add"
+                       " counted worker capacity to the autoscaler cluster"
+                       " cap (dispatch not yet wired)"}
+
+
+def _additions_report(provider_rows: list, gpu: dict, paid_key_names=(),
+                      node_capacity=None) -> list:
     """Plain-data additions report: connected now, and what each addition unlocks.
     No probing beyond existing GPU probe + config/env reads (caller provides rows)."""
     local = _local_model_for_gpu(gpu)
@@ -327,9 +450,7 @@ def _additions_report(provider_rows: list, gpu: dict, paid_key_names=()) -> list
                      "connected_now": "none (not required; paid providers are refused by policy)",
                      "unlocks": "nothing — paid providers are hard-denied on the free allowlist, never used"}
 
-    node_item = {"name": "another_machine", "status": "info",
-                 "connected_now": "not yet wired",
-                 "unlocks": "another machine -> worker node (not yet wired)"}
+    node_item = _node_addition(node_capacity)
 
     # Local CPU/RAM / worker plan from existing resource detection
     try:
@@ -621,7 +742,8 @@ def _zero_cost_report(provider_rows: list, gpu: dict, proof: dict) -> dict:
 
 
 
-def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dict:
+def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None,
+               node_capacity=None) -> dict:
     """Return the doctor report.  Pure inspection: no writes, no provider calls."""
     base_env = dict(os.environ if env is None else env)
     resolved_env_file = env_file_path(env_file)
@@ -631,40 +753,31 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         if not str(merged.get(k, "")).strip():
             merged[k] = v
 
+    cpath = None
     cfg = None
     raw = None
     config_error = None
     source = "file"
     try:
         cpath = config_path(config_file, env=base_env)
-    except Exception as e:  # discovery itself failed (broken system/XDG config)
-        # Report it as an env.config failure with built-in-defaults
-        # diagnosis; a doctor that crashes on discovery is not a diagnosis.
-        cpath = None
+        cfg = load(cpath)
+    except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permission errors
         config_error = f"{type(e).__name__}: {e}"
-        with DEFAULT_TEMPLATE.open("rb") as fh:
-            cfg = validate(tomllib.load(fh))
-        source = "built-in defaults"
-    if cpath is not None:
         try:
-            cfg = load(cpath)
-        except Exception as e:  # ConfigError, OSError, TOMLDecodeError, permissions
-            config_error = f"{type(e).__name__}: {e}"
+            with open(cpath, "rb") as fh:
+                raw = tomllib.load(fh)
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
             try:
-                with open(cpath, "rb") as fh:
-                    raw = tomllib.load(fh)
+                cfg = validate(raw)
+                source = "validated raw file"
             except Exception:
-                raw = None
-            if isinstance(raw, dict):
-                try:
-                    cfg = validate(raw)
-                    source = "validated raw file"
-                except Exception:
-                    source = "raw file"
-            else:
-                with DEFAULT_TEMPLATE.open("rb") as fh:
-                    cfg = validate(tomllib.load(fh))
-                source = "built-in defaults"
+                source = "raw file"
+        else:
+            with DEFAULT_TEMPLATE.open("rb") as fh:
+                cfg = validate(tomllib.load(fh))
+            source = "built-in defaults"
     inspect_cfg = cfg if isinstance(cfg, dict) else (raw if isinstance(raw, dict) else {})
     provider_rows, key_rows = _inspect_providers(inspect_cfg, base_env, envfile)
 
@@ -690,10 +803,6 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
 
     if config_error is None:
         checks.append(_row("env.config", "ok", f"{cpath} valid ({len(provider_rows)} provider(s))"))
-    elif cpath is None:
-        checks.append(_row("env.config", "fail",
-                           f"config discovery failed: {config_error}; "
-                           f"diagnosis uses {source}"))
     else:
         extra = f"; diagnosis uses {source}" if source != "raw file" else "; diagnosis uses parsed raw file"
         checks.append(_row("env.config", "fail", f"{cpath}: {config_error}{extra}"))
@@ -760,7 +869,10 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         proof["failures"].append(
             "config could not be loaded, so £0 mode cannot be proven for the configured setup")
     zero_cost = _zero_cost_report(provider_rows, gpu, proof)
-    additions = _additions_report(provider_rows, gpu, proof["paid_key_names_present"])
+    if node_capacity is None:
+        node_capacity = _read_node_capacity(inspect_cfg)
+    additions = _additions_report(provider_rows, gpu, proof["paid_key_names_present"],
+                                  node_capacity=node_capacity)
     checks.append(_row("zero_cost.mode", zero_cost["status"], zero_cost["verdict"] + " - " + zero_cost["reason"]))
     for proof_check in proof["checks"]:
         checks.append(_row(f"zero_cost.proof.{proof_check['name']}",
@@ -775,8 +887,7 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         "ok": counts["fail"] == 0,
         "counts": counts,
         "checks": checks,
-        "config": {"path": str(cpath) if cpath is not None else None,
-                   "source": source, "error": config_error},
+        "config": {"path": str(cpath), "source": source, "error": config_error},
         "env": {
             "python": platform.python_version(),
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -792,6 +903,7 @@ def run_doctor(config_file=None, env=None, env_file=None, gpu_probe=None) -> dic
         "gpu": gpu,
         "zero_cost": zero_cost,
         "additions": additions,
+        "node_capacity": node_capacity,
     }
 
 

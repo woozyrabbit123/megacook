@@ -22,15 +22,27 @@ Privacy is unchanged: files are 0600 from creation, a symlinked
 ``crash.log`` is refused (``O_NOFOLLOW``) rather than followed, and the
 append/rotate sequence is serialised with a private lock file so two
 concurrent recorders cannot interleave a rotation.
+
+Reading back (``list_crashes``/``show_crash``, or
+``python3 -m megacook.crashlog list|show``) is the operator's view of
+that log, newest first. It is bounded and fail-closed like the writer:
+only the last ``MAX_CRASH_LOG_BYTES`` are scanned, a symlinked or
+non-regular log is refused rather than followed, and corrupt, partial
+or foreign lines are skipped and counted -- never raised on, and never
+presented as records. Returned records carry only the writer's fields,
+re-capped to the writer's bounds, so a planted record cannot smuggle
+unbounded or extra data into the output.
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import math
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -43,6 +55,12 @@ MAX_CRASH_LOG_BYTES = 1024 * 1024
 MAX_LOG_LINES = 30
 MAX_LINE_CHARS = 2000
 MAX_FIELD_CHARS = 512
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 200
+# A writer-produced record is at most ~30 lines x 2000 chars plus fields,
+# JSON-escaped; anything far beyond that was not written by record_crash.
+MAX_RECORD_BYTES = 512 * 1024
+_RECORD_FIELDS = ("timestamp", "unit", "result", "exit_code", "exit_status")
 _TRUNCATED = "...[truncated]"
 # datetime.fromtimestamp range guard (9999-12-31T23:59:59Z).
 _MAX_TIMESTAMP = 253402300799
@@ -227,3 +245,244 @@ def record_crash(cfg, unit, result=None, exit_code=None, exit_status=None,
     finally:
         lock.close()
     return path
+
+
+def _parse_record(line: bytes) -> dict | None:
+    """One log line -> a bounded record dict, or None if corrupt/foreign.
+
+    Fail-closed on shape: exactly the writer's fields are returned (extra
+    keys dropped), every scalar must be a string and ``log_lines`` a list
+    of strings, and everything is re-capped to the writer's bounds.
+    """
+    if len(line) > MAX_RECORD_BYTES:
+        return None
+    try:
+        raw = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if any(not isinstance(raw.get(field), str) for field in _RECORD_FIELDS):
+        return None
+    log_lines = raw.get("log_lines")
+    if (not isinstance(log_lines, list)
+            or any(not isinstance(item, str) for item in log_lines)):
+        return None
+    record = {field: _cap_text(raw[field], MAX_FIELD_CHARS)
+              for field in _RECORD_FIELDS}
+    record["log_lines"] = _bounded_log_lines(log_lines)
+    return record
+
+
+def _scan(cfg, limit: int) -> tuple[list[dict], int]:
+    """(newest-first records up to limit, corrupt lines skipped).
+
+    Only the last MAX_CRASH_LOG_BYTES are read, so a pre-existing or
+    planted oversized log cannot make the reader unbounded; a record
+    straddling that boundary is counted corrupt rather than half-read.
+    A missing log is simply no crashes yet. A symlinked, non-regular or
+    hard-linked log is refused (OSError), mirroring the writer: the
+    reader must never be pointed at some other file.
+    """
+    path = state_dir(cfg) / "crash.log"
+    try:
+        # O_NONBLOCK: a planted FIFO must be refused by the fstat
+        # check below, not block the open forever.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return [], 0
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("crash.log is not a private regular file")
+        size = info.st_size
+        start = max(0, size - MAX_CRASH_LOG_BYTES)
+        chunks = []
+        offset = start
+        while offset < size:
+            chunk = os.pread(fd, size - offset, offset)
+            if not chunk:
+                break  # truncated under us; parse what we have
+            chunks.append(chunk)
+            offset += len(chunk)
+        data = b"".join(chunks)
+        truncated_head = bool(start) and os.pread(fd, 1, start - 1) != b"\n"
+    finally:
+        os.close(fd)
+    corrupt = 0
+    if truncated_head:
+        newline = data.find(b"\n")
+        data = data[newline + 1:] if newline >= 0 else b""
+        corrupt += 1
+    records = []
+    for line in data.split(b"\n"):
+        if not line.strip():
+            continue  # blank lines are not records, and not corruption
+        record = _parse_record(line)
+        if record is None:
+            corrupt += 1
+        else:
+            records.append(record)
+    records.reverse()  # file order is oldest first; operators want newest
+    return records[:limit], corrupt
+
+
+def _checked_limit(limit) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("crash list limit must be a positive integer")
+    return min(limit, MAX_LIST_LIMIT)
+
+
+def list_crashes(cfg, limit: int = DEFAULT_LIST_LIMIT) -> list[dict]:
+    """Newest crash records first, at most ``limit`` (clamped to
+    MAX_LIST_LIMIT). Corrupt/partial lines are skipped; use the CLI's
+    ``--json`` output (``corrupt_skipped``) to see how many."""
+    records, _corrupt = _scan(cfg, _checked_limit(limit))
+    return records
+
+
+def _checked_index(index) -> int:
+    if (isinstance(index, bool) or not isinstance(index, int)
+            or not 0 <= index < MAX_LIST_LIMIT):
+        raise ValueError(
+            f"crash index must be an integer in [0, {MAX_LIST_LIMIT})")
+    return index
+
+
+def show_crash(cfg, index: int = 0) -> dict | None:
+    """The ``index``-th newest crash record (0 = newest), or None."""
+    records = list_crashes(cfg, limit=_checked_index(index) + 1)
+    return records[index] if index < len(records) else None
+
+
+# Control characters and bidi overrides in unit names / journal lines must
+# not reach the operator's terminal as escape sequences or spoofed text.
+_UNSAFE_CHARS = frozenset(
+    chr(c) for c in range(0x20)) | {"\x7f"} | {
+    chr(c) for c in range(0x80, 0xA0)} | {
+    chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
+
+
+def _clean(text: str) -> str:
+    # Lone surrogates (from \ud800-style escapes in a planted record)
+    # would crash printing to a UTF-8 terminal; neutralise them too.
+    return "".join(
+        "?" if c in _UNSAFE_CHARS or 0xD800 <= ord(c) <= 0xDFFF else c
+        for c in text)
+
+
+def _format_list(records: list[dict]) -> str:
+    lines = []
+    for record in records:
+        lines.append(
+            f"{_clean(record['timestamp']) or '-'}  "
+            f"{_clean(record['unit']) or '-'}  "
+            f"result={_clean(record['result']) or '-'}  "
+            f"exit={_clean(record['exit_code']) or '-'}"
+            f"/{_clean(record['exit_status']) or '-'}  "
+            f"({len(record['log_lines'])} log lines)")
+    return "\n".join(lines) + "\n"
+
+
+def _format_show(record: dict) -> str:
+    lines = [f"{field}: {_clean(record[field]) or '-'}"
+             for field in _RECORD_FIELDS]
+    if record["log_lines"]:
+        lines.append("log_lines:")
+        lines.extend(f"  {_clean(line)}" for line in record["log_lines"])
+    else:
+        lines.append("log_lines: (none)")
+    return "\n".join(lines) + "\n"
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return value
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m megacook.crashlog",
+        description="List or show recorded unit crashes, newest first")
+    sub = parser.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="print JSON")
+    common.add_argument("--config", help="config file (default: discovered)")
+    common.add_argument("--state-dir",
+                        help="state directory holding crash.log "
+                             "(skips config loading)")
+    list_parser = sub.add_parser("list", parents=[common],
+                                 help="list recent crash records")
+    list_parser.add_argument(
+        "--limit", type=_positive_int, default=DEFAULT_LIST_LIMIT,
+        help=f"max records to show (default {DEFAULT_LIST_LIMIT}, "
+             f"max {MAX_LIST_LIMIT})")
+    show_parser = sub.add_parser("show", parents=[common],
+                                 help="show one crash record in full")
+    show_parser.add_argument(
+        "index", nargs="?", type=_non_negative_int, default=0,
+        help="0 = newest (default), 1 = the one before, ...")
+    args = parser.parse_args(argv)
+
+    if args.state_dir is not None:
+        cfg = {"server": {"state_dir": args.state_dir}}
+    else:
+        try:
+            from .config import load
+            cfg = load(args.config)
+        except Exception as exc:  # broken config must not hide the crashes
+            print(f"megacook crashlog: cannot load config: {exc} "
+                  f"(try --state-dir)", file=sys.stderr)
+            return 2
+    try:
+        if args.command == "list":
+            records, corrupt = _scan(cfg, _checked_limit(args.limit))
+            if args.json:
+                print(json.dumps({"crashes": records,
+                                  "corrupt_skipped": corrupt},
+                                 indent=2, sort_keys=True))
+            elif records:
+                print(_format_list(records), end="")
+            else:
+                print("no crash records")
+            if corrupt and not args.json:
+                print(f"megacook crashlog: skipped {corrupt} corrupt "
+                      f"record(s) in crash.log", file=sys.stderr)
+            return 0
+        records, corrupt = _scan(cfg, _checked_index(args.index) + 1)
+        record = records[args.index] if args.index < len(records) else None
+        if corrupt:
+            print(f"megacook crashlog: skipped {corrupt} corrupt "
+                  f"record(s) in crash.log", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"megacook crashlog: {exc}", file=sys.stderr)
+        return 2
+    if record is None:
+        print("megacook crashlog: no crash record at that index",
+              file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(record, indent=2, sort_keys=True))
+    else:
+        print(_format_show(record), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

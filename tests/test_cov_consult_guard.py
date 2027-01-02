@@ -5,8 +5,6 @@ redaction preserving code assignments, non-positive pack limits, and every
 read_context error path (missing file, unreadable file, non-UTF-8 text and
 oversize totals across files).
 """
-import pathlib
-
 import pytest
 
 from megacook.consult import guard
@@ -73,14 +71,14 @@ def test_read_context_missing_file_is_usage_error(tmp_path):
 def test_read_context_unreadable_file_is_usage_error(tmp_path, monkeypatch):
     target = tmp_path / "locked.txt"
     target.write_text("content", encoding="utf-8")
-    real_read_bytes = pathlib.Path.read_bytes
+    real_open = guard.os.open
 
-    def failing_read_bytes(self):
-        if self == target:
+    def failing_open(path, flags, *args, **kwargs):
+        if str(path) == str(target):
             raise OSError("permission denied")
-        return real_read_bytes(self)
+        return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "read_bytes", failing_read_bytes)
+    monkeypatch.setattr(guard.os, "open", failing_open)
     with pytest.raises(UsageError, match="cannot read context file"):
         guard.read_context([str(target)])
 

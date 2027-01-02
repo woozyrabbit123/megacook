@@ -997,6 +997,11 @@ class RemoteQueueWorker:
                 # deadline is re-checked even on a trickling response.
                 chunk = resp.read1(65536)
                 if not chunk:
+                    # A shutdown socket can surface as clean EOF before the
+                    # declared body length; if the wall-clock budget has
+                    # expired, report the deadline (not a short-body error).
+                    if expired.is_set() or time.monotonic() >= deadline:
+                        raise _timeout()
                     if declared is not None and total != declared:
                         raise RuntimeError("llm response truncated")
                     return b"".join(chunks)
@@ -1330,6 +1335,128 @@ def _cmd_work(args):
     return 0 if all(r.get("outcome") in (None, "done") for r in records) else 1
 
 
+
+# ------------------------------------------------------------------ offline local view
+MAX_LOCAL_STATE_BYTES = 16 * 1024 * 1024
+_LOCAL_FIELDS = ("id", "kind", "model", "state", "attempts", "max_attempts",
+                 "created_at", "finished_at", "last_error")
+
+def _clean_field(value, limit=256):
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = "".join(c if 32 <= ord(c) != 127 else "?" for c in str(value))
+    return text[:limit]
+
+def _read_local_state(path):
+    """Parse a queue state file read-only; never creates, locks or mutates it.
+
+    Missing file = empty queue. A symlinked/non-regular/oversized file is
+    refused (the state holds prompt/answer text), corrupt JSON raises.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return {"jobs": []}
+    try:
+        import stat as _stat
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode):
+            raise QueueError("bad_state", "queue state is not a regular file")
+        if info.st_size > MAX_LOCAL_STATE_BYTES:
+            raise QueueError("bad_state", "queue state file too large")
+        raw = os.read(fd, MAX_LOCAL_STATE_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise QueueError("bad_state", "queue state is not valid JSON") from exc
+    if not isinstance(state, dict) or not isinstance(state.get("jobs"), list):
+        raise QueueError("bad_state", "not a queue state file")
+    return state
+
+def _lease_ts(lease):
+    try:
+        return float(lease.get("lease_until_ts") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0  # planted non-numeric ts: treat lease as expired
+
+def _local_view(job, now):
+    lease = job.get("lease") if isinstance(job.get("lease"), dict) else {}
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    view = {k: _clean_field(job.get(k)) for k in _LOCAL_FIELDS}
+    view.update({
+        "lease_node": _clean_field(lease.get("node")),
+        "lease_worker": _clean_field(lease.get("worker_id")),
+        "lease_until": _clean_field(lease.get("lease_until")),
+        "lease_expired": bool(job.get("state") == "leased" and lease
+                              and _lease_ts(lease) <= now),
+        "outcome": _clean_field(result.get("outcome")),
+        "tokens_in": result.get("tokens_in"), "tokens_out": result.get("tokens_out"),
+    })
+    return view
+
+def local_jobs(path, *, state=None, limit=50, now=None):
+    """Offline list of jobs in a state file: no server, token or mutation.
+
+    Prompt/answer text is never included. Corrupt rows are skipped and
+    counted, never presented as jobs.
+    """
+    if state is not None and state not in JOB_STATES:
+        raise QueueError("bad_request", "state must be one of %s" % (JOB_STATES,))
+    limit = max(1, min(int(limit), 500))
+    now = time.time() if now is None else float(now)
+    rows, corrupt, counts = [], 0, {name: 0 for name in JOB_STATES}
+    for job in _read_local_state(path)["jobs"]:
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str) \
+                or job.get("state") not in JOB_STATES:
+            corrupt += 1
+            continue
+        counts[job["state"]] += 1
+        if state is None or job["state"] == state:
+            rows.append(_local_view(job, now))
+    counts["total"] = sum(counts.values())
+    return {"counts": counts, "corrupt_rows": corrupt,
+            "jobs": rows[-limit:], "shown": min(len(rows), limit),
+            "matched": len(rows)}
+
+def local_job(path, job_id, *, include_text=False, now=None):
+    """Offline show of one job; prompt/answer only with include_text=True."""
+    now = time.time() if now is None else float(now)
+    for job in _read_local_state(path)["jobs"]:
+        if isinstance(job, dict) and job.get("id") == job_id \
+                and job.get("state") in JOB_STATES:
+            view = _local_view(job, now)
+            if include_text:
+                view["prompt"] = _clean_field(job.get("prompt"), MAX_PROMPT_BYTES)
+                result = job.get("result") if isinstance(job.get("result"), dict) else {}
+                view["answer"] = _clean_field(result.get("answer"), MAX_ANSWER_BYTES)
+            history = job.get("history") if isinstance(job.get("history"), list) else []
+            view["history_events"] = len(history)
+            return view
+    raise QueueError("not_found", "no job with id %r" % (job_id,), 404)
+
+def _cmd_list(args):
+    data = local_jobs(args.state, state=args.state_filter, limit=args.limit)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        c = data["counts"]
+        print("pending=%d leased=%d done=%d failed=%d total=%d corrupt=%d"
+              % (c["pending"], c["leased"], c["done"], c["failed"], c["total"],
+                 data["corrupt_rows"]))
+        for job in data["jobs"]:
+            print("  %s %-8s attempts=%s lease_node=%s%s last_error=%s" % (
+                job["id"], job["state"], job["attempts"], job["lease_node"],
+                " EXPIRED" if job["lease_expired"] else "", job["last_error"]))
+    return 0
+
+def _cmd_show(args):
+    data = local_job(args.state, args.id, include_text=args.full)
+    print(json.dumps(data, indent=2))
+    return 0
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="megacook remote-queue",
@@ -1385,6 +1512,18 @@ def build_parser():
     job.add_argument("id")
     job.set_defaults(func=_cmd_job)
 
+    lst = sub.add_parser("list", help="offline list jobs in a state file (no server)")
+    lst.add_argument("--state", required=True, help="queue state JSON file")
+    lst.add_argument("--state-filter", dest="state_filter", choices=JOB_STATES)
+    lst.add_argument("--limit", type=int, default=50)
+    lst.add_argument("--json", action="store_true")
+    lst.set_defaults(func=_cmd_list)
+    show = sub.add_parser("show", help="offline show one job from a state file")
+    show.add_argument("--state", required=True, help="queue state JSON file")
+    show.add_argument("id")
+    show.add_argument("--full", action="store_true",
+                      help="include prompt/answer text (private)")
+    show.set_defaults(func=_cmd_show)
     work = sub.add_parser("work", help="claim jobs from the queue and run them")
     add_conn(work)
     work.add_argument("--node", required=True, help="this rig's queue node id")
